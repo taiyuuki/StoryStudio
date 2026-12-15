@@ -202,31 +202,216 @@ impl ToolContext {
     }
 }
 
+// ============================================================================
+// 参数 Schema 构建
+// ============================================================================
+
+/// 单个参数的 schema 片段。
+///
+/// 简单参数用迷你 DSL 元组声明（见 [`object_schema`]）；固定取值与批量对象
+/// 数组用 [`Prop::enumerated`] / [`Prop::object_array`] 声明。
+#[derive(Clone)]
+pub(super) struct Prop {
+    name: String,
+    schema: serde_json::Value,
+    required: bool,
+}
+
+impl From<(&str, &str, &str, bool)> for Prop {
+    /// 迷你 DSL 元组：`(名称, 类型, 说明, 是否必填)`
+    fn from((name, typ, desc, req): (&str, &str, &str, bool)) -> Self {
+        let schema = match typ {
+            "object-array" => {
+                serde_json::json!({"type": "array", "items": {"type": "object"}, "description": desc})
+            }
+            "string-array" => {
+                serde_json::json!({"type": "array", "items": {"type": "string"}, "description": desc})
+            }
+            other => serde_json::json!({ "type": other, "description": desc }),
+        };
+        Self {
+            name: name.to_string(),
+            schema,
+            required: req,
+        }
+    }
+}
+
+impl Prop {
+    /// 固定取值的字符串参数：渲染为 JSON Schema `enum`，合法值由 schema 声明，
+    /// 模型不必从说明文字里猜。
+    pub fn enumerated(name: &str, variants: &[&str], desc: &str, req: bool) -> Self {
+        Self {
+            name: name.to_string(),
+            schema: serde_json::json!({
+                "type": "string",
+                "enum": variants,
+                "description": desc
+            }),
+            required: req,
+        }
+    }
+
+    /// 对象数组参数（批量操作）：每项的字段结构显式声明。
+    ///
+    /// 裸 `items: {type: object}` 时模型无从得知每项该带哪些键，只能照说明
+    /// 文字里的示例拼；声明字段后取值结构与单条形态一致。
+    pub fn object_array(
+        name: &str,
+        desc: &str,
+        req: bool,
+        fields: &[(&str, &str, &str, bool)],
+    ) -> Self {
+        let mut properties = serde_json::Map::new();
+        let mut required: Vec<serde_json::Value> = Vec::new();
+        for (fname, ftyp, fdesc, freq) in fields {
+            // 说明为空的字段不带 description 键：名字自解释的字段（subject 等）
+            // 不为空串多付序列化体积
+            let field = if fdesc.is_empty() {
+                serde_json::json!({ "type": ftyp })
+            } else {
+                Prop::from((*fname, *ftyp, *fdesc, false)).schema
+            };
+            properties.insert(fname.to_string(), field);
+            if *freq {
+                required.push(serde_json::Value::String(fname.to_string()));
+            }
+        }
+        Self {
+            name: name.to_string(),
+            schema: serde_json::json!({
+                "type": "array",
+                "description": desc,
+                "items": { "type": "object", "properties": properties, "required": required }
+            }),
+            required: req,
+        }
+    }
+}
+
 /// 构建工具参数的 JSON Schema。
+///
+/// 元素可以是 DSL 元组 `(&str, &str, &str, bool)`，也可以是 [`Prop`]。
 ///
 /// `typ` 是迷你 DSL：`string` / `integer` / `boolean` / `array`（元素形态
 /// 不限）/ `string-array`（字符串数组，渲染为 `items: {type: string}`）/
-/// `object-array`（对象数组，渲染为 `items: {type: object}`）。
+/// `object-array`（对象数组，渲染为 `items: {type: object}`；需要声明每项
+/// 字段时用 [`Prop::object_array`]）。
 /// 数组的 items 必须显式声明——裸 `array` 时部分模型默认按字符串
 /// 数组传参，序列化字符串项会在读取字段时整链报「缺少参数」。
-pub(super) fn object_schema(properties: Vec<(&str, &str, &str, bool)>) -> serde_json::Value {
+pub(super) fn object_schema(
+    properties: impl IntoIterator<Item = impl Into<Prop>>,
+) -> serde_json::Value {
     let mut props = serde_json::Map::new();
     let mut required: Vec<serde_json::Value> = Vec::new();
-    for (name, typ, desc, req) in &properties {
-        let mut prop = if *typ == "object-array" {
-            serde_json::json!({"type": "array", "items": {"type": "object"}})
-        } else if *typ == "string-array" {
-            serde_json::json!({"type": "array", "items": {"type": "string"}})
-        } else {
-            serde_json::json!({ "type": typ })
-        };
-        prop["description"] = serde_json::Value::String(desc.to_string());
-        props.insert(name.to_string(), prop);
-        if *req {
-            required.push(serde_json::Value::String(name.to_string()));
+    for property in properties {
+        let prop = property.into();
+        if prop.required {
+            required.push(serde_json::Value::String(prop.name.clone()));
         }
+        props.insert(prop.name, prop.schema);
     }
     serde_json::json!({"type": "object", "properties": props, "required": required})
+}
+
+/// 无参数工具的参数 schema（`object_schema(vec![])` 推断不出元素类型，故单列）
+pub(super) fn no_args() -> serde_json::Value {
+    object_schema(std::iter::empty::<Prop>())
+}
+
+/// 一次列表查询的分页窗口。
+///
+/// `offset` / `limit` 的读取、边界收敛、切片与尾注都只在这里实现——各分页
+/// 工具共用同一口径，不会某个工具在 `offset` 超出总量时算出负数，或打印
+/// 「显示第 61–60 条」。
+pub(super) struct Page {
+    offset: usize,
+    limit: usize,
+}
+
+impl Page {
+    /// 从参数读取分页窗口。
+    ///
+    /// - `offset` 缺省 0；负数按 0；超出总量时 [`window`](Self::window) 给出空页
+    /// - `limit` 缺省 `default_limit`；0 与负数按缺省；超过 `max_limit` 收敛到
+    ///   上限（单次回执有长度闸，过大的页只是把截断留给闸去做）
+    /// - 数字以字符串形式传入（模型偶尔无视 schema）同样接受
+    pub(super) fn from_args(
+        args: &serde_json::Value,
+        default_limit: usize,
+        max_limit: usize,
+    ) -> Self {
+        let count = |key: &str| -> Option<i64> {
+            match args.get(key) {
+                // 超出 i64 的整数 / 浮点数按饱和值处理：它们表达的是「很大」，
+                // 不能因为解析不下就当成缺省值退回第一页
+                Some(serde_json::Value::Number(n)) => n
+                    .as_i64()
+                    .or_else(|| n.as_u64().map(|u| u.min(i64::MAX as u64) as i64))
+                    .or_else(|| {
+                        n.as_f64()
+                            .map(|f| f.clamp(i64::MIN as f64, i64::MAX as f64) as i64)
+                    }),
+                Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok(),
+                _ => None,
+            }
+        };
+        Self {
+            offset: count("offset").unwrap_or(0).max(0) as usize,
+            limit: match count("limit") {
+                Some(n) if n > 0 => (n as usize).min(max_limit),
+                _ => default_limit.min(max_limit),
+            },
+        }
+    }
+
+    /// 当前页在 `0..total` 里的实际范围（`offset` 不小于 `total` 时为空）
+    pub(super) fn window(&self, total: usize) -> std::ops::Range<usize> {
+        let start = self.offset.min(total);
+        let end = total.min(start.saturating_add(self.limit));
+        start..end
+    }
+
+    /// `offset` 超出了总量：有数据，但这一页一条都落不到
+    pub(super) fn is_beyond(&self, total: usize) -> bool {
+        total > 0 && self.window(total).is_empty()
+    }
+
+    /// 超出范围时的整条回执
+    pub(super) fn beyond_message(&self, total: usize, unit: &str) -> String {
+        format!(
+            "共 {total} {unit}；offset={} 已超出范围（可用 0–{}），本页没有内容",
+            self.offset,
+            total - 1
+        )
+    }
+
+    /// 分页回执的尾注：总数、本页范围、是否还有更多（有则给出下一页 offset）。
+    ///
+    /// 从头发起且一页列全时不产生尾注——小项目的结果与未分页时完全一致。
+    pub(super) fn note(&self, total: usize) -> String {
+        let window = self.window(total);
+        if window.len() == total {
+            return String::new();
+        }
+        if self.is_beyond(total) {
+            return format!(
+                "（offset={} 已超出范围：共 {total} 条，可用 0–{}）",
+                self.offset,
+                total - 1
+            );
+        }
+        let end = window.end;
+        if end < total {
+            format!(
+                "（共 {total} 条，显示第 {}–{end} 条；还有 {} 条未列出，传 offset={end} 查看后续或用过滤参数缩小范围）",
+                window.start + 1,
+                total - end
+            )
+        } else {
+            format!("（共 {total} 条，显示第 {}–{end} 条）", window.start + 1)
+        }
+    }
 }
 
 pub(super) fn get_str(args: &serde_json::Value, key: &str) -> Result<String, String> {
@@ -800,5 +985,63 @@ mod tests {
 
         // 一次取空：无论从哪个克隆取，都为空
         assert!(take_receipt_notes_from(ctx.receipt_notes()).is_empty());
+    }
+
+    /// 分页窗口的边界：offset 超出 / 等于总量、空集合、limit 的异常取值
+    #[test]
+    fn page_window_boundaries() {
+        use serde_json::json;
+        let window = |args: &serde_json::Value, total: usize| -> std::ops::Range<usize> {
+            Page::from_args(args, 10, 50).window(total)
+        };
+        // 缺省：从头发起，一页装不下就截到 limit
+        assert_eq!(window(&json!({}), 5), 0..5);
+        assert_eq!(window(&json!({}), 25), 0..10);
+        // offset 超出 / 恰好等于总量：空页（此前是 `total - end` 的 usize 下溢）
+        assert_eq!(window(&json!({ "offset": 100 }), 3), 3..3);
+        assert_eq!(window(&json!({ "offset": 3 }), 3), 3..3);
+        assert_eq!(window(&json!({ "offset": 2 }), 3), 2..3);
+        assert_eq!(window(&json!({ "offset": 5 }), 0), 0..0);
+        // limit：0 / 负数按缺省；超过上限收敛；字符串数字同样接受
+        assert_eq!(window(&json!({ "limit": 0 }), 25), 0..10);
+        assert_eq!(window(&json!({ "limit": -3 }), 25), 0..10);
+        assert_eq!(window(&json!({ "limit": 1000 }), 25), 0..25);
+        assert_eq!(window(&json!({ "limit": 1000 }), 80), 0..50);
+        assert_eq!(window(&json!({ "limit": "4", "offset": "6" }), 25), 6..10);
+        // 负 offset 按 0；非数字忽略
+        assert_eq!(window(&json!({ "offset": -5 }), 25), 0..10);
+        assert_eq!(window(&json!({ "offset": "abc", "limit": "x" }), 25), 0..10);
+        // 超出 i64 的整数 / 浮点数是「极大」而非缺省：offset 仍为空页，limit 收敛到上限
+        assert_eq!(window(&json!({ "offset": u64::MAX }), 25), 25..25);
+        assert_eq!(window(&json!({ "offset": 1e30 }), 25), 25..25);
+        assert_eq!(window(&json!({ "limit": u64::MAX }), 25), 0..25);
+        assert_eq!(window(&json!({ "limit": 1e30 }), 25), 0..25);
+        assert_eq!(window(&json!({ "limit": 2.0, "offset": 1.0 }), 25), 1..3);
+    }
+
+    /// 分页尾注：一页列全时无尾注；超出范围时明确说明，不出现倒序区间
+    #[test]
+    fn page_note_and_beyond() {
+        use serde_json::json;
+        let note =
+            |args: &serde_json::Value, total: usize| Page::from_args(args, 10, 50).note(total);
+        assert_eq!(note(&json!({}), 4), "", "一页列全时不产生尾注");
+        assert_eq!(note(&json!({}), 10), "");
+        assert_eq!(note(&json!({}), 0), "");
+        assert!(note(&json!({ "limit": 3 }), 10)
+            .contains("显示第 1–3 条；还有 7 条未列出，传 offset=3"));
+        assert!(note(&json!({ "offset": 7 }), 10).contains("显示第 8–10 条"));
+        assert!(!note(&json!({ "offset": 7 }), 10).contains("未列出"));
+
+        let page = Page::from_args(&json!({ "offset": 60 }), 10, 50);
+        assert!(page.is_beyond(60), "offset 等于总量即超出");
+        assert!(page.is_beyond(3));
+        assert!(!page.is_beyond(0), "空集合不算超出");
+        assert!(page.note(60).contains("offset=60 已超出范围"));
+        assert!(!page.note(60).contains("显示第"));
+        assert_eq!(
+            page.beyond_message(60, "条关系"),
+            "共 60 条关系；offset=60 已超出范围（可用 0–59），本页没有内容"
+        );
     }
 }

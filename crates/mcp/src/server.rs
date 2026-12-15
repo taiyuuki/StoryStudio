@@ -658,12 +658,13 @@ fn build_instructions(workspace: &Path, current: Option<&Path>, read_only: bool)
          工作区：{}\n{current_line}\
          项目管理：list_projects 列书，create_project 从零建书（建完自动切换），\
          switch_project 切换，get_current_project 查看当前。\n\
-         绑定项目后：先用 get_structure / get_project_stats 了解项目结构，\
-         用 search_text / search_entities 检索内容，\
-         读正文用 read_fragment_text / read_scene_full_text，\
-         动笔前用 prepare_writing 聚合上下文。\n\
+         绑定项目后：按需取上下文——改哪块读哪块，不必先把项目全量读一遍。\
+         get_structure / get_project_stats 看结构与进度，search_text / search_entities 检索内容，\
+         read_text 读正文（scope=fragment 单片段 / scene 整场景），动笔前用 prepare_writing 聚合上下文。\
          项目对象（卷 / 章 / 场景 / 片段 / 实体 / 线索等）一律用稳定 ID 引用，先查后用，\
          不要凭空猜测 ID。\n\
+         列表类查询（get_structure / get_threads / search_entities / find_mentions 等）结果过多时\
+         分页返回：按回执提示传 offset 翻页，或用过滤参数缩小范围。\
          修改类工具（create_* / update_* / write_fragment_text 等）会直接改写项目文件；\
          compile_check 可随时校验改动的一致性。",
         workspace.display()
@@ -675,8 +676,8 @@ fn build_instructions(workspace: &Path, current: Option<&Path>, read_only: bool)
         );
     } else {
         s.push_str(
-            "\n部分工具（ai_check_* / get_story_recap / design_chapters 等）会调用配置好的 \
-             AI 服务，耗时与费用由该 AI 档案决定。",
+            "\n部分工具（ai_check / profile_check / rewrite_fragment / get_story_recap / design_chapters 等）\
+             会调用配置好的 AI 服务，耗时与费用由该 AI 档案决定。",
         );
     }
     s
@@ -967,5 +968,99 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CallFailure::MethodNotFound(_)));
+    }
+    /// 合并前的旧工具名以兼容别名保留：tools/list 只列正式工具（不给调用方
+    /// 模型制造选择歧义），但按旧名调用照常执行；写工具的别名在只读模式下
+    /// 与正式名一样被拒——分类跟随目标工具，别名不能成为绕过只读的后门。
+    #[test]
+    fn legacy_aliases_execute_but_stay_gated() {
+        let tmp = tempfile::tempdir().unwrap();
+        story_project_format::init::init_project(tmp.path(), "alias-gate-test").unwrap();
+        let registry = story_studio_lib::unbound_tool_registry().unwrap();
+
+        let descriptors = build_tool_descriptors(&registry, false);
+        let listed: Vec<&str> = descriptors.iter().map(|t| t.name.as_ref()).collect();
+        let aliases = registry.alias_names();
+        assert!(
+            aliases.contains(&"read_scene_full_text"),
+            "合并前的旧名应保留为别名"
+        );
+        for alias in &aliases {
+            assert!(
+                !listed.contains(alias),
+                "别名 {alias} 不应出现在 tools/list"
+            );
+        }
+        assert!(
+            !listed.contains(&"load_tools"),
+            "MCP 一次性暴露全部工具，不挂 load_tools"
+        );
+
+        // 旧名照常执行（读工具：空项目上得到业务错误，而非「未知工具」）
+        let legacy = registry
+            .execute(
+                "get_thread_detail",
+                &serde_json::json!({ "thread_id": "t_none" }),
+            )
+            .expect("别名应可执行");
+        assert!(
+            matches!(legacy, Err(ref e) if e.contains("不存在")),
+            "{legacy:?}"
+        );
+        let merged = registry
+            .execute("get_threads", &serde_json::json!({ "thread_id": "t_none" }))
+            .expect("正式名应可执行");
+        assert_eq!(legacy, merged, "别名与正式入口的回执一致");
+
+        // 写工具的别名在只读模式下被拒
+        let registry = Arc::new(registry);
+        for write_alias in [
+            "remove_fragment_anchor",
+            "split_scene",
+            "merge_fragments",
+            "save_scene_summaries",
+        ] {
+            let err = execute_gated(
+                &registry,
+                true,
+                write_alias,
+                &serde_json::json!({ "fragment_id": "f_0001", "entity_id": "c_0001" }),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CallFailure::MethodNotFound(_)),
+                "只读模式应拒绝写工具别名 {write_alias}: {err:?}"
+            );
+        }
+        // 读工具的别名在只读模式下可用（通过只读闸门，停在业务校验）
+        let ok = execute_gated(
+            &registry,
+            true,
+            "get_thread_detail",
+            &serde_json::json!({ "thread_id": "t" }),
+        );
+        assert!(
+            matches!(ok, Err(CallFailure::ToolError(_))),
+            "读别名应通过只读闸门: {ok:?}"
+        );
+    }
+
+    /// initialize 的 instructions 是给外部 Agent 的使用引导：其中点名的工具必须存在
+    #[test]
+    fn instructions_reference_current_tool_names() {
+        let text = build_instructions(Path::new("/nonexistent"), None, false);
+        assert!(text.contains("read_text"), "{text}");
+        for stale in [
+            "read_scene_full_text",
+            "read_fragment_text",
+            "ai_check_pov",
+            "ai_check_*",
+        ] {
+            assert!(
+                !text.contains(stale),
+                "instructions 仍引用已合并的工具名 {stale}: {text}"
+            );
+        }
+        assert!(text.contains("分页"), "应提示列表查询的分页方式: {text}");
     }
 }

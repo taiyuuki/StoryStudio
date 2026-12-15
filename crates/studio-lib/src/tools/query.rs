@@ -24,7 +24,7 @@ use story_project_format::{
     ValidityDef,
 };
 
-use super::{format_brief, get_str, get_str_opt, object_schema, ToolContext};
+use super::{format_brief, get_str, get_str_opt, no_args, object_schema, Page, Prop, ToolContext};
 
 // ============================================================================
 // get_story_recap
@@ -68,21 +68,23 @@ impl Tool for GetStoryRecapTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "get_story_recap".into(),
-            description: "回顾已有正文：按章节→场景顺序输出故事进展。\
-            优先使用场景已保存的 summary；缺失时若 provider 可用则现场生成摘要并自动落盘（下次回顾直接复用）。\
-            用于动笔新章节前快速了解前情，避免逐个读 fragment 浪费 token。"
-                .into(),
+            description:
+                "回顾已有正文：按章节→场景顺序输出故事进展。优先使用场景已保存的 summary；\
+            缺失时会现场生成摘要并自动落盘（下次回顾直接复用，需调用 AI 服务）。\
+            用于快速了解前情，比逐个读片段省 token。"
+                    .into(),
             parameters: object_schema(vec![
                 (
                     "scope",
                     "string",
                     "范围：省略或 'all' 为全书回顾；'chapter:<id>' 限定单章（如 chapter:ch_01）",
                     false,
-                ),
-                (
+                )
+                    .into(),
+                Prop::enumerated(
                     "detail",
-                    "string",
-                    "详细度：brief（每场景一行）/ normal（默认，2-3句）/ detailed（含出场实体）",
+                    &["brief", "normal", "detailed"],
+                    "详细度：brief=每场景一行 / normal=默认，2-3 句 / detailed=含出场实体",
                     false,
                 ),
             ]),
@@ -482,11 +484,9 @@ impl Tool for GetRelationsTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "get_relations".into(),
-            description: "查询角色/实体之间的关系。可按实体 ID 或关系类型过滤，\
-            省略参数则列出全部关系。带生效区间的时变关系会显示边界；\
-            传 at_scene（场景 ID）只返回该叙事时点仍成立的关系——\
-            查\"某场景时这两人的关系\"必用此参数，否则会混入尚未生效/已过期的关系。\
-            用于核对人物关系网、检查关系一致性。"
+            description: "查询实体之间的关系。可按实体 ID 或关系类型过滤，省略则列出全部（分页）。\
+            带生效区间的时变关系会显示边界；传 at_scene（场景/片段 ID）只返回该叙事时点仍成立的关系——\
+            查\"某场景时这两人的关系\"必用此参数，否则会混入尚未生效/已过期的关系。"
                 .into(),
             parameters: object_schema(vec![
                 (
@@ -507,6 +507,8 @@ impl Tool for GetRelationsTool {
                     "叙事时点过滤（场景/片段 ID）：只返回该位置仍成立的关系（按生效区间与阅读序比较）",
                     false,
                 ),
+                ("limit", "integer", "最多返回条数（默认 50）", false),
+                ("offset", "integer", "跳过前多少条（分页，默认 0）", false),
             ]),
         }
     }
@@ -592,7 +594,13 @@ impl Tool for GetRelationsTool {
         } else {
             String::new()
         };
-        out.push_str(&format!("关系列表({}){scope_note}:\n", filtered.len()));
+        let total = filtered.len();
+        let paging = Page::from_args(arguments, 50, 200);
+        out.push_str(&format!("关系列表({total}){scope_note}:\n"));
+        if paging.is_beyond(total) {
+            out.push_str(&format!("  {}\n", paging.beyond_message(total, "条关系")));
+            return Ok(out);
+        }
         if filtered.is_empty() {
             if entity_filter.is_some() || type_filter.is_some() || at_scene.is_some() {
                 out.push_str("  （无匹配关系）");
@@ -602,7 +610,14 @@ impl Tool for GetRelationsTool {
             return Ok(out);
         }
 
-        for r in filtered {
+        // 分页：总数不变，只切出当前页
+        let window = paging.window(total);
+        let page: Vec<&RelationDef> = filtered
+            .into_iter()
+            .skip(window.start)
+            .take(window.len())
+            .collect();
+        for r in &page {
             let from_name = display_name(&r.from);
             let to_name = display_name(&r.to);
             let evidence = if r.evidence.is_empty() {
@@ -619,6 +634,10 @@ impl Tool for GetRelationsTool {
                 "  {}: {}({}) --{}--> {}({}){}{}\n",
                 r.id, from_name, r.from, r.relation, to_name, r.to, valid_note, evidence
             ));
+        }
+        let note = paging.note(total);
+        if !note.is_empty() {
+            out.push_str(&note);
         }
         Ok(out)
     }
@@ -687,12 +706,10 @@ impl Tool for QueryAssertionsTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "query_assertions".into(),
-            description: "查询知识库断言。可按主体实体、谓词、宾语、状态过滤，\
-            默认只返回 active 状态。用于核对角色当前状态（年龄/存活/持有物/位置等）、\
-            检查事实一致性。支持反向查询：predicate+object 组合（如 predicate=located_at\
-            +object=o_0004 查「谁在该地点」，predicate=holds+object=i_0002 查「某道具在\
-            谁手里」），不必拉全量自行筛选。predicate 如 alive/age/holds/located_at/\
-            member_of/identity。"
+            description: "查询知识库断言，可按主体、谓词、宾语、状态过滤，默认只返回 active。\
+            用于核对角色当前状态（年龄/存活/持有物/位置等）、检查事实一致性。\
+            支持反查：predicate+object 组合（如 predicate=located_at + object=o_0004 查「谁在该地点」），\
+            不必拉全量自行筛选。"
                 .into(),
             parameters: object_schema(vec![
                 (
@@ -700,26 +717,27 @@ impl Tool for QueryAssertionsTool {
                     "string",
                     "断言主体（实体 ID，如 c_0001）。省略则不限主体",
                     false,
-                ),
+                ).into(),
                 (
                     "predicate",
                     "string",
                     "谓词过滤（如 alive / age / holds / located_at）。省略则不限谓词",
                     false,
-                ),
+                ).into(),
                 (
                     "object",
                     "string",
-                    "宾语过滤（实体 ID 或值，如 o_0004 / true / 35）。与 predicate 组合可反查：\
-                    谁在某地、某物在谁手里。省略则不限宾语",
+                    "宾语过滤（实体 ID 或值，如 o_0004 / true / 35）。与 predicate 组合可反查。省略则不限宾语",
                     false,
-                ),
-                (
+                ).into(),
+                Prop::enumerated(
                     "status",
-                    "string",
-                    "状态过滤：active（默认）/ superseded / contradicted / all",
+                    &["active", "superseded", "contradicted", "all"],
+                    "状态过滤（默认 active）",
                     false,
                 ),
+                ("limit", "integer", "最多返回条数（默认 50）", false).into(),
+                ("offset", "integer", "跳过前多少条（分页，默认 0）", false).into(),
             ]),
         }
     }
@@ -767,7 +785,13 @@ impl Tool for QueryAssertionsTool {
             .collect();
 
         let mut out = String::new();
-        out.push_str(&format!("断言列表({}):\n", filtered.len()));
+        let total = filtered.len();
+        let paging = Page::from_args(arguments, 50, 200);
+        out.push_str(&format!("断言列表({total}):\n"));
+        if paging.is_beyond(total) {
+            out.push_str(&format!("  {}\n", paging.beyond_message(total, "条断言")));
+            return Ok(out);
+        }
         if filtered.is_empty() {
             if subject_filter.is_some() || predicate_filter.is_some() || object_filter.is_some() {
                 out.push_str("  （无匹配断言）");
@@ -777,7 +801,14 @@ impl Tool for QueryAssertionsTool {
             return Ok(out);
         }
 
-        for a in filtered {
+        // 分页：总数不变，只切出当前页
+        let window = paging.window(total);
+        let page: Vec<&AssertionDef> = filtered
+            .into_iter()
+            .skip(window.start)
+            .take(window.len())
+            .collect();
+        for a in &page {
             let subj_name = display_name(&a.subject);
             let status_display = if a.status.is_empty() {
                 "active"
@@ -798,6 +829,10 @@ impl Tool for QueryAssertionsTool {
                 "  {}: {}({}).{} = {} ({}){}{}\n",
                 a.id, subj_name, a.subject, a.predicate, a.object, status_display, valid, evidence
             ));
+        }
+        let note = paging.note(total);
+        if !note.is_empty() {
+            out.push_str(&note);
         }
         Ok(out)
     }
@@ -853,9 +888,9 @@ impl Tool for FindMentionsTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "find_mentions".into(),
-            description: "查找指定实体在正文片段中的出场记录（含显式锚点与隐式文本匹配）。\
-            返回出场列表 + 角色类型（appears/mentioned/referenced）+ 所属场景 + 正文摘要，\
-            最多列出 50 条；可用 scope（chapter:<id> / scene:<id>）限定章节或场景。\
+            description: "查找实体在正文中的出场记录（含显式锚点与隐式文本匹配）：\
+            出场列表 + 类型（appears/mentioned/referenced）+ 所属场景 + 正文摘要。\
+            可用 scope（chapter:<id> / scene:<id>）限定章节或场景，结果多时分页。\
             用于检查角色/道具的历史出场、核对一致性、避免重复描述。"
                 .into(),
             parameters: object_schema(vec![
@@ -864,6 +899,13 @@ impl Tool for FindMentionsTool {
                     "scope",
                     "string",
                     "范围：省略为全书；'chapter:<id>' 限定章节；'scene:<id>' 限定场景",
+                    false,
+                ),
+                ("limit", "integer", "最多列出的片段数（默认 50）", false),
+                (
+                    "offset",
+                    "integer",
+                    "跳过前多少个片段（分页，默认 0）",
                     false,
                 ),
             ]),
@@ -976,11 +1018,12 @@ impl Tool for FindMentionsTool {
             total_mentions
         ));
 
-        /// 单次列出的出场条数上限（高频实体全书几百条会撑爆上下文）
-        const MENTIONS_MAX_RESULTS: usize = 50;
-        let shown = grouped.len().min(MENTIONS_MAX_RESULTS);
+        // 分页：高频实体全书几百条会撑爆上下文，默认只列前 50 个片段
+        let total = grouped.len();
+        let paging = Page::from_args(arguments, 50, 200);
+        let window = paging.window(total);
 
-        for (frag_id, role, count) in grouped.iter().take(shown) {
+        for (frag_id, role, count) in &grouped[window.clone()] {
             let scene_title = document
                 .scene_of_fragment(frag_id)
                 .and_then(|sid| document.get_scene(sid))
@@ -1000,10 +1043,23 @@ impl Tool for FindMentionsTool {
                 frag_id, times, role, scene_title, text
             ));
         }
-        if grouped.len() > shown {
+        if paging.is_beyond(total) {
             out.push_str(&format!(
-                "  ……共 {} 个片段，已列出前 {shown} 条。请用 scope（chapter:<id> / scene:<id>）缩小范围查看其余出场。\n",
-                grouped.len()
+                "  ……{}。\n",
+                paging.beyond_message(total, "个片段")
+            ));
+        } else if window.start > 0 || window.end < total {
+            let end = window.end;
+            let more = total - end;
+            out.push_str(&format!(
+                "  ……共 {total} 个片段，已列出第 {}–{end} 条（{} 条）。{}",
+                window.start + 1,
+                window.len(),
+                if more > 0 {
+                    format!("还有 {more} 个片段未列出：传 offset={end} 查看后续，或用 scope（chapter:<id> / scene:<id>）缩小范围。\n")
+                } else {
+                    "\n".to_string()
+                }
             ));
         }
         Ok(out)
@@ -1023,7 +1079,7 @@ impl SearchTextTool {
     }
 }
 
-/// 搜索结果上限（超过则截断并提示）
+/// 单页默认列出的命中片段数（结果多时分页）
 const SEARCH_MAX_RESULTS: usize = 30;
 /// 单条命中上下文窗口（前后各取的字符数）
 const SEARCH_CONTEXT_CHARS: usize = 40;
@@ -1032,7 +1088,7 @@ impl Tool for SearchTextTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "search_text".into(),
-            description: "在正文片段中全文检索关键词，返回匹配片段及上下文。\
+            description: "在正文中全文检索关键词，返回匹配片段及上下文。\
             可限定范围（chapter:<id> 或 scene:<id>），默认全书。\
             用于查找物品/地点/角色的具体引用、核对前后描述一致性。"
                 .into(),
@@ -1042,6 +1098,13 @@ impl Tool for SearchTextTool {
                     "scope",
                     "string",
                     "范围：省略为全书；'chapter:<id>' 限定章节；'scene:<id>' 限定场景",
+                    false,
+                ),
+                ("limit", "integer", "最多列出摘录的片段数（默认 30）", false),
+                (
+                    "offset",
+                    "integer",
+                    "跳过前多少个匹配片段（分页，默认 0）",
                     false,
                 ),
             ]),
@@ -1075,9 +1138,11 @@ impl Tool for SearchTextTool {
         }
 
         let query_lower = query.to_lowercase();
-        // 记录 (fragment_id, scene_title, excerpt, count_in_fragment)
-        let mut hits: Vec<(StableId, String, String, usize)> = Vec::new();
+        // 命中的片段（阅读序）与各自的出现次数：分页以「命中片段」为单位，
+        // 表头的片段数是全部命中片段数，不是本页列出的条数
+        let mut matched: Vec<(StableId, usize)> = Vec::new();
         let mut total_occurrences: usize = 0;
+        let mut matched_fragments = 0;
 
         for (fid, frag) in document.all_fragments() {
             // scope 过滤
@@ -1096,67 +1161,109 @@ impl Tool for SearchTextTool {
                 }
             }
 
-            let text_lower = frag.text.to_lowercase();
-            // 遍历该 fragment 内的全部匹配，统计出现次数
-            let mut indices: Vec<usize> = text_lower
-                .match_indices(&query_lower)
-                .map(|(i, _)| i)
-                .collect();
-            if indices.is_empty() {
+            let count_in_fragment = frag.text.to_lowercase().match_indices(&query_lower).count();
+            if count_in_fragment == 0 {
                 continue;
             }
-            let count_in_fragment = indices.len();
             total_occurrences += count_in_fragment;
+            matched_fragments += 1;
+            matched.push((fid.clone(), count_in_fragment));
+        }
 
-            // 摘录条数受上限约束：接近上限后停止收集，但仍把已遍历的次数计入总数
-            if hits.len() >= SEARCH_MAX_RESULTS {
+        let paging = Page::from_args(arguments, SEARCH_MAX_RESULTS, 200);
+        let mut out = String::new();
+        let scope_desc = scope.as_deref().unwrap_or("全书");
+        out.push_str(&format!(
+            "搜索 '{}' 结果：共 {} 次出现，分布在 {} 个片段 [范围: {}]\n",
+            query, total_occurrences, matched_fragments, scope_desc
+        ));
+        if matched.is_empty() {
+            out.push_str("  （无匹配）");
+            return Ok(out);
+        }
+        if paging.is_beyond(matched_fragments) {
+            out.push_str(&format!(
+                "  {}\n",
+                paging.beyond_message(matched_fragments, "个片段命中")
+            ));
+            return Ok(out);
+        }
+
+        let window = paging.window(matched_fragments);
+        for (fid, cnt) in &matched[window.clone()] {
+            let Some(frag) = document.get_fragment(fid) else {
                 continue;
-            }
-
+            };
             let scene_title = document
                 .scene_of_fragment(fid)
                 .and_then(|s| document.get_scene(s))
                 .and_then(|s| s.title.clone())
                 .unwrap_or_else(|| "无标题".to_string());
-            // 取首个匹配位置构造摘录（最具代表性）
-            let first_idx = indices.swap_remove(0);
+            // 取首个匹配位置构造摘录（最具代表性）。范围是原文字节；高亮的
+            // 字符数按原文里实际命中的范围算（大小写折叠可能改变字节数与字符数）
+            let hit = find_ci(&frag.text, &query_lower).unwrap_or(0..0);
+            let hit_chars = frag.text.get(hit.clone()).map_or(0, |s| s.chars().count());
             let excerpt = build_excerpt(
                 &frag.text,
-                first_idx,
-                query.chars().count(),
+                hit.start,
+                hit_chars.max(1),
                 SEARCH_CONTEXT_CHARS,
             );
-            hits.push((fid.clone(), scene_title, excerpt, count_in_fragment));
-        }
-
-        let hit_fragments = hits.len();
-        let mut out = String::new();
-        let scope_desc = scope.as_deref().unwrap_or("全书");
-        out.push_str(&format!(
-            "搜索 '{}' 结果：共 {} 次出现，分布在 {} 个片段 [范围: {}]\n",
-            query, total_occurrences, hit_fragments, scope_desc
-        ));
-        if hits.is_empty() {
-            out.push_str("  （无匹配）");
-            return Ok(out);
-        }
-
-        for (fid, scene_title, excerpt, cnt) in &hits {
             out.push_str(&format!(
                 "  {} 场景「{}」 (×{}): \"{}\"\n",
                 fid, scene_title, cnt, excerpt
             ));
         }
-        if total_occurrences > SEARCH_MAX_RESULTS {
-            out.push_str(&format!(
-                "\n（摘录已达上限 {SEARCH_MAX_RESULTS}，已统计全部 {} 次出现；如需查看剩余片段的摘录，请缩小 scope 重试）",
-                total_occurrences
-            ));
+        let note = paging.note(matched_fragments);
+        if !note.is_empty() {
+            out.push_str(&format!("\n{note}"));
         }
         Ok(out)
     }
 }
 
+/// 在 `text` 里做大小写不敏感的查找，返回**原文**的字节范围。
+///
+/// 不能拿小写副本的字节偏移去切原文：[`str::to_lowercase`] 并不保长
+/// （"İ" 小写成 "i̇"，2 字节变 3 字节），偏移错位后会切在字符中间而 panic，
+/// 或者高亮到相邻的字符上。
+///
+/// 小写前后字节等长、且原文对应切片小写后确实是关键词时，偏移一一对应
+/// （绝大多数文本走这条快路径）；否则把小写副本里的命中区间逐字符映射回
+/// 原文——原文字符的小写形态与命中区间有交集，就算命中的一部分。
+fn find_ci(text: &str, needle_lower: &str) -> Option<std::ops::Range<usize>> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let lowered = text.to_lowercase();
+    let hit = lowered.find(needle_lower)?;
+    let hit_end = hit + needle_lower.len();
+    if lowered.len() == text.len()
+        && text
+            .get(hit..hit_end)
+            .is_some_and(|slice| slice.to_lowercase() == needle_lower)
+    {
+        return Some(hit..hit_end);
+    }
+
+    let low_len = |ch: char| ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+    let mut lowered_pos = 0usize;
+    let mut start = None;
+    let mut end = text.len();
+    for (orig_start, ch) in text.char_indices() {
+        if lowered_pos >= hit_end {
+            // 这个字符已在命中区间之后：命中到此为止
+            end = orig_start;
+            break;
+        }
+        let width = low_len(ch);
+        if start.is_none() && lowered_pos + width > hit {
+            start = Some(orig_start);
+        }
+        lowered_pos += width;
+    }
+    Some(start?..end)
+}
 /// 构造带上下文窗的摘录，用【】标记命中片段
 pub(crate) fn build_excerpt(
     text: &str,
@@ -1225,9 +1332,9 @@ impl Tool for GetCharacterStateTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "get_character_state".into(),
-            description: "获取某角色的当前状态快照：聚合所有 active 断言（年龄/存活/持有物/位置/\
-            身份等）+ 关系网 + 最近出场。用于写涉及该角色的场景前，快速了解其当前状态，\
-            避免描述前后矛盾。省略 entity_id 时默认取写作最前沿场景的 POV 角色。"
+            description: "获取角色的当前状态快照：active 断言（年龄/存活/持有物/位置/身份等）+ 关系网 + 最近出场。\
+            写涉及该角色的场景前用它了解现状，避免描述前后矛盾。\
+            省略 entity_id 时默认取写作最前沿场景的 POV 角色。"
                 .into(),
             parameters: object_schema(vec![(
                 "entity_id",
@@ -1482,10 +1589,10 @@ impl Tool for GetProjectStatsTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "get_project_stats".into(),
-            description: "获取项目整体统计：字数、章节/场景/片段数、实体/关系/断言数、\
-            线索状态分布。用于了解项目规模、写作进度、设定密度。"
+            description: "获取项目整体统计：字数、章节/场景/片段数、实体/关系/断言数、线索状态分布、脉络进度。\
+            用于了解项目规模、写作进度与设定密度。"
                 .into(),
-            parameters: object_schema(vec![]),
+            parameters: no_args(),
         }
     }
 
@@ -1677,8 +1784,17 @@ mod tests {
             .execute(&serde_json::json!({"entity_id": "c_0001"}))
             .unwrap();
         assert!(out.contains("60 个片段"), "{out}");
-        assert!(out.contains("已列出前 50 条"), "{out}");
+        assert!(out.contains("已列出第 1–50 条（50 条）"), "{out}");
+        assert!(out.contains("还有 10 个片段未列出"), "{out}");
+        assert!(out.contains("offset=50"), "{out}");
         assert!(out.contains("scope"), "{out}");
+
+        // 翻页：offset=50 取到余下 10 个片段，不再提示还有更多
+        let out = tool
+            .execute(&serde_json::json!({"entity_id": "c_0001", "offset": 50}))
+            .unwrap();
+        assert!(out.contains("已列出第 51–60 条（10 条）"), "{out}");
+        assert!(!out.contains("未列出"), "{out}");
 
         // scope 限定章节：该章 30 条全列，无截断提示、无他章条目
         let out = tool
@@ -2461,5 +2577,160 @@ race = "鬼修"
             out.contains("档案: c_0009，阴司判官，鬼修"),
             "未出场角色也应有档案摘要行: {out}"
         );
+    }
+
+    /// 分页边界（回归）：`offset` 超出总量时 find_mentions / search_text 曾因
+    /// `total - end` 的 usize 下溢 panic。现在各列表查询都明确回报「已超出
+    /// 范围」，offset 恰好等于总量、远大于总量时都不出现倒序区间
+    #[test]
+    fn list_queries_report_offset_beyond_total() {
+        let tmp = setup_test_project();
+        write_fixture_with_summary(tmp.path());
+        write_knowledge_fixture(tmp.path());
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+        let cases: Vec<(&str, Box<dyn Tool>, serde_json::Value)> = vec![
+            (
+                "find_mentions",
+                Box::new(FindMentionsTool::new(ctx.clone())),
+                serde_json::json!({ "entity_id": "c_0001" }),
+            ),
+            (
+                "search_text",
+                Box::new(SearchTextTool::new(ctx.clone())),
+                serde_json::json!({ "query": "客栈" }),
+            ),
+            (
+                "get_relations",
+                Box::new(GetRelationsTool::new(ctx.clone())),
+                serde_json::json!({}),
+            ),
+            (
+                "query_assertions",
+                Box::new(QueryAssertionsTool::new(ctx.clone())),
+                serde_json::json!({}),
+            ),
+        ];
+        for (name, tool, mut args) in cases {
+            // 数据量小于缺省页大小：一页列全，没有尾注
+            let full = tool.execute(&args).unwrap();
+            assert!(!full.contains("超出范围"), "{name}: {full}");
+            assert!(!full.contains("显示第"), "{name}: {full}");
+            // 这些查询最多 2 条数据：offset=1 是合法的末页（或单条数据的空页）
+            args["offset"] = serde_json::json!(1);
+            let out = tool.execute(&args).unwrap();
+            assert!(
+                out.contains("已超出范围") || out.contains("显示第 2–2 条"),
+                "{name} offset=1: {out}"
+            );
+            // offset ≥ 总量（含恰好等于、远大于、超出 i64 的极大值）：明确回报超出范围
+            for offset in [2usize, 3, 99, usize::MAX] {
+                args["offset"] = serde_json::json!(offset);
+                let out = tool.execute(&args).unwrap();
+                assert!(out.contains("已超出范围"), "{name} offset={offset}: {out}");
+                assert!(!out.contains("显示第"), "{name} 不应出现倒序区间: {out}");
+            }
+        }
+    }
+
+    /// search_text 的表头统计全部命中片段数（不是本页列出的条数），分页以
+    /// 命中片段为单位
+    #[test]
+    fn search_text_pages_by_matched_fragment_and_counts_all() {
+        let tmp = setup_test_project();
+        let dir = tmp.path();
+        let paths = ProjectPaths::new(dir);
+        let ch = crate::mutations::create_chapter(&paths, "第一章").unwrap();
+        let sc = crate::mutations::create_scene(&paths, &ch, "渡口", None).unwrap();
+        for i in 1..=5 {
+            crate::mutations::create_fragment(&paths, &sc, &format!("第{i}次提及信物。")).unwrap();
+        }
+        let tool = SearchTextTool::new(ToolContext::new(dir.to_path_buf()));
+        let rows = |out: &str| out.matches(" 场景「").count();
+
+        let first = tool
+            .execute(&serde_json::json!({ "query": "信物", "limit": 2 }))
+            .unwrap();
+        assert!(
+            first.contains("分布在 5 个片段"),
+            "表头应是总命中片段数: {first}"
+        );
+        assert!(
+            first.contains("共 5 条，显示第 1–2 条；还有 3 条未列出，传 offset=2"),
+            "{first}"
+        );
+        assert_eq!(rows(&first), 2, "本页只列 2 条: {first}");
+
+        let last = tool
+            .execute(&serde_json::json!({ "query": "信物", "offset": 2 }))
+            .unwrap();
+        assert!(last.contains("分布在 5 个片段"), "{last}");
+        assert!(last.contains("显示第 3–5 条"), "{last}");
+        assert!(!last.contains("未列出"), "{last}");
+        assert_eq!(rows(&last), 3, "{last}");
+
+        // offset 恰好等于 / 超出命中片段数：空页而非下溢
+        for offset in [5usize, 6, 50] {
+            let out = tool
+                .execute(&serde_json::json!({ "query": "信物", "offset": offset }))
+                .unwrap();
+            assert!(
+                out.contains(&format!("offset={offset} 已超出范围")),
+                "{out}"
+            );
+            assert_eq!(rows(&out), 0, "{out}");
+        }
+        // limit 异常取值：0 / 负数按缺省，一页列全
+        for limit in [0, -1] {
+            let out = tool
+                .execute(&serde_json::json!({ "query": "信物", "limit": limit }))
+                .unwrap();
+            assert_eq!(rows(&out), 5, "limit={limit}: {out}");
+        }
+    }
+
+    /// 大小写不敏感查找返回的是原文字节范围。
+    ///
+    /// 回归：此前直接拿小写副本的字节偏移去切原文。"İ" 小写成 "i̇"（2 字节变
+    /// 3 字节），偏移错位后切在字符中间直接 panic。
+    #[test]
+    fn find_ci_maps_hit_back_to_original_bytes() {
+        // 字节等长：偏移一一对应
+        assert_eq!(find_ci("AbC", "ab"), Some(0..2));
+        assert_eq!(find_ci("xAbC", "bc"), Some(2..4));
+        // "İ风声"：小写后是 "i̇风声"，风声 在小写副本里从第 3 字节开始，
+        // 在原文里从第 2 字节开始
+        assert_eq!(find_ci("İ风声", "风声"), Some(2..8));
+        // 关键词落在某个原文字符的小写展开里：整个原文字符算作命中
+        assert_eq!(find_ci("xİy", "i"), Some(1..3));
+        // 总字节恰好相等但逐字符错位（ẞ 变短、İ 变长）：快路径的校验不通过，走逐字符映射
+        assert_eq!(find_ci("ẞİ", "ßi"), Some(0..5));
+        // 不命中 / 空关键词
+        assert_eq!(find_ci("abc", "z"), None);
+        assert_eq!(find_ci("abc", ""), None);
+    }
+
+    /// 回归：正文含 İ 时搜索不再 panic，摘录与高亮落在正确的字符上
+    #[test]
+    fn search_text_handles_length_changing_case_folding() {
+        let tmp = setup_test_project();
+        let dir = tmp.path();
+        let paths = ProjectPaths::new(dir);
+        let ch = crate::mutations::create_chapter(&paths, "第一章").unwrap();
+        let sc = crate::mutations::create_scene(&paths, &ch, "渡口", None).unwrap();
+        crate::mutations::create_fragment(&paths, &sc, "İ风声掠过檐角，船已离岸。").unwrap();
+        let tool = SearchTextTool::new(ToolContext::new(dir.to_path_buf()));
+
+        let out = tool
+            .execute(&serde_json::json!({ "query": "风声" }))
+            .unwrap();
+        assert!(out.contains("分布在 1 个片段"), "{out}");
+        assert!(
+            out.contains("İ【风声】掠过檐角"),
+            "高亮应落在原文的风声上: {out}"
+        );
+
+        // 关键词落在 İ 的小写展开里：整个 İ 被高亮，而不是切到半个字符
+        let out = tool.execute(&serde_json::json!({ "query": "İ" })).unwrap();
+        assert!(out.contains("【İ】风声"), "{out}");
     }
 }

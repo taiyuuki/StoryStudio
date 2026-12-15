@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use story_ai_runtime::{
     current_chat, Agent, AgentConfig, AgentFactory, AgentStep, AgentTrace, AiProvider,
-    DeltaCallback, SessionStore, StepCallback, Tool, ToolDef, ToolRegistry,
+    DeltaCallback, SessionStore, StepCallback, Tool, ToolDef, ToolGroup, ToolRegistry,
 };
 
 use crate::error::StudioError;
@@ -55,6 +55,11 @@ impl Tool for AskUserTool {
                 "required": ["question"]
             }),
         }
+    }
+
+    /// 等待用户回答期间阻塞，且依赖调用线程上的会话上下文——始终单独执行
+    fn is_interactive(&self) -> bool {
+        true
     }
 
     fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
@@ -206,6 +211,20 @@ pub fn create_tool_registry_for_agent(dir: &Path, provider: Arc<dyn AiProvider>)
     create_tool_registry_with(dir, provider, false)
 }
 
+/// 注册辅助：按分组注册只读（不改动项目文档树）/ 写工具。
+///
+/// 读写分类与分组都只在注册点声明一次——执行闸门（读共享 / 写排他）、
+/// MCP 只读模式的暴露表、Agent 的按需加载都从这里取。
+type G = ToolGroup;
+
+fn ro(registry: &mut ToolRegistry, groups: &[G], tool: impl Tool + 'static) {
+    registry.register_readonly_with_groups(Box::new(tool), groups);
+}
+
+fn wr(registry: &mut ToolRegistry, groups: &[G], tool: impl Tool + 'static) {
+    registry.register_with_groups(Box::new(tool), groups);
+}
+
 fn create_tool_registry_with(
     dir: &Path,
     provider: Arc<dyn AiProvider>,
@@ -217,84 +236,153 @@ fn create_tool_registry_with(
     let anchor_delivery = ctx.anchor_delivery().clone();
     let receipt_notes = ctx.receipt_notes().clone();
     let mut registry = ToolRegistry::new();
-    registry.register_readonly(Box::new(AskUserTool));
-    registry.register_readonly(Box::new(PrepareWritingTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetWritingGuideTool::new(ctx.clone())));
-    registry.register(Box::new(CreateEntityTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(SearchEntitiesTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetEntityDetailTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(ProfileCheckTool::new(ctx.clone())));
-    registry.register(Box::new(DeleteEntityTool::new(ctx.clone())));
-    registry.register(Box::new(MergeEntitiesTool::new(ctx.clone())));
-    registry.register(Box::new(RevealCharacterNameTool::new(ctx.clone())));
+
+    // 注册顺序即暴露顺序：常驻工具排最前，其后按分组归拢。
+    // Agent 按分组加载时新工具只追加在尾部，已发送的定义前缀不挪位。
+    let c = &mut registry;
+    let ctx = &ctx;
+
+    // —— core（常驻）：基础查询、用户交互、正文读取 ——
+    ro(c, &[G::Core], AskUserTool);
+    ro(c, &[G::Core], GetStructureTool::new(ctx.clone()));
+    ro(c, &[G::Core], GetProjectStatsTool::new(ctx.clone()));
+    ro(c, &[G::Core], SearchEntitiesTool::new(ctx.clone()));
+    ro(c, &[G::Core], GetEntityDetailTool::new(ctx.clone()));
+    ro(c, &[G::Core], SearchTextTool::new(ctx.clone()));
+    ro(c, &[G::Core], ReadTextTool::new(ctx.clone()));
+    ro(c, &[G::Core], CompileCheckTool::new(ctx.clone()));
+
+    // —— writing：动笔准备、正文写作、续写 ——
+    ro(c, &[G::Writing], PrepareWritingTool::new(ctx.clone()));
+    ro(c, &[G::Writing], GetWritingGuideTool::new(ctx.clone()));
     // 会写回 structure.toml（现场生成的场景摘要落盘）——必须持写锁
-    registry.register(Box::new(GetStoryRecapTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetRelationsTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(QueryAssertionsTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetCharacterStateTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(FindMentionsTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(SearchTextTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetProjectStatsTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetSceneContextTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(CompileCheckTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetStructureTool::new(ctx.clone())));
-    registry.register(Box::new(CreateSceneTool::new(ctx.clone())));
-    registry.register(Box::new(CreateChapterTool::new(ctx.clone())));
-    registry.register(Box::new(UpdateSceneTool::new(ctx.clone())));
-    registry.register(Box::new(SaveSceneSummariesTool::new(ctx.clone())));
-    registry.register(Box::new(RepairProjectTool::new(ctx.clone())));
-    registry.register(Box::new(DeleteSceneTool::new(ctx.clone())));
-    registry.register(Box::new(SplitSceneTool::new(ctx.clone())));
-    registry.register(Box::new(MergeScenesTool::new(ctx.clone())));
-    registry.register(Box::new(UpdateChapterTool::new(ctx.clone())));
-    registry.register(Box::new(DeleteChapterTool::new(ctx.clone())));
-    registry.register(Box::new(AddAssertionTool::new(ctx.clone())));
-    registry.register(Box::new(RetireAssertionTool::new(ctx.clone())));
-    registry.register(Box::new(RefreshEvidenceTool::new(ctx.clone())));
-    registry.register(Box::new(AddRelationTool::new(ctx.clone())));
-    registry.register(Box::new(RemoveRelationTool::new(ctx.clone())));
-    registry.register(Box::new(UpdateRelationTool::new(ctx.clone())));
-    registry.register(Box::new(CreateThreadTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetThreadsTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetThreadDetailTool::new(ctx.clone())));
-    registry.register(Box::new(UpdateThreadTool::new(ctx.clone())));
-    registry.register(Box::new(AdvanceThreadTool::new(ctx.clone())));
-    registry.register(Box::new(SetThreadKnowledgeTool::new(ctx.clone())));
-    registry.register(Box::new(DeleteThreadTool::new(ctx.clone())));
-    registry.register(Box::new(WriteFragmentTextTool::new(ctx.clone())));
-    registry.register(Box::new(EditFragmentTextTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(ReadFragmentTextTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(ReadSceneFullTextTool::new(ctx.clone())));
-    registry.register(Box::new(AppendFragmentTextTool::new(ctx.clone())));
-    registry.register(Box::new(DeleteFragmentTool::new(ctx.clone())));
-    registry.register(Box::new(RewriteFragmentTool::new(ctx.clone())));
-    registry.register(Box::new(SplitFragmentTool::new(ctx.clone())));
-    registry.register(Box::new(MergeFragmentsTool::new(ctx.clone())));
-    registry.register(Box::new(MoveFragmentTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(ListFragmentVersionsTool::new(ctx.clone())));
-    registry.register(Box::new(RestoreFragmentVersionTool::new(ctx.clone())));
-    registry.register(Box::new(SetFragmentAnchorTool::new(ctx.clone())));
-    registry.register(Box::new(RemoveFragmentAnchorTool::new(ctx.clone())));
-    registry.register(Box::new(AnchorFragmentsTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(ListUnresolvedRefsTool::new(ctx.clone())));
-    registry.register(Box::new(ResolveUnresolvedRefTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(AiCheckTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(AiCheckPovTool::new(ctx.clone())));
-    registry.register(Box::new(UpdateEntityTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetOutlineTool::new(ctx.clone())));
-    registry.register(Box::new(SetOutlineItemTool::new(ctx.clone())));
-    registry.register(Box::new(UpdateOutlineItemTool::new(ctx.clone())));
-    registry.register(Box::new(DeleteOutlineItemTool::new(ctx.clone())));
-    registry.register(Box::new(DesignChaptersTool::new(ctx.clone())));
-    registry.register(Box::new(PopulateScenesFromBeatsTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetChapterOutlineTool::new(ctx.clone())));
-    registry.register(Box::new(UpdateChapterOutlineTool::new(ctx.clone())));
-    registry.register(Box::new(DeleteChapterOutlineTool::new(ctx.clone())));
-    registry.register_readonly(Box::new(GetWorldviewTool::new(ctx.clone())));
-    registry.register(Box::new(SetWorldviewItemTool::new(ctx.clone())));
-    registry.register(Box::new(SetTimelineErasTool::new(ctx.clone())));
-    registry.register(Box::new(UpdateWorldviewItemTool::new(ctx.clone())));
-    registry.register(Box::new(DeleteWorldviewItemTool::new(ctx.clone())));
+    wr(c, &[G::Writing], GetStoryRecapTool::new(ctx.clone()));
+    wr(c, &[G::Writing], WriteFragmentTextTool::new(ctx.clone()));
+    wr(c, &[G::Writing], AppendFragmentTextTool::new(ctx.clone()));
+
+    // —— editing：正文修改、改写 ——
+    wr(c, &[G::Editing], EditFragmentTextTool::new(ctx.clone()));
+    wr(c, &[G::Editing], RewriteFragmentTool::new(ctx.clone()));
+
+    // —— structure：章节、场景、片段的结构管理 ——
+    wr(c, &[G::Structure], CreateSceneTool::new(ctx.clone()));
+    wr(c, &[G::Structure], CreateChapterTool::new(ctx.clone()));
+    wr(c, &[G::Structure], UpdateChapterTool::new(ctx.clone()));
+    wr(c, &[G::Structure], DeleteChapterTool::new(ctx.clone()));
+    wr(c, &[G::Structure], UpdateSceneTool::new(ctx.clone()));
+    // 兼容工具：合并前的批量保存摘要入口（不进列表，分组跟随 update_scene）
+    c.register_legacy(
+        Box::new(SaveSceneSummariesTool::new(ctx.clone())),
+        false,
+        "update_scene",
+    );
+    wr(c, &[G::Structure], DeleteSceneTool::new(ctx.clone()));
+    wr(c, &[G::Structure], SplitContentTool::new(ctx.clone()));
+    wr(c, &[G::Structure], MergeContentTool::new(ctx.clone()));
+    wr(c, &[G::Structure], MoveFragmentTool::new(ctx.clone()));
+    wr(c, &[G::Structure], DeleteFragmentTool::new(ctx.clone()));
+
+    // —— entity：角色、地点、道具、组织 ——
+    wr(c, &[G::Entity], CreateEntityTool::new(ctx.clone()));
+    wr(c, &[G::Entity], UpdateEntityTool::new(ctx.clone()));
+    wr(c, &[G::Entity], DeleteEntityTool::new(ctx.clone()));
+    wr(c, &[G::Entity], MergeEntitiesTool::new(ctx.clone()));
+    wr(c, &[G::Entity], RevealCharacterNameTool::new(ctx.clone()));
+    // 档案一致性核对：既是实体核查也是交付前自检的一环
+    ro(
+        c,
+        &[G::Entity, G::Check],
+        ProfileCheckTool::new(ctx.clone()),
+    );
+    // 角色状态快照：断言 + 关系 + 出场
+    ro(
+        c,
+        &[G::Entity, G::Knowledge],
+        GetCharacterStateTool::new(ctx.clone()),
+    );
+    ro(c, &[G::Entity], FindMentionsTool::new(ctx.clone()));
+
+    // —— knowledge：断言、关系、证据 ——
+    wr(c, &[G::Knowledge], AddAssertionTool::new(ctx.clone()));
+    wr(c, &[G::Knowledge], RetireAssertionTool::new(ctx.clone()));
+    wr(c, &[G::Knowledge], RefreshEvidenceTool::new(ctx.clone()));
+    wr(c, &[G::Knowledge], AddRelationTool::new(ctx.clone()));
+    wr(c, &[G::Knowledge], RemoveRelationTool::new(ctx.clone()));
+    wr(c, &[G::Knowledge], UpdateRelationTool::new(ctx.clone()));
+    ro(c, &[G::Knowledge], GetRelationsTool::new(ctx.clone()));
+    ro(c, &[G::Knowledge], QueryAssertionsTool::new(ctx.clone()));
+
+    // —— thread：伏笔、线索、观察者认知 ——
+    wr(c, &[G::Thread], CreateThreadTool::new(ctx.clone()));
+    ro(c, &[G::Thread], GetThreadsTool::new(ctx.clone()));
+    wr(c, &[G::Thread], UpdateThreadTool::new(ctx.clone()));
+    wr(c, &[G::Thread], AdvanceThreadTool::new(ctx.clone()));
+    wr(c, &[G::Thread], DeleteThreadTool::new(ctx.clone()));
+    wr(c, &[G::Thread], SetThreadKnowledgeTool::new(ctx.clone()));
+
+    // —— outline：故事大纲 ——
+    ro(c, &[G::Outline], GetOutlineTool::new(ctx.clone()));
+    wr(c, &[G::Outline], SetOutlineItemTool::new(ctx.clone()));
+    wr(c, &[G::Outline], UpdateOutlineItemTool::new(ctx.clone()));
+    wr(c, &[G::Outline], DeleteOutlineItemTool::new(ctx.clone()));
+
+    // —— planning：章节脉络、节拍规划 ——
+    wr(c, &[G::Planning], DesignChaptersTool::new(ctx.clone()));
+    ro(c, &[G::Planning], GetChapterOutlineTool::new(ctx.clone()));
+    wr(
+        c,
+        &[G::Planning],
+        UpdateChapterOutlineTool::new(ctx.clone()),
+    );
+    wr(
+        c,
+        &[G::Planning],
+        DeleteChapterOutlineTool::new(ctx.clone()),
+    );
+    wr(
+        c,
+        &[G::Planning],
+        PopulateScenesFromBeatsTool::new(ctx.clone()),
+    );
+
+    // —— worldview：世界观、纪元历法 ——
+    ro(c, &[G::Worldview], GetWorldviewTool::new(ctx.clone()));
+    wr(c, &[G::Worldview], SetWorldviewItemTool::new(ctx.clone()));
+    wr(c, &[G::Worldview], SetTimelineErasTool::new(ctx.clone()));
+    wr(
+        c,
+        &[G::Worldview],
+        UpdateWorldviewItemTool::new(ctx.clone()),
+    );
+    wr(
+        c,
+        &[G::Worldview],
+        DeleteWorldviewItemTool::new(ctx.clone()),
+    );
+
+    // —— anchor：实体锚定、未锚定指代处置 ——
+    wr(c, &[G::Anchor], AnchorFragmentsTool::new(ctx.clone()));
+    ro(c, &[G::Anchor], ListUnresolvedRefsTool::new(ctx.clone()));
+    wr(c, &[G::Anchor], ResolveUnresolvedRefTool::new(ctx.clone()));
+    wr(c, &[G::Anchor], SetFragmentAnchorTool::new(ctx.clone()));
+
+    // —— check：AI 味、视角越权检测 ——
+    ro(c, &[G::Check], AiCheckTool::new(ctx.clone()));
+
+    // —— history：版本历史、恢复 ——
+    ro(c, &[G::History], ListFragmentVersionsTool::new(ctx.clone()));
+    wr(
+        c,
+        &[G::History],
+        RestoreFragmentVersionTool::new(ctx.clone()),
+    );
+
+    // —— maintenance：项目修复、数据维护 ——
+    wr(c, &[G::Maintenance], RepairProjectTool::new(ctx.clone()));
+
+    register_legacy_aliases(&mut registry);
+    set_preload_keywords(&mut registry);
+
     // 全部工具套项目闸门：桌面端妙笔、MCP（stdio / 内嵌 HTTP）、CLI
     // 的每一次工具调用都经同一把 ProjectLock（进程内 RwLock + 跨进程
     // 文件锁）排队。读写分类由注册点声明、经 map_tools 透传给闸门——
@@ -309,6 +397,228 @@ fn create_tool_registry_with(
             receipt_notes: receipt_notes.clone(),
         })
     })
+}
+
+/// 给旧参数补一个字段（别名参数映射用）
+fn with_arg(args: &serde_json::Value, key: &str, value: &str) -> serde_json::Value {
+    let mut mapped = args.clone();
+    mapped[key] = serde_json::Value::String(value.to_string());
+    mapped
+}
+
+/// 旧工具名的兼容别名。
+///
+/// 工具合并后旧入口按名调用照常执行：MCP 老客户端、用户自定义系统提示词
+/// （`prompts/agent_project.md`）里写死的旧名都靠它继续工作。别名不进任何
+/// 工具列表（不给模型制造选择歧义），读写分类跟随目标工具——写工具的旧名
+/// 在 MCP 只读模式下同样被拒。
+///
+/// 这里登记的都是「参数换个形状、语义完全相同」的别名。语义与合并后工具
+/// 不同的旧入口（`save_scene_summaries`：字段白名单 + 非空校验）不能映射，
+/// 以兼容工具的形式保留独立执行体（[`ToolRegistry::register_legacy`]）。
+fn register_legacy_aliases(registry: &mut ToolRegistry) {
+    // read_fragment_text / read_scene_full_text → read_text(scope, id)
+    registry.register_alias_mapped(
+        "read_fragment_text",
+        "read_text",
+        |a| serde_json::json!({ "scope": "fragment", "id": a["fragment_id"] }),
+    );
+    registry.register_alias_mapped(
+        "read_scene_full_text",
+        "read_text",
+        |a| serde_json::json!({ "scope": "scene", "id": a["scene_id"] }),
+    );
+    // get_thread_detail → get_threads(thread_id)
+    registry.register_alias("get_thread_detail", "get_threads");
+    // remove_fragment_anchor → set_fragment_anchor(op=remove)
+    registry.register_alias_mapped("remove_fragment_anchor", "set_fragment_anchor", |a| {
+        with_arg(a, "op", "remove")
+    });
+    // get_scene_context → prepare_writing(mode=brief)
+    registry.register_alias_mapped("get_scene_context", "prepare_writing", |a| {
+        with_arg(a, "mode", "brief")
+    });
+    // split_scene / split_fragment → split_content(scope, id, at)
+    registry.register_alias_mapped("split_scene", "split_content", |a| {
+        serde_json::json!({
+            "scope": "scene",
+            "id": a["scene_id"],
+            "at": a["at_fragment_id"],
+            "new_title": a["new_title"],
+        })
+    });
+    registry.register_alias_mapped(
+        "split_fragment",
+        "split_content",
+        |a| serde_json::json!({ "scope": "fragment", "id": a["fragment_id"], "at": a["split_at"] }),
+    );
+    // merge_scenes / merge_fragments → merge_content(scope, ...)
+    registry.register_alias_mapped("merge_scenes", "merge_content", |a| {
+        with_arg(a, "scope", "scene")
+    });
+    registry.register_alias_mapped("merge_fragments", "merge_content", |a| {
+        with_arg(a, "scope", "fragment")
+    });
+    // ai_check_pov → ai_check(type=pov, scope=scene)
+    registry.register_alias_mapped(
+        "ai_check_pov",
+        "ai_check",
+        |a| serde_json::json!({ "type": "pov", "scope": "scene", "id": a["scene_id"] }),
+    );
+    // save_scene_summaries 不走参数映射：旧入口的校验口径（只写摘要、拒绝空摘要）
+    // 映射表达不了，保留独立执行体，见 create_tool_registry_with 里的 register_legacy
+}
+
+/// 关键词预加载规则用的词表
+const WRITE_WORDS: &[&str] = &[
+    "续写",
+    "接着写",
+    "继续写",
+    "往下写",
+    "写一章",
+    "写下一章",
+    "写这章",
+    "写第",
+    "写正文",
+    "写一段",
+    "写一幕",
+    "写个场景",
+    "动笔",
+    "开写",
+    "新章节",
+    "下一章",
+    "扩写",
+    "写作",
+    "回顾",
+];
+const EDIT_WORDS: &[&str] = &[
+    "润色",
+    "改写",
+    "修改正文",
+    "改正文",
+    "重写",
+    "精简",
+    "删减",
+    "改稿",
+    "修文",
+    "改这段",
+    "改一下",
+    "换个写法",
+];
+const CHECK_WORDS: &[&str] = &[
+    "检测",
+    "自查",
+    "ai味",
+    "ai 味",
+    "审校",
+    "校对",
+    "越权",
+    "一致性",
+    "矛盾",
+];
+const ANCHOR_WORDS: &[&str] = &["锚定", "指代", "占位", "匿名"];
+const ENTITY_WORDS: &[&str] = &[
+    "角色", "人物", "地点", "道具", "组织", "势力", "建档", "档案", "实体", "宗门", "门派", "设定",
+];
+const KNOWLEDGE_WORDS: &[&str] = &["断言", "关系", "事实", "证据"];
+const THREAD_WORDS: &[&str] = &[
+    "线索",
+    "伏笔",
+    "埋线",
+    "填坑",
+    "回收",
+    "悬念",
+    "知情",
+    "认知",
+    "信息流",
+    "暗线",
+];
+const OUTLINE_WORDS: &[&str] = &[
+    "大纲",
+    "故事线",
+    "弧线",
+    "分卷",
+    "卷结构",
+    "梗概",
+    "主线",
+    "前提",
+];
+const PLANNING_WORDS: &[&str] = &[
+    "脉络",
+    "规划",
+    "节拍",
+    "章纲",
+    "安排章节",
+    "设计章节",
+    "后续章节",
+    "接下来的章",
+];
+const WORLDVIEW_WORDS: &[&str] = &[
+    "世界观",
+    "体系",
+    "纪元",
+    "历法",
+    "背景设定",
+    "世界设定",
+    "设定集",
+    "时间线",
+];
+const HISTORY_WORDS: &[&str] = &["版本", "历史", "回滚", "恢复", "撤销", "还原"];
+const STRUCTURE_WORDS: &[&str] = &[
+    "章节结构",
+    "新建章节",
+    "创建章节",
+    "增加章节",
+    "添加章节",
+    "删除章节",
+    "删掉第",
+    "拆分",
+    "合并",
+    "新建场景",
+    "创建场景",
+    "添加场景",
+    "删除场景",
+    "调整场景",
+    "重排",
+    "调整顺序",
+    "章节顺序",
+];
+const MAINTENANCE_WORDS: &[&str] = &["修复", "数据一致", "迁移", "清理数据"];
+
+/// 关键词预加载规则：用户任务命中即随首条消息把对应分组一并带齐，省掉
+/// 「先 load_tools 再干活」的一轮往返。
+///
+/// 本地子串匹配（不区分大小写），不额外调模型；只决定预加载、不限制后续
+/// 能力（Agent 仍可随时 load_tools）。宁可多载不可漏载——多带一组的代价是
+/// 几百字定义，漏载的代价是一整轮往返。写作与润色天然连带锚定和自检。
+fn set_preload_keywords(registry: &mut ToolRegistry) {
+    let [write, edit, mut check, mut anchor]: [Vec<&str>; 4] = [
+        WRITE_WORDS.to_vec(),
+        EDIT_WORDS.to_vec(),
+        CHECK_WORDS.to_vec(),
+        ANCHOR_WORDS.to_vec(),
+    ];
+    check.extend(edit.iter().copied());
+    check.extend(write.iter().copied());
+    anchor.extend(write.iter().copied());
+    let rules: Vec<(G, Vec<&str>)> = vec![
+        (G::Writing, write),
+        (G::Editing, edit),
+        (G::Check, check),
+        (G::Anchor, anchor),
+        (G::Entity, ENTITY_WORDS.to_vec()),
+        (G::Knowledge, KNOWLEDGE_WORDS.to_vec()),
+        (G::Thread, THREAD_WORDS.to_vec()),
+        (G::Outline, [OUTLINE_WORDS, PLANNING_WORDS].concat()),
+        (G::Planning, PLANNING_WORDS.to_vec()),
+        (G::Worldview, WORLDVIEW_WORDS.to_vec()),
+        (G::History, HISTORY_WORDS.to_vec()),
+        (G::Structure, STRUCTURE_WORDS.to_vec()),
+        (G::Maintenance, MAINTENANCE_WORDS.to_vec()),
+    ];
+    for (group, words) in rules {
+        registry.set_group_keywords(group, &words);
+    }
 }
 
 /// 签名专用占位 provider：[`unbound_tool_registry`] 只取工具定义不执行，
@@ -722,7 +1032,7 @@ mod tests {
         assert!(out.contains("后台锚定完成"), "{out}");
         assert!(out.contains("f_0001"), "{out}");
         assert!(out.contains("c_0001"), "{out}");
-        assert!(out.contains("处置方式"), "{out}");
+        assert!(out.contains("处置："), "{out}");
 
         // 一次送达即清空
         let out2 = make_gated(Box::new(EchoTool))
@@ -827,12 +1137,17 @@ mod tests {
 }
 
 #[cfg(test)]
-mod registry_size_probe {
+mod registry_contract {
+    use std::collections::HashSet;
+
     use story_ai_runtime::provider::{GenerateRequest, GenerateResponse};
+    use story_ai_runtime::{
+        load_tools_definition, AiProvider, ToolDef, ToolGroup, ToolRegistry, LOAD_TOOLS_TOOL_NAME,
+    };
 
     #[derive(Debug)]
     struct NullProvider;
-    impl story_ai_runtime::AiProvider for NullProvider {
+    impl AiProvider for NullProvider {
         fn id(&self) -> &str {
             "null"
         }
@@ -844,34 +1159,784 @@ mod registry_size_probe {
         }
     }
 
-    /// 工具预算守卫：数量与定义体积超预算即失败。
+    fn test_registry() -> ToolRegistry {
+        super::unbound_tool_registry().unwrap()
+    }
+
+    fn tool_names(defs: Vec<ToolDef>) -> Vec<String> {
+        defs.into_iter().map(|d| d.name).collect()
+    }
+
+    fn has(names: &[String], name: &str) -> bool {
+        names.iter().any(|n| n == name)
+    }
+
+    fn chars_of(defs: &[ToolDef]) -> usize {
+        serde_json::to_string(defs).unwrap().chars().count()
+    }
+
+    /// 用户输入命中预加载分组后，Agent 实际暴露给模型的工具定义
+    fn exposure(registry: &ToolRegistry, input: &str) -> Vec<ToolDef> {
+        let mut groups = vec![ToolGroup::Core];
+        groups.extend(registry.preload_groups_for(input));
+        registry.definitions_for(&groups)
+    }
+
+    /// 普通任务下模型实际看到的工具定义：预加载的分组工具 + Agent 原生的
+    /// load_tools（注册表没有按需分组时 Agent 不挂它）
+    fn exposed_with_load_tools(registry: &ToolRegistry, input: &str) -> Vec<ToolDef> {
+        let mut defs = exposure(registry, input);
+        if registry.has_lazy_groups() {
+            defs.insert(0, load_tools_definition(registry));
+        }
+        defs
+    }
+
+    /// 预算守卫（全量）：正式工具数 ≤ 70，定义体积 ≤ 42,000 字符。
     ///
-    /// 2026-10 精简（84 → 77，见 tool-consolidation 分支）后钉住两条线：
-    /// - 数量 ≤ 80：近重复入口会让模型在相似工具间产生选择歧义；
-    ///   新增工具前先考虑并入现有入口（kind/scope/op 参数化是既有模式）
-    /// - 定义体积 ≤ 48000 字符：全量定义随每次请求发送，体积直接吃上下文
-    ///
-    /// 预算不是硬上限——确有充分理由时可上调，但必须是有意识的决策，
-    /// 不允许工具集无感膨胀。
+    /// 2026-12 工具集优化（77 → 69）后钉住：近重复入口会让模型在相似工具间
+    /// 产生选择歧义；全量定义只在复杂任务（load_tools all）时随请求发送，
+    /// 体积直接吃上下文。预算不是硬上限——确有充分理由时可上调，但必须是
+    /// 有意识的决策，不允许工具集无感膨胀。兼容别名不计入正式工具数量。
     #[test]
     fn registry_stays_within_tool_budget() {
-        let tmp = tempfile::tempdir().unwrap();
-        let provider: std::sync::Arc<dyn story_ai_runtime::AiProvider> =
-            std::sync::Arc::new(NullProvider);
-        let registry = super::create_tool_registry(tmp.path(), provider);
+        let registry = test_registry();
         let defs = registry.definitions();
-        let json = serde_json::to_string(&defs).unwrap();
-        let chars = json.chars().count();
-
+        let chars = chars_of(&defs);
         assert!(
-            defs.len() <= 80,
-            "工具数 {} 超过预算 80：新增前先考虑并入现有入口（kind/scope/op 参数化）",
+            defs.len() <= 70,
+            "工具数 {} 超过预算 70：新增前先考虑并入现有入口（kind/scope/op 参数化）",
             defs.len()
         );
         assert!(
-            chars <= 48_000,
-            "工具定义体积 {} 字符超过预算 48000：精简描述或合并工具",
+            chars <= 42_000,
+            "工具定义体积 {} 字符超过预算 42000：精简描述或合并工具",
             chars
+        );
+    }
+
+    /// 预算守卫（常驻）：常驻工具 ≤ 12 个（另加 Agent 原生的 load_tools），
+    /// 且恰好是约定的基础集合。常驻集合是产品契约，调整须同步
+    /// agent_project.md 的「工具分组」一节。
+    #[test]
+    fn resident_tools_within_budget() {
+        let registry = test_registry();
+        let resident = tool_names(registry.definitions_for(&[ToolGroup::Core]));
+        assert!(
+            resident.len() < 12,
+            "常驻工具 {} 个（含 load_tools）超过预算 12：{resident:?}",
+            resident.len() + 1
+        );
+        assert_eq!(
+            resident,
+            vec![
+                "ask_user",
+                "get_structure",
+                "get_project_stats",
+                "search_entities",
+                "get_entity_detail",
+                "search_text",
+                "read_text",
+                "compile_check",
+            ]
+        );
+        // 常驻集合里不该有会改动项目的工具：每轮都带着它们只会诱导误调用
+        for name in &resident {
+            assert!(registry.is_read_only(name), "常驻工具 {name} 不应改动项目");
+        }
+    }
+
+    /// 预算守卫（普通任务）：关键词预加载后暴露的工具 ≤ 25 个、
+    /// 定义 ≤ 16,000 字符。
+    #[test]
+    fn typical_tasks_expose_few_tools() {
+        let registry = test_registry();
+        for input in [
+            "帮我写下一章",
+            "把第三章润色一下",
+            "创建一个新角色",
+            "设计大纲",
+            "规划后续章节",
+            "整理伏笔",
+            "检查人物关系",
+            "修改世界观",
+            "恢复历史版本",
+            "随便聊聊",
+        ] {
+            let defs = exposed_with_load_tools(&registry, input);
+            let names = tool_names(defs.clone());
+            assert!(
+                defs.len() <= 25,
+                "「{input}」暴露 {} 个工具（含 load_tools）超过预算 25：{names:?}",
+                defs.len()
+            );
+            let chars = chars_of(&defs);
+            assert!(
+                chars <= 16_000,
+                "「{input}」工具定义 {chars} 字符（含 load_tools）超过预算 16000：{names:?}"
+            );
+        }
+    }
+
+    /// 关键词预加载覆盖协作铁律里的常见意图：命中即带齐分组，且不同任务
+    /// 之间互不串扰。
+    #[test]
+    fn preload_keywords_cover_common_intents() {
+        let registry = test_registry();
+        let groups = |input: &str| {
+            let mut g = registry.preload_groups_for(input);
+            g.sort();
+            g
+        };
+        assert_eq!(
+            groups("帮我写下一章"),
+            vec![ToolGroup::Writing, ToolGroup::Anchor, ToolGroup::Check]
+        );
+        assert_eq!(
+            groups("这一段润色一下"),
+            vec![ToolGroup::Editing, ToolGroup::Check]
+        );
+        assert_eq!(groups("创建一个新角色"), vec![ToolGroup::Entity]);
+        assert_eq!(groups("设计大纲"), vec![ToolGroup::Outline]);
+        assert_eq!(
+            groups("规划后续章节"),
+            vec![ToolGroup::Outline, ToolGroup::Planning]
+        );
+        assert_eq!(groups("整理伏笔"), vec![ToolGroup::Thread]);
+        assert_eq!(
+            groups("检查人物关系"),
+            vec![ToolGroup::Entity, ToolGroup::Knowledge]
+        );
+        assert_eq!(groups("整章交付前检查一下 AI 味"), vec![ToolGroup::Check]);
+        assert_eq!(groups("修改世界观"), vec![ToolGroup::Worldview]);
+        assert_eq!(groups("恢复历史版本"), vec![ToolGroup::History]);
+        // 纯聊天 / 追问不预加载任何分组
+        assert!(groups("今天天气不错").is_empty());
+        assert!(groups("继续").is_empty());
+    }
+
+    /// 工具分组不会让关键写作流程缺工具：写作任务的预加载覆盖
+    /// 「动笔 → 写入 → 处置未锚定指代 → 自检」闭环；全部分组加载后没有
+    /// 落在分组之外的孤儿工具。
+    #[test]
+    fn writing_flow_keeps_its_tools_under_grouping() {
+        let registry = test_registry();
+        let names = tool_names(exposure(&registry, "帮我写下一章"));
+        for required in [
+            "prepare_writing",
+            "write_fragment_text",
+            "append_fragment_text",
+            "read_text",
+            "search_entities",
+            "get_entity_detail",
+            "resolve_unresolved_ref",
+            "list_unresolved_refs",
+            "ai_check",
+            "profile_check",
+            "compile_check",
+        ] {
+            assert!(
+                has(&names, required),
+                "写作流程缺少 {required}，实际暴露：{names:?}"
+            );
+        }
+
+        let everything = tool_names(registry.definitions_for(ToolGroup::ALL));
+        assert_eq!(everything.len(), registry.len(), "存在不属于任何分组的工具");
+    }
+
+    /// 工具名无重复；别名不与工具名撞车、目标均已注册；合并前的旧入口都以
+    /// 别名或兼容工具保留
+    #[test]
+    fn tool_names_are_unique_and_legacy_aliases_resolve() {
+        let registry = test_registry();
+        let names = tool_names(registry.definitions());
+        let unique: HashSet<String> = names.iter().cloned().collect();
+        assert_eq!(unique.len(), names.len(), "工具名重复：{names:?}");
+
+        let aliases = registry.alias_names();
+        for alias in &aliases {
+            assert!(!has(&names, alias), "别名 {alias} 与工具名冲突");
+            let target = registry.alias_target(alias).unwrap_or("");
+            assert!(has(&names, target), "别名 {alias} 的目标 {target} 未注册");
+            // 旧名可调用：解析得到注册表里的工具（别名落到正式工具，兼容工具是自己）
+            assert!(
+                registry.resolve_name(alias).is_some(),
+                "别名 {alias} 不可调用"
+            );
+        }
+        for legacy in [
+            "read_fragment_text",
+            "read_scene_full_text",
+            "get_thread_detail",
+            "remove_fragment_anchor",
+            "get_scene_context",
+            "split_scene",
+            "split_fragment",
+            "merge_scenes",
+            "merge_fragments",
+            "ai_check_pov",
+            "save_scene_summaries",
+        ] {
+            assert!(aliases.contains(&legacy), "缺少兼容别名 {legacy}");
+        }
+        assert!(registry.resolve_name("ghost_tool").is_none());
+    }
+
+    /// 所有工具都在注册点显式声明了分组；每个分组里的工具都能通过
+    /// 「加载该分组」暴露出来，多分组归属的工具按名称去重
+    #[test]
+    fn every_tool_is_explicitly_grouped_and_reachable() {
+        let registry = test_registry();
+        assert!(
+            !registry.has_undeclared_groups(),
+            "存在未显式声明分组、回落为常驻的工具"
+        );
+        for (group, names) in registry.group_catalog() {
+            let exposed = tool_names(registry.definitions_for(&[ToolGroup::Core, group]));
+            for name in names {
+                assert!(
+                    has(&exposed, name),
+                    "{group:?} 分组的工具 {name} 加载该分组后仍未暴露"
+                );
+            }
+            let unique: HashSet<String> = exposed.iter().cloned().collect();
+            assert_eq!(unique.len(), exposed.len(), "加载 {group:?} 后出现重复工具");
+        }
+        // 一个工具属于多个分组：任一分组加载后即可用，同时加载只出现一次
+        let both = tool_names(registry.definitions_for(&[
+            ToolGroup::Entity,
+            ToolGroup::Check,
+            ToolGroup::Knowledge,
+        ]));
+        let unique: HashSet<String> = both.iter().cloned().collect();
+        assert_eq!(unique.len(), both.len());
+        assert!(has(&both, "profile_check"));
+        assert!(has(&both, "get_character_state"));
+    }
+
+    // —— 提示词 / 工具描述的一致性 ——
+
+    /// 提示词里以反引号标出、但不是工具名的标识符（参数名 / 枚举值 / 状态名 / 名称前缀）
+    const NON_TOOL_IDENTIFIERS: &[&str] = &[
+        "planned",
+        "planted",
+        "revealed",
+        "resolved",
+        "abandoned",
+        "ignore",
+        "placeholder",
+        "due_volume",
+        "refs",
+        "set_",
+        "update_",
+        "include_text",
+    ];
+
+    fn is_ident(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    }
+
+    /// 文本里第一个 ASCII 标识符（反引号片段可能带中文注解）
+    fn leading_ident(span: &str) -> &str {
+        let end = span
+            .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+            .unwrap_or(span.len());
+        &span[..end]
+    }
+
+    /// 工具 schema 的参数名 → 枚举取值（无 enum 为空）
+    fn properties(
+        registry: &ToolRegistry,
+        tool: &str,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        if tool == LOAD_TOOLS_TOOL_NAME {
+            return serde_json::json!({
+                "groups": { "type": "array", "items": { "type": "string" } }
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+        }
+        registry
+            .definitions()
+            .into_iter()
+            .find(|d| d.name == tool)
+            .and_then(|d| {
+                d.parameters
+                    .get("properties")
+                    .and_then(|p| p.as_object())
+                    .cloned()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 检查一段面向模型的文本：其中引用的工具必须存在，`tool(param=value)` 形式的
+    /// 参数名与枚举取值必须和工具 schema 一致。
+    fn check_model_facing_text(registry: &ToolRegistry, text: &str, what: &str) {
+        let all_params: HashSet<String> = registry
+            .definitions()
+            .iter()
+            .filter_map(|d| d.parameters.get("properties").and_then(|p| p.as_object()))
+            .flat_map(|props| props.keys().cloned())
+            .collect();
+        let known =
+            |name: &str| registry.resolve_name(name).is_some() || name == LOAD_TOOLS_TOOL_NAME;
+
+        // 反引号成对出现：奇数段在反引号内
+        for span in text.split('`').skip(1).step_by(2) {
+            // 一个片段里可能用 `/` 并列多个工具
+            for part in span.split('/') {
+                let part = part.trim();
+                let (name, args) = match part.split_once('(') {
+                    Some((name, args)) if is_ident(name.trim()) => (name.trim(), Some(args)),
+                    _ => (leading_ident(part), None),
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                assert!(
+                    known(name)
+                        || NON_TOOL_IDENTIFIERS.contains(&name)
+                        || all_params.contains(name),
+                    "{what}引用了不存在的工具 `{name}`"
+                );
+                let Some(args) = args else { continue };
+                let target = registry.resolve_name(name).unwrap_or(name);
+                let props = properties(registry, target);
+                for arg in args.trim_end_matches(')').split(',') {
+                    let arg = arg.trim();
+                    let (key, value) = match arg.split_once('=') {
+                        Some((k, v)) => (k.trim(), v.trim()),
+                        None => (arg, ""),
+                    };
+                    if !is_ident(key) {
+                        continue;
+                    }
+                    let prop = props.get(key).unwrap_or_else(|| {
+                        panic!(
+                            "{what}的 `{name}` 引用了不存在的参数 `{key}`（现有参数：{:?}）",
+                            props.keys().collect::<Vec<_>>()
+                        )
+                    });
+                    // 取值是简单标识符时，schema 声明了 enum 就必须是其中之一
+                    if is_ident(value) && !value.is_empty() {
+                        if let Some(values) = prop.get("enum").and_then(|v| v.as_array()) {
+                            let allowed: Vec<&str> =
+                                values.iter().filter_map(|v| v.as_str()).collect();
+                            assert!(
+                                allowed.contains(&value),
+                                "{what}的 `{name}({key}={value})` 取值不在枚举 {allowed:?} 中"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // 反引号之外的 `key=value`（如 `(传 chapter 脉络序号)`）：只核对反引号内的
+    }
+
+    /// 系统提示词里引用的工具、参数名与枚举取值必须与注册表一致——
+    /// 工具改名或参数调整后，提示词不能悄悄失效
+    #[test]
+    fn system_prompt_matches_registered_tools() {
+        let registry = test_registry();
+        check_model_facing_text(&registry, crate::prompts::AGENT_PROJECT, "系统提示词");
+        // 提示词不应再要求冷启动全量读取
+        assert!(!crate::prompts::AGENT_PROJECT.contains("冷启动"));
+    }
+
+    /// 工具描述里引用的其它工具必须仍然存在：描述是模型的调用说明书，
+    /// 指向已改名或已下线的工具会把模型引到「未知工具」上。
+    #[test]
+    fn tool_descriptions_reference_existing_tools() {
+        let registry = test_registry();
+        let params: HashSet<String> = registry
+            .definitions()
+            .iter()
+            .filter_map(|d| d.parameters.get("properties").and_then(|p| p.as_object()))
+            .flat_map(|props| props.keys().cloned())
+            .collect();
+        const TOOL_VERBS: &[&str] = &[
+            "get_",
+            "search_",
+            "read_",
+            "create_",
+            "update_",
+            "set_",
+            "add_",
+            "delete_",
+            "remove_",
+            "merge_",
+            "split_",
+            "write_",
+            "append_",
+            "edit_",
+            "rewrite_",
+            "move_",
+            "advance_",
+            "design_",
+            "populate_",
+            "save_",
+            "restore_",
+            "list_",
+            "resolve_",
+            "anchor_",
+            "repair_",
+            "compile_",
+            "refresh_",
+            "reveal_",
+            "profile_",
+            "prepare_",
+            "ask_",
+            "load_",
+            "find_",
+            "query_",
+        ];
+        for def in registry.definitions() {
+            let mut rest = def.description.as_str();
+            while !rest.is_empty() {
+                let start = rest
+                    .find(|c: char| c.is_ascii_lowercase() || c == '_')
+                    .unwrap_or(rest.len());
+                let tail = &rest[start..];
+                let end = tail
+                    .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(tail.len());
+                let token = &tail[..end];
+                rest = &tail[end..];
+                let looks_like_tool = token.contains('_')
+                    && TOOL_VERBS
+                        .iter()
+                        .any(|v| token.starts_with(v) && token.len() > v.len() + 1);
+                if !looks_like_tool {
+                    continue;
+                }
+                assert!(
+                    registry.resolve_name(token).is_some()
+                        || token == LOAD_TOOLS_TOOL_NAME
+                        || params.contains(token),
+                    "工具 {} 的描述引用了不存在的工具 `{token}`",
+                    def.name
+                );
+            }
+        }
+    }
+
+    // —— 旧工具名的兼容调用 ——
+
+    fn run(registry: &ToolRegistry, name: &str, args: serde_json::Value) -> String {
+        registry
+            .execute(name, &args)
+            .unwrap_or_else(|| panic!("{name} 应可调用"))
+            .unwrap_or_else(|e| panic!("{name} 执行失败: {e}"))
+    }
+
+    /// 带一章两片段一线索的测试项目与绑定其上的注册表
+    fn fixture() -> (tempfile::TempDir, ToolRegistry, String, String, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        story_project_format::init::init_project(tmp.path(), "alias-test").unwrap();
+        let paths = story_project_format::ProjectPaths::new(tmp.path());
+        let ch = crate::mutations::create_chapter(&paths, "第一章").unwrap();
+        let sc = crate::mutations::create_scene(&paths, &ch, "雨夜", None).unwrap();
+        let f1 =
+            crate::mutations::create_fragment(&paths, &sc, "林风推门进来。他没有回头。").unwrap();
+        crate::mutations::create_fragment(&paths, &sc, "雨声骤响。").unwrap();
+        let t =
+            crate::mutations::create_thread(&paths, "信物之谜", "描述", "main", None, None, None)
+                .unwrap();
+        let registry = super::create_tool_registry(tmp.path(), std::sync::Arc::new(NullProvider));
+        (tmp, registry, sc, f1, t)
+    }
+
+    /// 旧工具名兼容调用：合并前的入口按名调用照常执行，结果与合并后的入口一致
+    #[test]
+    fn legacy_aliases_behave_like_merged_tools() {
+        let (tmp, registry, sc, f1, t) = fixture();
+        let paths = story_project_format::ProjectPaths::new(tmp.path());
+        let f2 = crate::mutations::load_structure(&paths).unwrap().scene[&sc].fragments[1].clone();
+
+        // read_fragment_text / read_scene_full_text → read_text(scope, id)
+        assert_eq!(
+            run(
+                &registry,
+                "read_fragment_text",
+                serde_json::json!({ "fragment_id": f1 })
+            ),
+            run(
+                &registry,
+                "read_text",
+                serde_json::json!({ "scope": "fragment", "id": f1 })
+            )
+        );
+        assert_eq!(
+            run(
+                &registry,
+                "read_scene_full_text",
+                serde_json::json!({ "scene_id": sc })
+            ),
+            run(
+                &registry,
+                "read_text",
+                serde_json::json!({ "scope": "scene", "id": sc })
+            )
+        );
+
+        // get_thread_detail → get_threads(thread_id)
+        assert_eq!(
+            run(
+                &registry,
+                "get_thread_detail",
+                serde_json::json!({ "thread_id": t })
+            ),
+            run(
+                &registry,
+                "get_threads",
+                serde_json::json!({ "thread_id": t })
+            )
+        );
+
+        // get_scene_context → prepare_writing(mode=brief)
+        assert_eq!(
+            run(
+                &registry,
+                "get_scene_context",
+                serde_json::json!({ "scene_id": sc })
+            ),
+            run(
+                &registry,
+                "prepare_writing",
+                serde_json::json!({ "scene_id": sc, "mode": "brief" })
+            )
+        );
+
+        // save_scene_summaries（兼容工具）与 update_scene(updates) 都把摘要落盘；
+        // 旧入口的字段白名单与非空校验见 save_scene_summaries_legacy_keeps_original_validation
+        let legacy = run(
+            &registry,
+            "save_scene_summaries",
+            serde_json::json!({ "summaries": [{ "scene_id": sc, "summary": "摘要A" }] }),
+        );
+        assert!(legacy.contains("已保存 1 条"), "{legacy}");
+        let merged = run(
+            &registry,
+            "update_scene",
+            serde_json::json!({ "updates": [{ "scene_id": sc, "summary": "摘要B" }] }),
+        );
+        assert!(merged.contains("已更新 1 个场景"), "{merged}");
+
+        // split_scene（旧名）拆出后半，merge_content（新名）并回去：结构复原
+        let split = run(
+            &registry,
+            "split_scene",
+            serde_json::json!({
+                "scene_id": sc, "at_fragment_id": f2
+            }),
+        );
+        assert!(split.contains("场景已拆分"), "{split}");
+        let new_scene = split
+            .split("新场景 ")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .unwrap()
+            .to_string();
+        {
+            let structure = crate::mutations::load_structure(&paths).unwrap();
+            assert!(structure.scene[&new_scene].fragments.contains(&f2));
+            assert!(!structure.scene[&sc].fragments.contains(&f2));
+        }
+        run(
+            &registry,
+            "merge_content",
+            serde_json::json!({
+                "scope": "scene", "primary_id": sc, "secondary_id": new_scene
+            }),
+        );
+        let structure = crate::mutations::load_structure(&paths).unwrap();
+        assert!(
+            structure.scene[&sc].fragments.contains(&f2),
+            "并场后片段应回到原场景"
+        );
+        assert_eq!(structure.scene[&sc].fragments.len(), 2);
+
+        // split_content（新名，片段级）拆开 f1，merge_fragments（旧名）并回去
+        let split = run(
+            &registry,
+            "split_content",
+            serde_json::json!({
+                "scope": "fragment", "id": f1, "at": "林风推门进来。"
+            }),
+        );
+        assert!(split.contains("片段已拆分"), "{split}");
+        // 新片段紧随原片段：场景的片段列表里排在 f1 之后
+        let structure = crate::mutations::load_structure(&paths).unwrap();
+        let frags = &structure.scene[&sc].fragments;
+        let pos = frags.iter().position(|f| f == &f1).unwrap();
+        let new_fragment = frags[pos + 1].clone();
+        assert_ne!(new_fragment, f1);
+        run(
+            &registry,
+            "merge_fragments",
+            serde_json::json!({
+                "primary_id": f1, "secondary_id": new_fragment
+            }),
+        );
+        let content =
+            std::fs::read_to_string(paths.fragments_dir().join(format!("{f1}.md"))).unwrap();
+        assert!(
+            content.contains("林风推门进来。") && content.contains("他没有回头。"),
+            "{content}"
+        );
+
+        // remove_fragment_anchor → set_fragment_anchor(op=remove)
+        run(
+            &registry,
+            "set_fragment_anchor",
+            serde_json::json!({
+                "fragment_id": f1, "entity_id": "c_0001"
+            }),
+        );
+        let content =
+            std::fs::read_to_string(paths.fragments_dir().join(format!("{f1}.md"))).unwrap();
+        assert!(content.contains("entity: c_0001"), "{content}");
+        let removed = run(
+            &registry,
+            "remove_fragment_anchor",
+            serde_json::json!({
+                "fragment_id": f1, "entity_id": "c_0001"
+            }),
+        );
+        assert!(removed.contains("已移除锚点"), "{removed}");
+        let content =
+            std::fs::read_to_string(paths.fragments_dir().join(format!("{f1}.md"))).unwrap();
+        assert!(!content.contains("entity: c_0001"), "{content}");
+
+        // ai_check_pov → ai_check(type=pov)：无 provider 时两条路径给出同样的错误
+        let legacy = registry
+            .execute("ai_check_pov", &serde_json::json!({ "scene_id": sc }))
+            .unwrap();
+        let merged = registry
+            .execute(
+                "ai_check",
+                &serde_json::json!({ "type": "pov", "scope": "scene", "id": sc }),
+            )
+            .unwrap();
+        assert_eq!(legacy, merged);
+    }
+
+    /// `save_scene_summaries` 保留原有校验口径：只写摘要（多余字段一律忽略，
+    /// 不可能借旧名改标题 / POV / 故事时间）、拒绝空摘要、逐项报告落盘结果；
+    /// 它是注册表里的兼容工具——不进任何列表，分组跟随 `update_scene`
+    #[test]
+    fn save_scene_summaries_legacy_keeps_original_validation() {
+        let (tmp, registry, sc, _f1, _t) = fixture();
+        let paths = story_project_format::ProjectPaths::new(tmp.path());
+        let scene = || crate::mutations::load_structure(&paths).unwrap().scene[&sc].clone();
+
+        // 初始：标题 / 氛围 / 故事时间都有值
+        run(
+            &registry,
+            "update_scene",
+            serde_json::json!({ "scene_id": sc, "mood": "平静", "story_time": "1023-9-15" }),
+        );
+        let before = scene();
+
+        // 夹带摘要以外的字段：被忽略，只有摘要落盘
+        let out = run(
+            &registry,
+            "save_scene_summaries",
+            serde_json::json!({
+                "summaries": [{
+                    "scene_id": sc,
+                    "summary": "旧入口写入的摘要",
+                    "title": "被改掉的标题",
+                    "mood": "被改掉的氛围",
+                    "story_time": "9999-1-1",
+                    "gap": "三年"
+                }]
+            }),
+        );
+        assert_eq!(out, format!("已保存 1 条场景摘要: {sc}"), "{out}");
+        let after = scene();
+        assert_eq!(after.summary.as_deref(), Some("旧入口写入的摘要"));
+        assert_eq!(after.title, before.title, "旧入口不得修改标题");
+        assert_eq!(after.mood, before.mood, "旧入口不得修改氛围");
+        assert_eq!(
+            after.story_time, before.story_time,
+            "旧入口不得修改故事时间"
+        );
+
+        // 非空校验 + 逐项处理：空摘要 / 缺字段的项记入未保存，其余照常落盘
+        let out = run(
+            &registry,
+            "save_scene_summaries",
+            serde_json::json!({
+                "summaries": [
+                    { "scene_id": sc, "summary": "   " },
+                    { "scene_id": sc, "summary": "" },
+                    { "summary": "没有场景 ID" },
+                    { "scene_id": "sc_99_99", "summary": "场景不存在" },
+                    { "scene_id": sc, "summary": "第二条有效摘要" }
+                ]
+            }),
+        );
+        assert!(out.contains("已保存 1 条场景摘要"), "{out}");
+        assert!(out.contains("未保存 4 条"), "{out}");
+        assert!(out.contains(&format!("{sc}: 摘要为空")), "{out}");
+        assert!(out.contains("缺少参数: summary"), "{out}");
+        assert!(out.contains("缺少参数: scene_id"), "{out}");
+        assert!(out.contains("sc_99_99"), "{out}");
+        assert_eq!(scene().summary.as_deref(), Some("第二条有效摘要"));
+
+        // 参数形态错误：整体报错、什么都没写
+        let err = registry
+            .execute(
+                "save_scene_summaries",
+                &serde_json::json!({ "summaries": "[]" }),
+            )
+            .unwrap();
+        assert!(err.unwrap_err().contains("不能为空数组"));
+        let err = registry
+            .execute("save_scene_summaries", &serde_json::json!({}))
+            .unwrap();
+        assert!(err.unwrap_err().contains("缺少参数: summaries"));
+
+        // 兼容工具不进任何列表，也不是可并发的只读工具；分类跟随注册点（写）
+        let listed = tool_names(registry.definitions());
+        assert!(
+            !has(&listed, "save_scene_summaries"),
+            "兼容工具不应出现在工具列表"
+        );
+        assert_eq!(registry.len(), listed.len(), "兼容工具不计入正式工具数量");
+        assert!(!registry
+            .group_catalog()
+            .iter()
+            .any(|(_, n)| n.contains(&"save_scene_summaries")));
+        assert!(!registry.read_only_names().contains(&"save_scene_summaries"));
+        assert!(
+            !registry.is_read_only("save_scene_summaries"),
+            "写工具：只读模式下必须被拒"
+        );
+        assert!(!registry.is_parallel_safe("save_scene_summaries"));
+        assert!(registry.alias_names().contains(&"save_scene_summaries"));
+        assert_eq!(
+            registry.alias_target("save_scene_summaries"),
+            Some("update_scene")
+        );
+        // 暴露跟随 update_scene 的分组：只加载常驻分组时不可用，加载 structure 后可用
+        assert!(!registry.is_exposed("save_scene_summaries", &[ToolGroup::Core]));
+        assert!(registry.is_exposed(
+            "save_scene_summaries",
+            &[ToolGroup::Core, ToolGroup::Structure]
+        ));
+        assert_eq!(
+            registry.groups_of("save_scene_summaries"),
+            registry.groups_of("update_scene")
         );
     }
 }

@@ -412,21 +412,100 @@ pub fn scene_metadata_gap_note(paths: &ProjectPaths, scene_or_fragment_id: &str)
     ))
 }
 
-/// story_time 的继承哨兵：传「同上」/「继承」表示沿用阅读序上一场景的现值。
+/// story_time 的继承哨兵：传「同上」/「继承」表示沿用阅读序上一场景的时间锚。
 pub fn is_inherit_sentinel(raw: &str) -> bool {
     matches!(raw.trim(), "同上" | "继承")
 }
 
-/// 解析时间继承：取阅读序上目标场景之前、最近一个设了 story_time 的场景，
-/// 克隆其时间锚。
+/// 故事时间是否为空表：年月日、历法标签、间隔全都没有。
+///
+/// 空表在数据上等价于「未设置」，不落盘（见 [`resolve_story_time`] 与
+/// [`update_scene`]）。
+pub fn is_empty_story_time(def: &StoryTimeDef) -> bool {
+    def.year.is_none()
+        && def.month.is_none()
+        && def.day.is_none()
+        && def.anchor.as_deref().is_none_or(|a| a.trim().is_empty())
+        && def.gap.as_deref().is_none_or(|g| g.trim().is_empty())
+}
+
+/// 故事时间是否带时间锚：数值年或历法标签。
+///
+/// 只有间隔的表不算——间隔描述的是「该场景与它前一场」的关系，换一个场景
+/// 就不成立，不能作为「同上」的继承来源。
+pub fn has_time_anchor(def: &StoryTimeDef) -> bool {
+    def.year.is_some() || def.anchor.as_deref().is_some_and(|a| !a.trim().is_empty())
+}
+
+/// 解析故事时间字符串（时间锚的文本形态）。
+///
+/// 输入: "1925" / "1925-3" / "1925-3-15"（数值锚）/ 任意文本（历法标签锚，
+/// 如 灵历3217年 / 某个雨夜；可比较性由项目历法决定，解析不了仅展示）。
+/// 返回: 空串 → `Ok(None)`（清除）；其余 → `Ok(Some(def))`，只含时间锚、不带间隔。
+pub fn parse_story_time(s: &str) -> Result<Option<StoryTimeDef>, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None); // 清除
+    }
+    // 数值锚：1023 / 1023-9 / 1023-9-15
+    if s.starts_with(|c: char| c.is_ascii_digit()) {
+        let parts: Vec<&str> = s.split('-').collect();
+        let year: i32 = parts[0]
+            .parse()
+            .map_err(|_| format!("story_time 无效: {s}（年份须为数字）"))?;
+        if parts.len() > 3 {
+            return Err(format!("story_time 无效: {s}（最多 年-月-日 三段）"));
+        }
+        let month = match parts.get(1).filter(|x| !x.is_empty()) {
+            None => None,
+            Some(m) => Some(
+                m.parse::<u8>()
+                    .map_err(|_| format!("story_time 月份无效: {m}（1-12）"))?,
+            ),
+        };
+        if let Some(m) = month {
+            if !(1..=12).contains(&m) {
+                return Err(format!("story_time 月份无效: {m}（1-12）"));
+            }
+        }
+        let day = match parts.get(2).filter(|x| !x.is_empty()) {
+            None => None,
+            Some(d) => Some(
+                d.parse::<u8>()
+                    .map_err(|_| format!("story_time 日期无效: {d}（1-31）"))?,
+            ),
+        };
+        if let Some(d) = day {
+            if !(1..=31).contains(&d) {
+                return Err(format!("story_time 日期无效: {d}（1-31）"));
+            }
+        }
+        return Ok(Some(StoryTimeDef {
+            year: Some(year),
+            month,
+            day,
+            anchor: None,
+            gap: None,
+        }));
+    }
+    // 历法标签锚
+    Ok(Some(StoryTimeDef {
+        year: None,
+        month: None,
+        day: None,
+        anchor: Some(s.to_string()),
+        gap: None,
+    }))
+}
+
+/// 解析时间继承：取阅读序上目标场景之前、最近一个**带时间锚**的场景
+/// （见 [`has_time_anchor`]；只有间隔的表与空表会被跳过），返回它的时间锚。
 ///
 /// 同章连续场景大多时间相同，逐场重打标签的心智负担由此收敛为一个哨兵词。
+/// 只继承时间锚、不继承间隔：间隔是来源场景与它前一场的关系，对本场景不成立。
 /// 刻意保持显式（不静默继承）：时间跳切的场景仍须作者亲口声明，否则会
-/// 污染 timeline 的叙事时间倒流检测。此前全书没有任何时间锚时返回 Err。
-pub fn inherited_story_time(
-    paths: &ProjectPaths,
-    scene_id: &str,
-) -> Result<Option<story_project_format::structure_toml::StoryTimeDef>, String> {
+/// 污染 timeline 的叙事时间倒流检测。此前没有任何场景设置过时间锚时返回 Err。
+pub fn inherited_story_time(paths: &ProjectPaths, scene_id: &str) -> Result<StoryTimeDef, String> {
     let structure = load_structure(paths).map_err(|e| e.to_string())?;
     let mut seq: Vec<&str> = Vec::new();
     for ch_id in &structure.book.chapters {
@@ -439,19 +518,88 @@ pub fn inherited_story_time(
         .position(|s| *s == scene_id)
         .ok_or_else(|| format!("场景 {scene_id} 不在结构树中，无法解析「同上」"))?;
     for prev in seq[..pos].iter().rev() {
-        if let Some(st) = structure
+        let Some(st) = structure
             .scene
             .get(*prev)
             .and_then(|sc| sc.story_time.as_ref())
-        {
-            return Ok(Some(st.clone()));
+        else {
+            continue;
+        };
+        if !has_time_anchor(st) {
+            // 只有间隔 / 空表：不是可继承的时间锚，继续往前找
+            continue;
         }
+        return Ok(StoryTimeDef {
+            year: st.year,
+            month: st.month,
+            day: st.day,
+            anchor: st.anchor.clone(),
+            gap: None,
+        });
     }
     Err(
-        "「同上」无可继承：阅读序上此场景之前没有任何场景设置过 story_time，\
+        "「同上」无可继承：阅读序上此场景之前没有任何场景设置过时间锚（只设了间隔的不算），\
          请直接传时间（数字如 1023-9-15，或历法/相对标签如 灵历3217年、同日正午）"
             .into(),
     )
+}
+
+/// 计算场景应写入的故事时间——`update_scene` 的 story_time / gap 与
+/// `write_fragment_text` 的 scene_time 共用的唯一一处合并逻辑。
+///
+/// 以场景现值为基底，只改提供的子字段：
+/// - `anchor_raw`：`None` = 不动；空串 = 清除时间锚；「同上」= 继承阅读序上
+///   上一场景的时间锚（见 [`inherited_story_time`]）；其余按数字 / 历法标签解析
+/// - `gap_raw`：`None` = 不动；空串 = 清除间隔；其余为新的间隔
+///
+/// 时间锚与间隔互不影响：只提供其一时，另一项保留本场景现值——继承来的时间锚
+/// 不带来源场景的间隔。两者都未提供时原样返回现值（空表现范化为「未设置」）。
+/// 结果全空时返回 `Ok(None)`：空表不落盘。只计算，不写入。
+pub fn resolve_story_time(
+    paths: &ProjectPaths,
+    scene_id: &str,
+    anchor_raw: Option<&str>,
+    gap_raw: Option<&str>,
+) -> Result<Option<StoryTimeDef>, String> {
+    let existing = load_structure(paths)
+        .map_err(|e| e.to_string())?
+        .scene
+        .get(scene_id)
+        .and_then(|scene| scene.story_time.clone())
+        .filter(|def| !is_empty_story_time(def));
+    let mut merged = existing.unwrap_or_default();
+
+    if let Some(raw) = anchor_raw {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            // 只清时间锚，间隔留着
+            merged.year = None;
+            merged.month = None;
+            merged.day = None;
+            merged.anchor = None;
+        } else {
+            let anchor = if is_inherit_sentinel(raw) {
+                inherited_story_time(paths, scene_id)?
+            } else {
+                parse_story_time(raw)?.ok_or_else(|| format!("story_time 无效: {raw}"))?
+            };
+            merged.year = anchor.year;
+            merged.month = anchor.month;
+            merged.day = anchor.day;
+            merged.anchor = anchor.anchor;
+        }
+    }
+    if let Some(raw) = gap_raw {
+        // 只改间隔，时间锚留着
+        let gap = raw.trim();
+        merged.gap = (!gap.is_empty()).then(|| gap.to_string());
+    }
+
+    Ok(if is_empty_story_time(&merged) {
+        None
+    } else {
+        Some(merged)
+    })
 }
 
 /// 首次写入正文时自动推进脉络状态 planned → writing（幂等，单向）。
@@ -1843,7 +1991,8 @@ pub fn update_scene(
         changes.push("summary");
     }
     if let Some(st) = &update.story_time {
-        scene.story_time = st.clone();
+        // 空表等价于「未设置」：任何写入路径都不留下空的 [scene.x.story_time]
+        scene.story_time = st.clone().filter(|def| !is_empty_story_time(def));
         changes.push("story_time");
     }
 
@@ -8266,18 +8415,195 @@ scope = "pov"
             },
         )
         .unwrap();
-        let st = inherited_story_time(&paths, &sc3)
-            .unwrap()
-            .expect("应继承到 Some");
+        let st = inherited_story_time(&paths, &sc3).unwrap();
         assert_eq!(st.anchor.as_deref(), Some("翌日清晨"));
         // 紧随已设值场景的 sc2 同样直接继承 sc1
-        let st2 = inherited_story_time(&paths, &sc2).unwrap().unwrap();
+        let st2 = inherited_story_time(&paths, &sc2).unwrap();
         assert_eq!(st2.anchor.as_deref(), Some("翌日清晨"));
 
         // 哨兵识别：容空白，不误伤普通标签
         assert!(is_inherit_sentinel(" 同上 "));
         assert!(is_inherit_sentinel("继承"));
         assert!(!is_inherit_sentinel("同日正午"));
+    }
+
+    /// 测试辅助：直接写入场景的故事时间
+    fn set_story_time(paths: &ProjectPaths, scene: &str, def: StoryTimeDef) {
+        update_scene(
+            paths,
+            scene,
+            &SceneUpdate {
+                story_time: Some(Some(def)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    // —— 故事时间的写入语义（update_scene 与 write_fragment_text 共用）——
+
+    /// 「同上」只认带时间锚的表：只有间隔的表、空表都跳过，继续往前找；
+    /// 找不到时明确报错。继承结果不带来源场景的间隔。
+    #[test]
+    fn inherited_story_time_skips_gap_only_and_empty_tables() {
+        let tmp = setup_test_project();
+        let paths = ProjectPaths::new(tmp.path());
+        let ch = create_chapter(&paths, "章").unwrap();
+        let mut scenes = Vec::new();
+        for title in ["场景一", "场景二", "场景三", "场景四"] {
+            scenes.push(create_scene(&paths, &ch, title, None).unwrap());
+        }
+        let set_time = |scene: &str, def: StoryTimeDef| {
+            update_scene(
+                &paths,
+                scene,
+                &SceneUpdate {
+                    story_time: Some(Some(def)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+
+        // 场景一只设了间隔：不是可继承的时间锚
+        set_time(&scenes[0], StoryTimeDef::default());
+        set_time(
+            &scenes[0],
+            StoryTimeDef {
+                gap: Some("三天".into()),
+                ..Default::default()
+            },
+        );
+        let err = inherited_story_time(&paths, &scenes[1]).unwrap_err();
+        assert!(err.contains("无可继承"), "只有间隔的表不该被继承: {err}");
+        assert!(err.contains("时间锚"), "{err}");
+
+        // 场景二带时间锚（也带间隔）：场景三的「同上」继承场景二的时间锚，
+        // 且不带场景二的间隔
+        set_time(
+            &scenes[1],
+            StoryTimeDef {
+                anchor: Some("翌日清晨".into()),
+                gap: Some("半月".into()),
+                ..Default::default()
+            },
+        );
+        let inherited = inherited_story_time(&paths, &scenes[2]).unwrap();
+        assert_eq!(inherited.anchor.as_deref(), Some("翌日清晨"));
+        assert_eq!(
+            inherited.gap, None,
+            "间隔是来源场景与它前一场的关系，不继承"
+        );
+        assert!(has_time_anchor(&inherited));
+    }
+
+    /// resolve_story_time：时间锚与间隔各自独立清除，都空了不留下空表
+    #[test]
+    fn resolve_story_time_clears_subfields_independently() {
+        let tmp = setup_test_project();
+        let paths = ProjectPaths::new(tmp.path());
+        let ch = create_chapter(&paths, "章").unwrap();
+        let sc = create_scene(&paths, &ch, "场景", None).unwrap();
+        let stored = || {
+            load_structure(&paths).unwrap().scene[&sc]
+                .story_time
+                .clone()
+        };
+
+        // 两者都给：新表
+        let def = resolve_story_time(&paths, &sc, Some("1023-9-15"), Some("三天")).unwrap();
+        assert_eq!(
+            (
+                def.as_ref().unwrap().year,
+                def.as_ref().unwrap().day,
+                def.as_ref().unwrap().gap.as_deref()
+            ),
+            (Some(1023), Some(15), Some("三天"))
+        );
+        // 只算不写：结构未变
+        assert_eq!(stored(), None);
+
+        // 落盘后：story_time="" 只清时间锚，间隔留着（表还在）
+        set_story_time(&paths, &sc, def.unwrap());
+        let def = resolve_story_time(&paths, &sc, Some(""), None)
+            .unwrap()
+            .unwrap();
+        assert!(def.year.is_none() && def.anchor.is_none(), "时间锚应被清除");
+        assert_eq!(def.gap.as_deref(), Some("三天"), "清时间锚不得清掉间隔");
+        assert!(!has_time_anchor(&def));
+
+        // gap="" 只清间隔，时间锚留着
+        let def = resolve_story_time(&paths, &sc, None, Some(""))
+            .unwrap()
+            .unwrap();
+        assert_eq!((def.year, def.day), (Some(1023), Some(15)));
+        assert_eq!(def.gap, None);
+
+        // 两者都清：不留下空表
+        assert_eq!(
+            resolve_story_time(&paths, &sc, Some(""), Some("")).unwrap(),
+            None
+        );
+
+        // 只给时间锚：保留本场景现值里的间隔
+        let def = resolve_story_time(&paths, &sc, Some("灵历3217年"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(def.anchor.as_deref(), Some("灵历3217年"));
+        assert_eq!(def.gap.as_deref(), Some("三天"));
+        assert!(def.year.is_none(), "历法标签不该残留旧年份");
+    }
+
+    /// 「同上」在本场景合并时只换时间锚：保留本场景自己的间隔，不带来源场景的
+    #[test]
+    fn resolve_story_time_inherit_keeps_own_gap() {
+        let tmp = setup_test_project();
+        let paths = ProjectPaths::new(tmp.path());
+        let ch = create_chapter(&paths, "章").unwrap();
+        let sc1 = create_scene(&paths, &ch, "上一场", None).unwrap();
+        let sc2 = create_scene(&paths, &ch, "这一场", None).unwrap();
+        let set = |scene: &str, anchor: Option<&str>, gap: Option<&str>| {
+            let def = resolve_story_time(&paths, scene, anchor, gap).unwrap();
+            set_story_time(&paths, scene, def.unwrap());
+        };
+
+        set(&sc1, Some("1023-9-15"), Some("三天"));
+        // 本场景已有一个间隔：继承后保留它，而不是来源场景的「三天」
+        set(&sc2, None, Some("一个月"));
+        let def = resolve_story_time(&paths, &sc2, Some("同上"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (def.year, def.month, def.day),
+            (Some(1023), Some(9), Some(15))
+        );
+        assert_eq!(def.gap.as_deref(), Some("一个月"), "应保留本场景自己的间隔");
+    }
+
+    /// update_scene 不落空表：显式传入全空的 StoryTimeDef 等价于清除
+    #[test]
+    fn update_scene_never_writes_empty_story_time_table() {
+        let tmp = setup_test_project();
+        let paths = ProjectPaths::new(tmp.path());
+        let ch = create_chapter(&paths, "章").unwrap();
+        let sc = create_scene(&paths, &ch, "场景", None).unwrap();
+        update_scene(
+            &paths,
+            &sc,
+            &SceneUpdate {
+                story_time: Some(Some(StoryTimeDef::default())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(load_structure(&paths).unwrap().scene[&sc]
+            .story_time
+            .is_none());
+        let content = std::fs::read_to_string(paths.structure_toml()).unwrap();
+        assert!(
+            !content.contains("story_time"),
+            "不应写出空的 story_time 表: {content}"
+        );
     }
 
     // —— delete_unresolved_refs（台账硬移除）——

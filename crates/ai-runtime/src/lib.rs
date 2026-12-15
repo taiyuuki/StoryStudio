@@ -24,8 +24,9 @@ pub mod stream_cancel;
 pub mod task;
 
 pub use agent::{
-    clamp_tool_result, is_retryable_error, Agent, AgentConfig, AgentState, AgentStep, AgentTrace,
-    Scratchpad, SubTask, TaskPlan, Tool, ToolRegistry,
+    clamp_tool_result, estimate_text_tokens, is_retryable_error, load_tools_definition, Agent,
+    AgentConfig, AgentState, AgentStep, AgentTrace, Scratchpad, SubTask, TaskPlan, Tool, ToolGroup,
+    ToolGroups, ToolRegistry, LOAD_TOOLS_TOOL_NAME,
 };
 pub use cancel::CancelToken;
 pub use context::ContextBuilder;

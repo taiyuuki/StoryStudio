@@ -22,6 +22,10 @@ export interface TimelineItem {
     tool?:       string
     toolResult?: string
 
+    /** 工具调用 ID：同一轮可能有多个同名工具并发执行，结果与失败按它精确回填。
+     *  仅会话内有效，不写入会话历史 */
+    callId?: string
+
     /** 工具未返回结果即中断（错误/取消），图标显示为失败 */
     toolFailed?: boolean
     toolOpen?:   boolean
@@ -30,16 +34,21 @@ export interface TimelineItem {
 }
 
 // ── 妙笔改动类工具 → 刷新工作台（与 tools/agent.rs 注册的工具对应） ──
+// 新工具名只要命中下列前缀即可，无需逐个登记（如 split_content / merge_content）
 const MUTATION_PREFIXES = [
     'create_', 'write_', 'edit_', 'append_', 'rewrite_', 'delete_', 'update_',
     'add_', 'remove_', 'set_', 'move_', 'merge_', 'split_', 'advance_',
-    'insert_', 'design_', 'anchor_', 'save_', 'resolve_', 'retire_',
+    'insert_', 'design_', 'anchor_', 'save_', 'resolve_', 'retire_', 'restore_',
 ]
 const FRAGMENT_TOOLS = new Set([
     'write_fragment', 'edit_fragment', 'append_fragment', 'rewrite_fragment',
     'delete_fragment', 'split_fragment', 'split_fragments', 'merge_fragments',
+    'split_content', 'merge_content',
     'move_fragment', 'set_fragment_anchor', 'remove_fragment_anchor',
     'anchor_fragments',
+
+    // 回滚版本会改写片段正文：编辑器要重新加载
+    'restore_fragment_version',
 ])
 
 export const useMiaoStore = defineStore('miao', () => {
@@ -93,6 +102,23 @@ export const useMiaoStore = defineStore('miao', () => {
                 it.toolFailed = true
             }
         }
+    }
+
+    /** 尚未拿到结果的工具项：按调用 ID 精确匹配。
+     *  同一轮里可能有多个同名工具并发执行，按工具名倒序匹配会把结果回填到
+     *  错误的条目上。带调用 ID 的事件只认 ID——找不到（例如该调用的结果已经
+     *  回填过）就不回填，绝不安到同名的其它调用上。只有不带调用 ID 的旧事件
+     *  才退回按工具名取最近一个未完成的 */
+    function findPendingTool(callId: string | null | undefined, tool: string | null | undefined) {
+        if (callId) {
+            return items.value.find(it => it.type === 'tool' && it.callId === callId && it.toolResult === undefined)
+        }
+        for (let i = items.value.length - 1; i >= 0; i--) {
+            const it = items.value[i]
+            if (it.type === 'tool' && it.tool === tool && it.toolResult === undefined) return it
+        }
+
+        return undefined
     }
 
     let refreshTimer: ReturnType<typeof setTimeout> | null = null
@@ -293,20 +319,13 @@ export const useMiaoStore = defineStore('miao', () => {
                 break
             }
             case 'toolCall': {
-                push({ type: 'tool', text: '', tool: ev.tool ?? undefined })
+                push({ type: 'tool', text: '', tool: ev.tool ?? undefined, callId: ev.toolCallId ?? undefined })
                 persist()
                 break
             }
             case 'toolResult': {
-
-                // 回填最近一个未完成的同名工具项
-                for (let i = items.value.length - 1; i >= 0; i--) {
-                    const it = items.value[i]
-                    if (it.type === 'tool' && it.tool === ev.tool && it.toolResult === undefined) {
-                        it.toolResult = ev.detail ?? ''
-                        break
-                    }
-                }
+                const item = findPendingTool(ev.toolCallId, ev.tool)
+                if (item) item.toolResult = ev.detail ?? ''
 
                 // 改动类工具完成 → 刷新工作台（结构树/字数/编辑器）
                 const tool = ev.tool ?? ''
@@ -342,12 +361,24 @@ export const useMiaoStore = defineStore('miao', () => {
             case 'compacted':
                 replaceStatus('对话较长，已自动整理上下文')
                 break
-            case 'error':
+            case 'error': {
                 clearThinking()
-                sweepFailedTools()
+
+                // 带调用 ID：某一次工具调用失败，只把该调用标记为失败，同批其它
+                // 调用照常等待各自的结果。不带调用 ID：会话级错误（取消 / 截断），
+                // 所有未返回结果的工具都按中断收尾
+                if (ev.toolCallId) {
+                    const item = findPendingTool(ev.toolCallId, ev.tool)
+                    if (item) {
+                        item.toolResult = ev.text
+                        item.toolFailed = true
+                    }
+                }
+                else sweepFailedTools()
                 push({ type: 'error', text: ev.text })
                 persist()
                 break
+            }
         }
     }
 

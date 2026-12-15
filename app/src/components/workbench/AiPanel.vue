@@ -295,7 +295,10 @@ watch(
     },
 )
 
-// ── 工具名 → 用户可读标签（与 tools/agent.rs 注册的工具一一对应） ──
+// ── 工具名 → 用户可读标签 ──
+// 与 crates/studio-lib/src/tools/agent.rs 的注册点对应（含 Agent 原生的 load_tools）。
+// 标注「兼容旧名」的是工具合并前的旧入口：新会话里不再出现，保留只为让
+// 旧会话历史还能显示中文名。
 const toolLabels: Record<string, string> = {
 
     // 实体 / 设定
@@ -320,21 +323,24 @@ const toolLabels: Record<string, string> = {
     create_scene:               '新建场景',
     update_scene:               '调整场景',
     delete_scene:               '删除场景',
-    save_scene_summaries:       '批量保存摘要',
+    save_scene_summaries:       '批量保存摘要（兼容旧名）',
     repair_project:             '修复数据',
 
     // 正文（片段）
     write_fragment_text:        '撰写正文',
     edit_fragment_text:         '修改正文',
-    read_fragment_text:         '读取正文',
+    read_text:                  '读取正文',
+    read_fragment_text:         '读取正文（兼容旧名）',
     append_fragment_text:       '续写正文',
     rewrite_fragment:           '重写正文',
     delete_fragment:            '删除正文',
-    split_fragment:             '拆分段落',
-    merge_fragments:            '合并段落',
+    split_content:              '拆分内容',
+    merge_content:              '合并内容',
+    split_fragment:             '拆分段落（兼容旧名）',
+    merge_fragments:            '合并段落（兼容旧名）',
     move_fragment:              '调整段落顺序',
     set_fragment_anchor:        '锚定实体',
-    remove_fragment_anchor:     '移除锚点',
+    remove_fragment_anchor:     '移除锚点（兼容旧名）',
     anchor_fragments:           '锚定出场',
 
     // 事实 / 关系
@@ -347,7 +353,7 @@ const toolLabels: Record<string, string> = {
     // 叙事线索
     create_thread:              '新建线索',
     get_threads:                '查看叙事线索',
-    get_thread_detail:          '查看线索详情',
+    get_thread_detail:          '查看线索详情（兼容旧名）',
     update_thread:              '更新线索',
     advance_thread:             '推进线索',
     delete_thread:              '删除线索',
@@ -360,7 +366,7 @@ const toolLabels: Record<string, string> = {
     find_mentions:              '查找出场位置',
     search_text:                '全文检索',
     get_project_stats:          '统计作品数据',
-    get_scene_context:          '查看场景上下文',
+    get_scene_context:          '查看场景上下文（兼容旧名）',
 
     // 大纲 / 章节脉络 / 世界观
     get_outline:                '查看大纲',
@@ -378,22 +384,23 @@ const toolLabels: Record<string, string> = {
 
     // 检测
     ai_check:                   'AI 味自检',
-    ai_check_pov:               '视角越权检测',
+    ai_check_pov:               '视角越权检测（兼容旧名）',
     refresh_evidence:           '刷新证据基线',
     update_relation:            '更新关系区间',
-    split_scene:                '拆分场景',
-    merge_scenes:               '合并场景',
+    split_scene:                '拆分场景（兼容旧名）',
+    merge_scenes:               '合并场景（兼容旧名）',
     populate_scenes_from_beats: '按节拍生成场景',
     list_fragment_versions:     '查看版本历史',
     restore_fragment_version:   '回滚版本',
     reveal_character_name:      '揭露真名',
     prepare_writing:            '准备动笔',
-    read_scene_full_text:       '读取场景全文',
+    read_scene_full_text:       '读取场景全文（兼容旧名）',
     set_timeline_eras:          '设置纪元历法',
     compile_check:              '一致性检查',
 
     // 其他
     get_writing_guide:          '查阅写作指南',
+    load_tools:                 '加载工具',
     ask_user:                   '向你提问',
 }
 

@@ -1,13 +1,13 @@
-//! AI 检测工具 — 让创作 Agent 自我监督 AI 写作特征
+//! AI 检测工具 — 让创作 Agent 自我监督 AI 写作特征与视角越权
 //!
-//! 提供 `ai_check` 工具（scope=fragment/scene/chapter），Agent 写完
-//! 正文后可调用它自检，拿到 AI 味检测报告后据此反思是否需要调整。
-//! （POV 越权检测是独立的 `ai_check_pov`，见文末。）
+//! 提供 `ai_check` 工具：type=ai（默认）按 scope=fragment/scene/chapter 检测
+//! AI 味，Agent 写完正文后可调用它自检，拿到报告后据此反思是否需要调整；
+//! type=pov 做 POV 视角越权软检测（见文末）。
 
 use story_ai_runtime::{Tool, ToolDef};
 use story_project_format::{ProjectPaths, StructureFile};
 
-use super::{get_str, object_schema, ToolContext};
+use super::{get_str, get_str_opt, object_schema, Prop, ToolContext};
 use crate::ai_check::{self, AiCheckSeverity};
 
 // ============================================================================
@@ -170,7 +170,7 @@ fn opening_adjustment(
 }
 
 // ============================================================================
-// ai_check — 统一入口（scope=fragment/scene/chapter）
+// ai_check — 统一入口（type=ai：scope=fragment/scene/chapter；type=pov：scope=scene）
 // ============================================================================
 
 /// 批量检测的总时限：超时分块转后台，最终报告经回执接力送达。
@@ -203,32 +203,44 @@ impl Tool for AiCheckTool {
         ToolDef {
             name: "ai_check".into(),
             description: format!(
-                "检测正文的 AI 写作特征（俗称「AI 味」），返回按文本顺序排列的命中报告。\
-            覆盖 18 条小说适配特征：形容词堆砌、对话千人一面、情绪直接命名、比喻密度过高、\
-            匀速排比、让步模板反复、情绪曲线光滑、没有任何犹豫、段段金句、句子节奏均匀、\
-            连接词过度使用、同义词替换、中文翻译腔、对深刻过拟合等。\
-            scope=fragment 检测单片段；scene/chapter 按阅读序聚合整场景/整章批量检测{defer_note}\
-            写完正文后可自检，但不必每次都调——只在拿不准某段是否「太光滑」时用片段级；\
-            整章/整场景交付前用 scene/chapter 批量过一遍更省事。"
+                "检测正文问题。type=ai（默认）：检测 AI 写作特征（「AI 味」），返回按文本顺序排列的命中报告，\
+            覆盖形容词堆砌、对话千人一面、情绪直接命名、匀速排比、中文翻译腔等特征；\
+            scope=fragment 检测单片段，scene/chapter 按阅读序聚合整场景/整章批量检测{defer_note}\
+            只在拿不准某段是否「太光滑」时用片段级，整章/整场景交付前用 scene/chapter 批量过一遍更省事。\
+            type=pov：检测限知视角场景的视角越权（穿墙窥探他人内心、直陈 POV 尚不知道的事实），\
+            以场景 POV 与认知矩阵为基准的语义软检测；仅支持 scope=scene，场景须已设置 pov。"
             ),
             parameters: object_schema(vec![
-                (
+                Prop::enumerated(
+                    "type",
+                    &["ai", "pov"],
+                    "检测类型：ai=AI 味（默认）/ pov=视角越权",
+                    false,
+                ),
+                Prop::enumerated(
                     "scope",
-                    "string",
-                    "检测范围：fragment（单片段）/ scene（整场景）/ chapter（整章）",
+                    &["fragment", "scene", "chapter"],
+                    "检测范围：fragment=单片段 / scene=整场景 / chapter=整章",
                     true,
                 ),
                 (
                     "id",
                     "string",
-                    "目标 ID：fragment 如 f_0001，scene 如 sc_01_01，chapter 如 ch_01（与 scope 对应）",
+                    "目标 ID（与 scope 对应）：片段如 f_0001，场景如 sc_01_01，章节如 ch_01",
                     true,
-                ),
+                ).into(),
             ]),
         }
     }
 
     fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
+        // type=pov：视角越权软检测（只有场景粒度）
+        if get_str_opt(arguments, "type").as_deref() == Some("pov") {
+            if get_str(arguments, "scope")? != "scene" {
+                return Err("type=pov 仅支持 scope=scene（视角越权检测以场景为单位）".into());
+            }
+            return self.check_pov(arguments);
+        }
         let scope = get_str(arguments, "scope")?;
         match scope.as_str() {
             "fragment" => self.check_fragment(arguments),
@@ -526,44 +538,17 @@ fn format_report_for_llm(
     out
 }
 
-// ============================================================================
-// ai_check_pov — POV 视角越权软检测
-// ============================================================================
-
-pub struct AiCheckPovTool {
-    ctx: ToolContext,
-}
-impl AiCheckPovTool {
-    pub fn new(ctx: ToolContext) -> Self {
-        Self { ctx }
-    }
-}
-
-impl Tool for AiCheckPovTool {
-    fn definition(&self) -> ToolDef {
-        ToolDef {
-            name: "ai_check_pov".into(),
-            description: "检测限知视角（POV）场景的视角越权硬伤：穿墙窥视他人内心、\
-            叙述直陈 POV 尚不知道的线索事实、越权感知不在场信息。\
-            以场景 POV 与认知矩阵（各线索在该时点的 unknown/suspected/known）\
-            为基准做 LLM 软检测——这是语义判断，编译器规则无法确定性拦截。\
-            场景须已设置 pov。交付关键 POV 章节前过一遍。"
-                .into(),
-            parameters: object_schema(vec![(
-                "scene_id",
-                "string",
-                "场景 ID（如 sc_01_01，须已设置 POV）",
-                true,
-            )]),
-        }
-    }
-
-    fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
+impl AiCheckTool {
+    /// type=pov：POV 视角越权软检测（穿墙窥探他人内心、直陈 POV 尚不知道的事实）。
+    ///
+    /// 以场景 POV 与认知矩阵（各线索在该时点的 unknown/suspected/known）为基准
+    /// 做 LLM 软检测——这是语义判断，编译器规则无法确定性拦截。
+    fn check_pov(&self, arguments: &serde_json::Value) -> Result<String, String> {
         use story_ai_runtime::provider::{GenerateRequest, Message};
 
-        let scene_id = get_str(arguments, "scene_id")?;
+        let scene_id = get_str(arguments, "id")?;
         let provider = self.ctx.provider.as_ref().ok_or_else(|| {
-            "ai_check_pov 需要 provider，但当前未配置。请确保通过项目模式运行。".to_string()
+            "ai_check(type=pov) 需要 provider，但当前未配置。请确保通过项目模式运行。".to_string()
         })?;
         let paths = self.ctx.paths();
         let structure = story_project_format::StructureFile::from_toml_str(
@@ -618,27 +603,27 @@ impl Tool for AiCheckPovTool {
             if let Ok(file) = story_project_format::ThreadsFile::from_toml_str(&tc) {
                 for t in &file.threads {
                     let state = t
-                        .knowledge
-                        .iter()
-                        .find(|k| {
-                            matches!(
-                                &k.observer,
-                                story_project_format::threads_file::ObserverDef::Character { character }
-                                    if character == &pov
-                            )
-                        })
-                        .and_then(|k| {
-                            let mut best: Option<(&str, usize)> = None;
-                            for e in &k.state_timeline {
-                                if let Some(pos) = reading_order.iter().position(|s| s == &e.scene) {
-                                    if pos <= at && best.is_none_or(|(_, bp)| pos >= bp) {
-                                        best = Some((e.state.as_str(), pos));
-                                    }
+                    .knowledge
+                    .iter()
+                    .find(|k| {
+                        matches!(
+                            &k.observer,
+                            story_project_format::threads_file::ObserverDef::Character { character }
+                                if character == &pov
+                        )
+                    })
+                    .and_then(|k| {
+                        let mut best: Option<(&str, usize)> = None;
+                        for e in &k.state_timeline {
+                            if let Some(pos) = reading_order.iter().position(|s| s == &e.scene) {
+                                if pos <= at && best.is_none_or(|(_, bp)| pos >= bp) {
+                                    best = Some((e.state.as_str(), pos));
                                 }
                             }
-                            best.map(|(s, _)| s.to_string())
-                        })
-                        .unwrap_or_else(|| "unknown".to_string());
+                        }
+                        best.map(|(s, _)| s.to_string())
+                    })
+                    .unwrap_or_else(|| "unknown".to_string());
                     cognition.push_str(&format!("- 线索 {}「{}」：{}\n", t.id, t.title, state));
                 }
             }
@@ -649,18 +634,18 @@ impl Tool for AiCheckPovTool {
             Some(self.ctx.project_dir.as_path()),
         );
         let user = format!(
-            "POV 角色：{pov_name}（{pov}）\n场景：{scene_id}\n\nPOV 在本场景的认知状态：\n{cognition}\n场景正文：\n\n{}",
-            {
-                // 超长截断保护（与 ai_check 的送审上限同量级）
-                const MAX_CHARS: usize = 6000;
-                let mut t = text.clone();
-                if t.chars().count() > MAX_CHARS {
-                    t = t.chars().take(MAX_CHARS).collect::<String>();
-                    t.push_str("\n…（超长截断）");
-                }
-                t
+        "POV 角色：{pov_name}（{pov}）\n场景：{scene_id}\n\nPOV 在本场景的认知状态：\n{cognition}\n场景正文：\n\n{}",
+        {
+            // 超长截断保护（与 ai_check 的送审上限同量级）
+            const MAX_CHARS: usize = 6000;
+            let mut t = text.clone();
+            if t.chars().count() > MAX_CHARS {
+                t = t.chars().take(MAX_CHARS).collect::<String>();
+                t.push_str("\n…（超长截断）");
             }
-        );
+            t
+        }
+    );
         let request = GenerateRequest {
             system,
             messages: vec![Message::user(user)],
@@ -892,5 +877,27 @@ mod tests {
         assert!(opening_adjustment("3", "匀速排比", Some((3, "对话"))).is_none());
         // 无统计不干预
         assert!(opening_adjustment("12", "冷叙述/硬切入开场", None).is_none());
+    }
+
+    /// type=pov 只支持场景粒度；provider 缺失时的提示沿用合并前的口径
+    #[test]
+    fn ai_check_pov_type_requires_scene_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        story_project_format::init::init_project(tmp.path(), "ai-check-pov").unwrap();
+        let tool = AiCheckTool::new(ToolContext::new(tmp.path().to_path_buf()));
+
+        let err = tool
+            .execute(&serde_json::json!({ "type": "pov", "scope": "chapter", "id": "ch_01" }))
+            .unwrap_err();
+        assert!(err.contains("仅支持 scope=scene"), "{err}");
+        let err = tool
+            .execute(&serde_json::json!({ "type": "pov", "scope": "scene", "id": "sc_01_01" }))
+            .unwrap_err();
+        assert!(err.contains("需要 provider"), "{err}");
+        // type 缺省即 AI 味检测：参数校验与合并前一致
+        let err = tool
+            .execute(&serde_json::json!({ "scope": "book", "id": "x" }))
+            .unwrap_err();
+        assert!(err.contains("scope 需为"), "{err}");
     }
 }

@@ -6,7 +6,9 @@ use story_project_format::EntityFile;
 
 use crate::mutations::EntityKind;
 
-use super::{format_brief, get_str, get_str_array_opt, get_str_opt, object_schema, ToolContext};
+use super::{
+    format_brief, get_str, get_str_array_opt, get_str_opt, object_schema, Page, Prop, ToolContext,
+};
 
 /// 同名检测：创建实体后检查同名实体。
 ///
@@ -106,98 +108,47 @@ impl Tool for CreateEntityTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "create_entity".into(),
-            description: "创建新实体，kind 指定类型并决定目录与可用字段：\
-            character=角色（entities/characters/）、location=地点（entities/locations/，\
-            含世界观地理：大陆/国家/城市/秘境等）、item=道具（entities/items/）、\
-            organization=组织/势力（entities/organizations/，宗门/国家/家族/公会等）。\
-            各 kind 只读取自己名下的可选字段，其余忽略。\
-            ⚠️ kind=character 且角色出场但真名尚未在正文揭露时（POV 只见到\
-            「中年男人」「银发女人」这类称呼），必须传 placeholder：\
-            name 存预定真名（建档用，正文禁用），placeholder 存正文当前使用的代称；\
-            正文正式揭露真名的当章调用 reveal_character_name 完成切换。"
+            description: "创建新实体，kind 决定类型与可用字段：\
+            character=角色、location=地点（含世界观地理）、item=道具、organization=组织/势力。\
+            ⚠️ kind=character 且角色已出场但真名尚未在正文揭露时（POV 只见到「中年男人」这类称呼），\
+            必须传 placeholder：name 存预定真名（建档用，正文禁用），placeholder 存正文当前使用的代称；\
+            正文揭露真名的当章调用 reveal_character_name 完成切换。"
                 .into(),
             parameters: object_schema(vec![
-                (
+                Prop::enumerated(
                     "kind",
-                    "string",
-                    "实体类型：character / location / item / organization",
+                    &["character", "location", "item", "organization"],
+                    "实体类型",
                     true,
                 ),
-                (
-                    "name",
-                    "string",
-                    "名称（kind=character 传 placeholder 时为预定真名，仅建档用）",
-                    true,
-                ),
+                ("name", "string", "名称（kind=character 传 placeholder 时为预定真名，仅建档用）", true).into(),
                 (
                     "placeholder",
                     "string",
-                    "（仅 character）正文当前使用的代称（如：中年男人、银发女人）。\
-                    提供即表示真名尚未在正文揭露：叙述与对话只能用此代称，\
-                    禁止写真名；真名由系统遮蔽，揭露时用 reveal_character_name",
+                    "（仅 character）正文当前使用的代称（如：中年男人）；提供即表示真名未揭露，正文只能用此代称",
                     false,
-                ),
-                (
-                    "aliases",
-                    "array",
-                    "别名列表（原生数组或逗号分隔字符串，全部 kind 通用）",
-                    false,
-                ),
-                ("gender", "string", "（character）性别", false),
-                ("age", "string", "（character）年龄描述", false),
-                ("role", "string", "（character）在故事中的角色", false),
-                ("appearance", "string", "（character）外貌（多行自由文本）", false),
-                ("background", "string", "（character）背景（多行自由文本）", false),
-                ("personality", "string", "（character）性格（多行自由文本）", false),
-                (
-                    "habits",
-                    "string",
-                    "（character）习性：口头禅、惯用手、小动作等（多行自由文本）",
-                    false,
-                ),
-                (
-                    "parent",
-                    "string",
-                    "（location）父地点 ID（构成地理层级树）",
-                    false,
-                ),
-                (
-                    "geo_kind",
-                    "string",
-                    "（location）地理类型（常见值：continent/ocean/plane/planet/nation/kingdom/empire/region/island/mountain/forest/desert/river/lake/landform/city/town/village/settlement/building/ruins/realm，可自定）",
-                    false,
-                ),
-                ("position", "string", "（location）地理位置描述", false),
-                (
-                    "features",
-                    "string",
-                    "（location）特征描述（风貌、遗迹、气候等世界设定）",
-                    false,
-                ),
-                ("summary", "string", "（location/organization）一句话简介", false),
-                (
-                    "item_kind",
-                    "string",
-                    "（item）道具类型（如：weapon/potion/artifact）",
-                    false,
-                ),
-                (
-                    "grade",
-                    "string",
-                    "（item）品级（如：legendary/rare/common）",
-                    false,
-                ),
-                ("description", "string", "（item）道具描述", false),
-                ("abilities", "string", "（item）能力/效果描述", false),
-                (
-                    "org_kind",
-                    "string",
-                    "（organization）组织类型（如：sect/nation/clan/guild/organization）",
-                    false,
-                ),
-                ("leader", "string", "（organization）首领/代表人物", false),
-                ("territory", "string", "（organization）势力范围", false),
-                ("ideology", "string", "（organization）理念/宗旨", false),
+                ).into(),
+                ("aliases", "array", "别名列表（原生数组或逗号分隔字符串）", false).into(),
+                ("gender", "string", "（character）性别", false).into(),
+                ("age", "string", "（character）年龄描述", false).into(),
+                ("role", "string", "（character）故事定位", false).into(),
+                ("appearance", "string", "（character）外貌", false).into(),
+                ("background", "string", "（character）背景", false).into(),
+                ("personality", "string", "（character）性格", false).into(),
+                ("habits", "string", "（character）习性：口头禅、小动作等", false).into(),
+                ("parent", "string", "（location）父地点 ID（构成地理层级树）", false).into(),
+                ("geo_kind", "string", "（location）地理类型（如 nation/city/town/mountain/forest/ruins，可自定）", false).into(),
+                ("position", "string", "（location）地理位置描述", false).into(),
+                ("features", "string", "（location）特征（风貌、气候等）", false).into(),
+                ("summary", "string", "（location/organization）一句话简介", false).into(),
+                ("item_kind", "string", "（item）类型（如 weapon/potion）", false).into(),
+                ("grade", "string", "（item）品级（如 legendary/common）", false).into(),
+                ("description", "string", "（item）道具描述", false).into(),
+                ("abilities", "string", "（item）能力/效果描述", false).into(),
+                ("org_kind", "string", "（organization）类型（如 sect/clan/guild）", false).into(),
+                ("leader", "string", "（organization）首领/代表人物", false).into(),
+                ("territory", "string", "（organization）势力范围", false).into(),
+                ("ideology", "string", "（organization）理念/宗旨", false).into(),
             ]),
         }
     }
@@ -495,23 +446,27 @@ impl Tool for SearchEntitiesTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "search_entities".into(),
-            description: "搜索项目中的实体（角色/地点/道具/组织），返回匹配的 ID 和名称列表。\
-            关键词匹配名称、别名、符号。可直接读磁盘文件，不依赖编译结果。\
-            💡 query 可省略（或传 \"*\"）以列出全部实体——这是了解项目内容的第一步。"
-                .into(),
+            description:
+                "搜索项目中的实体（角色/地点/道具/组织）：关键词匹配名称、别名、符号与遮蔽中的\
+            预定真名，返回匹配的 ID 和名称。💡 query 省略或传 \"*\" 列出全部实体（分页）——\
+            了解项目人物与设定的第一步；建档前用它确认同名实体不存在。"
+                    .into(),
             parameters: object_schema(vec![
                 (
                     "query",
                     "string",
                     "搜索关键词（匹配名称/别名/符号）；省略或传 * 列出全部",
                     false,
-                ),
-                (
+                )
+                    .into(),
+                Prop::enumerated(
                     "entity_type",
-                    "string",
-                    "实体类型（characters/locations/items/organizations），可选过滤",
+                    &["characters", "locations", "items", "organizations"],
+                    "按实体类型过滤",
                     false,
                 ),
+                ("limit", "integer", "最多返回条数（默认 50）", false).into(),
+                ("offset", "integer", "跳过前多少条（分页，默认 0）", false).into(),
             ]),
         }
     }
@@ -631,12 +586,25 @@ impl Tool for SearchEntitiesTool {
             Ok(msg)
         } else {
             results.sort();
+            // 分页：总数不变，只切出当前页
+            let total = results.len();
+            let paging = Page::from_args(arguments, 50, 200);
+            if paging.is_beyond(total) {
+                return Ok(paging.beyond_message(total, "个实体"));
+            }
+            let window = paging.window(total);
+            let page: Vec<String> = results
+                .into_iter()
+                .skip(window.start)
+                .take(window.len())
+                .collect();
+            let note = paging.note(total);
             let header = if match_all {
-                format!("共 {} 个实体:", results.len())
+                format!("共 {total} 个实体{note}:")
             } else {
-                format!("找到 {} 个匹配「{query}」的实体:", results.len())
+                format!("找到 {total} 个匹配「{query}」的实体{note}:")
             };
-            let mut out = format!("{header}\n{}", results.join("\n"));
+            let mut out = format!("{header}\n{}", page.join("\n"));
             if !scan_errors.is_empty() {
                 out.push_str(&format!(
                     "\n（另有 {} 个文件解析失败已跳过）",
@@ -673,8 +641,8 @@ impl Tool for GetEntityDetailTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "get_entity_detail".into(),
-            description: "获取指定实体的完整信息：基础信息、专属属性（角色档案/地理/道具/组织）、\
-            自定义属性、出场记录。"
+            description: "获取实体的完整信息：基础信息、专属属性（角色档案/地理/道具/组织）、\
+            自定义属性、出场记录与当前有效断言。"
                 .into(),
             parameters: object_schema(vec![("entity_id", "string", "实体 ID", true)]),
         }
@@ -895,11 +863,9 @@ impl Tool for ProfileCheckTool {
         ToolDef {
             name: "profile_check".into(),
             description: "核对实体档案与正文描写的一致性（软提示，非错误）：把档案的事实性字段\
-            （职务/身份/隶属/存亡/所在地/亲缘/时间线）与该实体的 active 断言、\
-            出场片段摘要三方对照，报告出入处（如档案写「退休副局长」、正文里却以\
-            现职身份下令；断言记「假死」、正文却办葬礼被识破）。\
-            档案过时也可能是有意的伏笔设计——报告只帮作者看见出入。\
-            整章交付前可对主要角色各跑一遍。"
+            （职务/身份/隶属/存亡/所在地/亲缘/时间线）与该实体的 active 断言、出场片段三方对照，\
+            报告出入处（如档案写「退休副局长」、正文里却以现职身份下令）。\
+            档案过时也可能是有意的伏笔设计——报告只帮作者看见出入。整章交付前可对主要角色各跑一遍。"
                 .into(),
             parameters: object_schema(vec![(
                 "entity_id",
@@ -1309,7 +1275,7 @@ impl Tool for DeleteEntityTool {
         ToolDef {
             name: "delete_entity".into(),
             description: "删除实体（角色/地点/道具/组织）。只删除实体自己的文件，\
-            不会级联清理断言、关系、POV 或锚点引用——这些悬空引用会在 compile_check 时被诊断出来。\
+            不会级联清理断言、关系、POV 或锚点引用——悬空引用会在 compile_check 时被诊断出来。\
             删除前请先用 get_entity_detail 确认。不可恢复。"
                 .into(),
             parameters: object_schema(vec![(
@@ -1394,10 +1360,9 @@ impl Tool for RevealCharacterNameTool {
         ToolDef {
             name: "reveal_character_name".into(),
             description:
-                "揭露角色真名：把真名遮蔽中的角色（create_entity(kind=character) 传了 placeholder \
-            代称的）切换为真名展示。display_name 换为真名、原代称转入别名继续锚定，\
-            此后正文与场景速查都用真名。正文正式写出该角色真名的当章必须调用，\
-            拖延不调会导致后续章节继续被迫使用代称。"
+                "揭露角色真名：把真名遮蔽中的角色（create_entity 传了 placeholder 代称的）切换为真名展示。\
+            display_name 换为真名、原代称转入别名继续锚定，此后正文与场景速查都用真名。\
+            正文正式写出该角色真名的当章必须调用，拖延不调会导致后续章节继续被迫使用代称。"
                     .into(),
             parameters: object_schema(vec![
                 ("entity_id", "string", "角色实体 ID", true),
@@ -1476,186 +1441,12 @@ impl Tool for RevealCharacterNameTool {
 }
 
 // ============================================================================
-// get_scene_context
-// ============================================================================
-
-pub struct GetSceneContextTool {
-    ctx: ToolContext,
-}
-impl GetSceneContextTool {
-    pub fn new(ctx: ToolContext) -> Self {
-        Self { ctx }
-    }
-}
-
-impl Tool for GetSceneContextTool {
-    fn definition(&self) -> ToolDef {
-        ToolDef {
-            name: "get_scene_context".into(),
-            description: "获取指定场景的完整上下文：POV、涉及角色（章节脉络预设 ∪ POV ∪\
-            本场景已锚定角色）、片段列表、所属章节、本章脉络（目标/节拍/钩子）、\
-            本章线索及各观察者的最新认知（该透露多少、隐瞒多少一目了然）。\
-            动笔前调用可一屏对齐设计意图。"
-                .into(),
-            parameters: object_schema(vec![("scene_id", "string", "场景 ID（如 sc_01_01）", true)]),
-        }
-    }
-
-    fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
-        let scene_id = get_str(arguments, "scene_id")?;
-        let parse_output = self.ctx.parse()?;
-        let sid = StableId::new_unchecked(&scene_id);
-        let scene = parse_output
-            .ir
-            .document
-            .get_scene(&sid)
-            .ok_or_else(|| format!("场景 '{scene_id}' 不存在"))?;
-
-        // 所属章节：同时拿到 title 与 chapter_id（后者用于匹配 chapters.toml 中的脉络）
-        let chapter_info = parse_output
-            .ir
-            .document
-            .chapter_of_scene(&sid)
-            .and_then(|ch_id| {
-                parse_output
-                    .ir
-                    .document
-                    .get_chapter(ch_id)
-                    .map(|ch| (ch_id.as_str().to_string(), ch.title.clone()))
-            });
-
-        let mut fragments = Vec::new();
-        for fid in parse_output.ir.document.fragments_of_scene(&sid) {
-            if let Some(frag) = parse_output.ir.document.get_fragment(fid) {
-                fragments.push(format!("  {}: \"{}\"", fid, format_brief(&frag.text, 100)));
-            }
-        }
-
-        let pov_id = scene.pov.as_ref();
-        let pov_name = pov_id.and_then(|id| {
-            parse_output
-                .ir
-                .semantic
-                .get(id)
-                .map(|n| n.display_name().to_string())
-        });
-
-        // 本章涉及角色清单：从 chapters.toml 的脉络里按 chapter_id 匹配读取。
-        // 失败时静默跳过——此为增强上下文，不阻断主流程。
-        let pov_id_str = pov_id.map(|s| s.as_str());
-        // 本场景片段的锚点实体：在场角色并入速查清单（预设名单之外的也带上）
-        let scene_anchor_ids: Vec<String> = parse_output
-            .ir
-            .document
-            .fragments_of_scene(&sid)
-            .iter()
-            .filter_map(|fid| parse_output.ir.document.get_fragment(fid))
-            .flat_map(|frag| frag.anchors.iter().map(|a| a.entity.as_str().to_string()))
-            .collect();
-        let characters_block = chapter_info.as_ref().and_then(|(ch_id_str, _)| {
-            collect_chapter_characters(
-                &self.ctx,
-                ch_id_str,
-                pov_id_str,
-                &scene_anchor_ids,
-                &parse_output.ir.semantic,
-            )
-        });
-
-        let pov_display = match (pov_name.as_deref(), pov_id_str) {
-            (Some(name), Some(id)) => format!("{name}（{id}）"),
-            (Some(name), None) => name.to_string(),
-            (None, Some(id)) => format!("（{id} 未在档案中）"),
-            (None, None) => "未设置".to_string(),
-        };
-
-        let mut result = format!(
-            "场景 {scene_id}:\n  标题: {}\n  所属章节: {}\n  POV: {}\n  氛围: {}\n  片段数: {}\n",
-            scene.title.as_deref().unwrap_or("无"),
-            chapter_info
-                .as_ref()
-                .map(|(_, t)| t.as_str())
-                .unwrap_or("未知"),
-            pov_display,
-            scene.mood.as_deref().unwrap_or("未设置"),
-            fragments.len(),
-        );
-        // 故事时间（数值锚 / 历法标签 + 与上一场景的间隔）
-        let mut time_label = String::new();
-        if let Some(cal) = &scene.story_time {
-            time_label = cal.year.to_string();
-            if let Some(m) = cal.month {
-                time_label.push_str(&format!("-{m:02}"));
-                if let Some(d) = cal.day {
-                    time_label.push_str(&format!("-{d:02}"));
-                }
-            }
-        }
-        if let Some(anchor) = &scene.story_time_anchor {
-            if !time_label.is_empty() {
-                time_label.push('，');
-            }
-            time_label.push_str(anchor);
-        }
-        if let Some(gap) = &scene.story_time_gap {
-            if !time_label.is_empty() {
-                time_label.push('，');
-            }
-            time_label.push_str(&format!("距上一场景 {gap}"));
-        }
-        if !time_label.is_empty() {
-            result.push_str(&format!("  故事时间: {time_label}\n"));
-        }
-        // 本章脉络（goal/beats/hook）：动笔时刻直接对照，无需切回脉络面板
-        let outline_brief = chapter_info
-            .as_ref()
-            .and_then(|(ch_id_str, _)| collect_chapter_outline_brief(&self.ctx, ch_id_str));
-        if let Some(brief) = &outline_brief {
-            result.push_str("  本章脉络:\n");
-            result.push_str(brief);
-        }
-        // 本章线索认知快照：各观察者最新认知，动笔时直接拿捏该透露多少
-        let threads_brief = chapter_info
-            .as_ref()
-            .and_then(|(ch_id_str, _)| collect_chapter_threads_brief(&self.ctx, ch_id_str));
-        if let Some(brief) = &threads_brief {
-            result.push_str("  本章线索:\n");
-            result.push_str(brief);
-        }
-        if let Some(block) = characters_block {
-            result.push_str("  本章涉及角色:\n");
-            result.push_str(&block);
-        }
-        if !fragments.is_empty() {
-            result.push_str("\n片段:\n");
-            result.push_str(&fragments.join("\n"));
-        }
-
-        // 动笔前的文风提醒：在动作发生的瞬间 prime 模型，比堆在系统提示深处更有效。
-        // 内容与 AGENT_SYSTEM_PROMPT 的文风准则呼应，保持精简，避免喧宾夺主。
-        result.push_str(
-            "\n\n[写作要点] 白描为主，少修辞，少破折号/省略号；情绪靠动作对话暗示，\
-不滥写生理反应；在场角色都要按各自性格行事；对话要承载功能，\
-台词对照上方各角色的习惯/个性（句长、语气、口癖因人而异）；\
-留一个未完成的张力；锁定 POV 视角，只写其五感所及；本章末尾设翻页钩子。",
-        );
-        Ok(result)
-    }
-}
-
-// ============================================================================
 // helpers
 // ============================================================================
 
-/// 读取 chapters.toml 中匹配 `chapter_id` 的章节脉络，渲染其 `characters` 列表。
-///
-/// 每个 ID 尝试在 semantic graph 里解析出显示名与 symbol；解析失败的标注"档案缺失"。
-/// POV 角色若也出现在列表中，追加 `[POV]` 标记，便于 AI 区分主视角与其余出场角色。
-///
-/// 返回 `None` 表示：chapters.toml 不存在/解析失败/无匹配章节/characters 为空。
 /// 章节脉络速览（chapters.toml 的 goal/beats/hook）——动笔时刻直接对照，
 /// 免去在脉络面板与场景间来回切换。无脉络或全部为空时返回 None。
-fn collect_chapter_outline_brief(ctx: &ToolContext, chapter_id: &str) -> Option<String> {
+pub(super) fn collect_chapter_outline_brief(ctx: &ToolContext, chapter_id: &str) -> Option<String> {
     let file = crate::mutations::load_chapters_file(&ctx.paths()).ok()?;
     let outline = file
         .chapters
@@ -1690,9 +1481,9 @@ pub(crate) fn render_outline_entry(
 /// 本章涉及线索的认知快照（chapters.toml 的 threads 列表 → threads.toml）。
 ///
 /// 每条线索给出标题/ID/派生状态，以及各观察者的**最新**认知（时间线末项）——
-/// 写场景时据此决定本章该透露多少、隐瞒多少，免去逐条调 get_thread_detail。
-/// 完整时间线仍走 get_thread_detail。无匹配章节或无线索时返回 None。
-fn collect_chapter_threads_brief(ctx: &ToolContext, chapter_id: &str) -> Option<String> {
+/// 写场景时据此决定本章该透露多少、隐瞒多少，免去逐条调 get_threads(thread_id)。
+/// 完整时间线仍走 get_threads(thread_id)。无匹配章节或无线索时返回 None。
+pub(super) fn collect_chapter_threads_brief(ctx: &ToolContext, chapter_id: &str) -> Option<String> {
     let outline = crate::mutations::load_chapters_file(&ctx.paths()).ok()?;
     let chapter = outline
         .chapters
@@ -1703,7 +1494,7 @@ fn collect_chapter_threads_brief(ctx: &ToolContext, chapter_id: &str) -> Option<
 
 /// 按线索 ID 列表渲染认知快照：每条线索给出标题/ID/派生状态，以及各观察者的
 /// **最新**认知（时间线末项）——写场景时据此决定本章该透露多少、隐瞒多少。
-/// 完整时间线仍走 get_thread_detail。列表为空或无线索时返回 None。
+/// 完整时间线仍走 get_threads(thread_id)。列表为空或无线索时返回 None。
 pub(crate) fn render_thread_briefs(ctx: &ToolContext, tids: &[String]) -> Option<String> {
     if tids.is_empty() {
         return None;
@@ -1745,7 +1536,13 @@ pub(crate) fn render_thread_briefs(ctx: &ToolContext, tids: &[String]) -> Option
     Some(lines.join("\n") + "\n")
 }
 
-fn collect_chapter_characters(
+/// 读取 chapters.toml 中匹配 `chapter_id` 的章节脉络，渲染其 `characters` 列表。
+///
+/// 每个 ID 尝试在 semantic graph 里解析出显示名与 symbol；解析失败的标注"档案缺失"。
+/// POV 角色若也出现在列表中，追加 `[POV]` 标记，便于 AI 区分主视角与其余出场角色。
+///
+/// 返回 `None` 表示：chapters.toml 不存在/解析失败/无匹配章节/characters 为空。
+pub(super) fn collect_chapter_characters(
     ctx: &ToolContext,
     chapter_id: &str,
     pov_id: Option<&str>,
@@ -1886,6 +1683,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::PrepareWritingTool;
     use std::path::Path;
     use story_ai_runtime::Tool;
     use story_project_format::init::init_project;
@@ -2437,7 +2235,7 @@ habits = "摩挲剑穗"
         assert!(result.is_err());
     }
 
-    // —— get_scene_context ——
+    // —— prepare_writing(mode=brief)：场景核心上下文（承接原 get_scene_context）——
 
     /// 写入极简角色档案（仅 id + display_name，避免 symbol 重复）
     fn write_minimal_character(dir: &Path, id: &str, display_name: &str) {
@@ -2452,7 +2250,7 @@ aliases = []
     }
 
     #[test]
-    fn get_scene_context_includes_chapter_characters() {
+    fn scene_brief_includes_chapter_characters() {
         let tmp = setup_test_project();
         let dir = tmp.path();
 
@@ -2487,9 +2285,9 @@ status = "writing"
         std::fs::write(dir.join("chapters.toml"), chapters).unwrap();
 
         let ctx = ToolContext::new(dir.to_path_buf());
-        let tool = GetSceneContextTool::new(ctx);
+        let tool = PrepareWritingTool::new(ctx);
         let result = tool
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "mode": "brief" }))
             .unwrap();
 
         // POV 行带角色 ID
@@ -2556,8 +2354,8 @@ pov = "c_0002"
             "[[chapters]]\nchapter_id = \"ch_01\"\ntitle = \"第一章\"\ncharacters = [\"c_0002\", \"c_0001\"]\nstatus = \"writing\"\n",
         )
         .unwrap();
-        let scene_ctx = GetSceneContextTool::new(ctx.clone())
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+        let scene_ctx = PrepareWritingTool::new(ctx.clone())
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "mode": "brief" }))
             .unwrap();
         assert!(scene_ctx.contains("中年男人（c_0001）"), "got: {scene_ctx}");
         assert!(scene_ctx.contains("真名未揭露"), "got: {scene_ctx}");
@@ -2601,8 +2399,8 @@ pov = "c_0002"
         assert_eq!(entity.name_revealed_in.as_deref(), Some("第 7 章"));
 
         // 6. 揭露后场景清单用真名
-        let scene_ctx = GetSceneContextTool::new(ctx)
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+        let scene_ctx = PrepareWritingTool::new(ctx)
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "mode": "brief" }))
             .unwrap();
         assert!(scene_ctx.contains("沈孤鸿"), "got: {scene_ctx}");
         assert!(!scene_ctx.contains("真名未揭露"), "got: {scene_ctx}");
@@ -2610,7 +2408,7 @@ pov = "c_0002"
 
     /// 本场景片段锚定的角色（未列入脉络预设名单）也应并入「本章涉及角色」。
     #[test]
-    fn get_scene_context_includes_scene_anchored_characters() {
+    fn scene_brief_includes_scene_anchored_characters() {
         let tmp = setup_test_project();
         let dir = tmp.path();
 
@@ -2652,8 +2450,8 @@ fragments = ["f_0001"]
         .unwrap();
 
         let ctx = ToolContext::new(dir.to_path_buf());
-        let result = GetSceneContextTool::new(ctx)
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+        let result = PrepareWritingTool::new(ctx)
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "mode": "brief" }))
             .unwrap();
 
         assert!(result.contains("本章涉及角色"), "got: {result}");
@@ -2668,7 +2466,7 @@ fragments = ["f_0001"]
     }
 
     #[test]
-    fn get_scene_context_includes_appearance_habits() {
+    fn scene_brief_includes_appearance_habits() {
         // 词表速查：涉及角色行的外貌/习惯要点；POV 未列入脉络名单时也补入
         let tmp = setup_test_project();
         let dir = tmp.path();
@@ -2711,9 +2509,9 @@ status = "writing"
         std::fs::write(dir.join("chapters.toml"), chapters).unwrap();
 
         let ctx = ToolContext::new(dir.to_path_buf());
-        let tool = GetSceneContextTool::new(ctx);
+        let tool = PrepareWritingTool::new(ctx);
         let result = tool
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "mode": "brief" }))
             .unwrap();
 
         assert!(result.contains("本章涉及角色"), "got: {result}");
@@ -2723,7 +2521,7 @@ status = "writing"
     }
 
     #[test]
-    fn get_scene_context_includes_chapter_outline() {
+    fn scene_brief_includes_chapter_outline() {
         // 章节脉络（goal/beats/hook）应透传进场景上下文
         let tmp = setup_test_project();
         let dir = tmp.path();
@@ -2753,9 +2551,9 @@ status = "writing"
         std::fs::write(dir.join("chapters.toml"), chapters).unwrap();
 
         let ctx = ToolContext::new(dir.to_path_buf());
-        let tool = GetSceneContextTool::new(ctx);
+        let tool = PrepareWritingTool::new(ctx);
         let result = tool
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "mode": "brief" }))
             .unwrap();
 
         assert!(result.contains("本章脉络"), "got: {result}");
@@ -2769,8 +2567,8 @@ status = "writing"
     }
 
     #[test]
-    fn get_scene_context_includes_thread_knowledge_snapshot() {
-        // 本章线索应附带各观察者的最新认知（时间线末项），免去逐条 get_thread_detail
+    fn scene_brief_includes_thread_knowledge_snapshot() {
+        // 本章线索应附带各观察者的最新认知（时间线末项），免去逐条 get_threads(thread_id)
         let tmp = setup_test_project();
         let dir = tmp.path();
 
@@ -2817,9 +2615,9 @@ state_timeline = [
         std::fs::write(dir.join("threads.toml"), threads).unwrap();
 
         let ctx = ToolContext::new(dir.to_path_buf());
-        let tool = GetSceneContextTool::new(ctx);
+        let tool = PrepareWritingTool::new(ctx);
         let result = tool
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "mode": "brief" }))
             .unwrap();
 
         assert!(result.contains("本章线索"), "got: {result}");
@@ -2847,7 +2645,7 @@ state_timeline = [
     }
 
     /// 回归：update_chapter_outline 用原生数组形态写 threads 后，
-    /// get_scene_context 应出现「本章线索」快照（此前数组被静默吞掉导致缺席）。
+    /// brief 模式应出现「本章线索」快照（此前数组被静默吞掉导致缺席）。
     #[test]
     fn scene_context_thread_snapshot_after_native_array_update() {
         let tmp = setup_test_project();
@@ -2892,8 +2690,8 @@ state_timeline = [
             .execute(&serde_json::json!({"index": 1, "threads": ["t_004"]}))
             .unwrap();
 
-        let result = GetSceneContextTool::new(ctx)
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+        let result = PrepareWritingTool::new(ctx)
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "mode": "brief" }))
             .unwrap();
         assert!(result.contains("本章线索"), "got: {result}");
         assert!(result.contains("信物之谜"), "got: {result}");
@@ -2940,7 +2738,7 @@ state_timeline = [
     }
 
     #[test]
-    fn get_scene_context_without_chapters_toml() {
+    fn scene_brief_without_chapters_toml() {
         // 没有 chapters.toml（或脉络中无匹配章节）时，不应输出"本章涉及角色"段
         let tmp = setup_test_project();
         let dir = tmp.path();
@@ -2965,9 +2763,9 @@ pov = "c_0001"
         // chapters.toml 保持 init 后的空状态（无 [[chapters]]）
 
         let ctx = ToolContext::new(dir.to_path_buf());
-        let tool = GetSceneContextTool::new(ctx);
+        let tool = PrepareWritingTool::new(ctx);
         let result = tool
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "mode": "brief" }))
             .unwrap();
 
         assert!(result.contains("POV: 林风"), "got: {result}");
@@ -2982,7 +2780,7 @@ pov = "c_0001"
     }
 
     #[test]
-    fn get_scene_context_character_missing_profile() {
+    fn scene_brief_character_missing_profile() {
         // chapters.toml 标注的角色在 entities 中不存在时，标注"档案缺失"
         let tmp = setup_test_project();
         let dir = tmp.path();
@@ -3014,9 +2812,9 @@ status = "writing"
         std::fs::write(dir.join("chapters.toml"), chapters).unwrap();
 
         let ctx = ToolContext::new(dir.to_path_buf());
-        let tool = GetSceneContextTool::new(ctx);
+        let tool = PrepareWritingTool::new(ctx);
         let result = tool
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "mode": "brief" }))
             .unwrap();
 
         assert!(result.contains("档案缺失"), "got: {result}");
@@ -3093,5 +2891,38 @@ status = "writing"
             .execute(&serde_json::json!({"entity_id": id}))
             .unwrap();
         assert!(out.contains("出场(1 个片段)"), "隐式提及应计入出场: {out}");
+    }
+
+    /// search_entities 分页：尾注说明范围；offset 超出总量时明确回报
+    #[test]
+    fn search_entities_pages_and_reports_beyond() {
+        let tmp = setup_test_project();
+        write_search_fixtures(tmp.path());
+        let tool = SearchEntitiesTool::new(ToolContext::new(tmp.path().to_path_buf()));
+        let rows = |out: &str| {
+            out.lines()
+                .filter(|l| ["c_", "l_", "i_", "o_"].iter().any(|p| l.starts_with(p)))
+                .count()
+        };
+
+        let full = tool.execute(&serde_json::json!({})).unwrap();
+        assert!(full.contains("共 4 个实体:"), "一页列全时无尾注: {full}");
+        let page = tool.execute(&serde_json::json!({ "limit": 3 })).unwrap();
+        assert!(
+            page.contains("共 4 个实体（共 4 条，显示第 1–3 条；还有 1 条未列出，传 offset=3"),
+            "{page}"
+        );
+        assert_eq!(rows(&page), 3);
+        let last = tool.execute(&serde_json::json!({ "offset": 3 })).unwrap();
+        assert!(last.contains("显示第 4–4 条"), "{last}");
+        assert_eq!(rows(&last), 1);
+        assert_eq!(
+            tool.execute(&serde_json::json!({ "offset": 4 })).unwrap(),
+            "共 4 个实体；offset=4 已超出范围（可用 0–3），本页没有内容"
+        );
+        assert!(tool
+            .execute(&serde_json::json!({ "offset": 9999 }))
+            .unwrap()
+            .contains("已超出范围"));
     }
 }

@@ -14,7 +14,7 @@ use story_project_format::{
 
 use super::{
     check_index, get_index, get_json_array_opt, get_str, get_str_array_opt, get_str_opt,
-    normalize_object_items, object_schema, ToolContext,
+    normalize_object_items, object_schema, Page, Prop, ToolContext,
 };
 
 // ============================================================================
@@ -34,7 +34,10 @@ impl Tool for DesignChaptersTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "design_chapters".into(),
-            description: "根据大纲和卷结构设计章节脉络，一次性追加多章到 chapters.toml。每章含标题、所属卷序号、梗概、目标、节拍、涉及角色/线索、章末钩子等。设计阶段无需 chapter_id（虚拟章），动笔时再 create_chapter 落实。卷分组通常无需提供：章节按 volume_order 自动归卷，卷分组为空时自动从 outline.toml 的卷大纲导入。".into(),
+            description: "根据大纲和卷结构设计章节脉络，一次性追加多章。每章含标题、所属卷序号、梗概、目标、节拍、\
+            涉及角色/线索、章末钩子等。设计阶段无需 chapter_id（虚拟章），动笔时再 create_chapter 落实。\
+            卷分组通常无需提供：章节按 volume_order 自动归卷，卷分组为空时自动从大纲的卷导入。"
+                .into(),
             // chapters / volumes 的每项是对象数组：items 显式声明为 object
             // （裸 "type": "array" 无 items 时部分模型默认按字符串数组传，
             // 序列化字符串项会在读取 title/name 时整链报「缺少参数」）
@@ -43,40 +46,40 @@ impl Tool for DesignChaptersTool {
                 "properties": {
                     "chapters": {
                         "type": "array",
-                        "description": "章节数组，每项必须是原生 JSON 对象（不要把对象序列化成字符串）",
+                        "description": "章节数组，每项为原生 JSON 对象（不要把对象序列化成字符串）",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "title": { "type": "string", "description": "章节标题" },
                                 "volume_order": { "type": "integer", "description": "所属卷序号（1-based；0=未分卷）" },
-                                "summary": { "type": "string", "description": "可选：本章梗概" },
-                                "goal": { "type": "string", "description": "可选：本章目标" },
-                                "beats": { "type": "array", "items": { "type": "string" }, "description": "可选：节拍列表" },
-                                "characters": { "type": "array", "items": { "type": "string" }, "description": "可选：涉及角色（角色 ID 或名称，写入时自动归一为 ID）" },
-                                "threads": { "type": "array", "items": { "type": "string" }, "description": "可选：涉及线索（线索 ID 或标题，写入时自动归一为 ID）" },
-                                "hook": { "type": "string", "description": "可选：章末钩子" },
-                                "notes": { "type": "string", "description": "可选：备注" }
+                                "summary": { "type": "string", "description": "梗概" },
+                                "goal": { "type": "string", "description": "本章目标" },
+                                "beats": { "type": "array", "items": { "type": "string" }, "description": "节拍列表" },
+                                "characters": { "type": "array", "items": { "type": "string" }, "description": "涉及角色（ID 或名称，自动归一为 ID）" },
+                                "threads": { "type": "array", "items": { "type": "string" }, "description": "涉及线索（ID 或标题，自动归一为 ID）" },
+                                "hook": { "type": "string", "description": "章末钩子" },
+                                "notes": { "type": "string", "description": "备注" }
                             },
                             "required": ["title"]
                         }
                     },
                     "volumes": {
                         "type": "array",
-                        "description": "可选：卷分组数组，每项必须是原生 JSON 对象。若提供则整体替换大纲卷结构（写入 outline.toml）。项目已有卷时无需传，章节按 volume_order 直接归卷",
+                        "description": "可选：卷分组数组（提供则整体替换大纲卷结构；项目已有卷时无需传）",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "name": { "type": "string", "description": "卷名" },
                                 "order": { "type": "integer", "description": "卷序号（1-based）" },
-                                "theme": { "type": "string", "description": "可选：卷主题" },
-                                "summary": { "type": "string", "description": "可选：卷梗概" }
+                                "theme": { "type": "string", "description": "卷主题" },
+                                "summary": { "type": "string", "description": "卷梗概" }
                             },
                             "required": ["name"]
                         }
                     },
                     "replace": {
                         "type": "boolean",
-                        "description": "是否替换现有章节脉络（默认 false=追加）。传 true 会清空已有章节，慎用：已有脉络中存在已动笔或已关联物理章节的条目时，必须再传 confirm=true 才会执行（建议先向用户说明）"
+                        "description": "是否替换现有章节脉络（默认 false=追加）。传 true 会清空已有章节；其中存在已动笔或已关联物理章节的条目时，必须再传 confirm=true（建议先向用户说明）"
                     },
                     "confirm": {
                         "type": "boolean",
@@ -239,22 +242,23 @@ impl Tool for GetChapterOutlineTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "get_chapter_outline".into(),
-            description:
-                "读取章节脉络（chapters.toml），按卷分组展示各章的目标/节拍/涉及角色线索/状态。\
-            章节超过 20 章时默认列未完成章节与最近 15 章已完成；可用 volume_order 按卷、\
-            status 按状态过滤查看指定范围。写新章节前调用以获取本章设计意图。"
-                    .into(),
+            description: "读取章节脉络，按卷分组展示各章的目标/节拍/涉及角色线索/状态。\
+            章节超过 20 章且未加过滤时，默认只列未完成章节与最近 15 章已完成；\
+            可用 volume_order 按卷、status 按状态过滤，结果多时分页。\
+            写新章节前调用以获取本章设计意图。"
+                .into(),
             parameters: object_schema(vec![
                 (
                     "volume_order",
                     "string",
                     "可选：只看某卷（1-based 卷序号）",
                     false,
-                ),
-                (
+                )
+                    .into(),
+                Prop::enumerated(
                     "status",
-                    "string",
-                    "可选：只看某状态（planned/writing/completed）",
+                    &["planned", "writing", "completed"],
+                    "可选：只看某状态的章节",
                     false,
                 ),
                 (
@@ -262,7 +266,10 @@ impl Tool for GetChapterOutlineTool {
                     "boolean",
                     "是否包含已完成章节（默认 true）",
                     false,
-                ),
+                )
+                    .into(),
+                ("limit", "integer", "最多列出的章节数（默认 100）", false).into(),
+                ("offset", "integer", "跳过前多少章（分页，默认 0）", false).into(),
             ]),
         }
     }
@@ -380,7 +387,19 @@ impl Tool for GetChapterOutlineTool {
         }
 
         result.push_str("## 章节脉络\n");
-        for (idx, c) in &filtered {
+        // 分页：总数不变，只切出当前页
+        let total = filtered.len();
+        let paging = Page::from_args(arguments, 100, 300);
+        let window = paging.window(total);
+        if paging.is_beyond(total) {
+            result.push_str(&format!("（{}）\n", paging.beyond_message(total, "章脉络")));
+        }
+        let page: Vec<_> = filtered
+            .iter()
+            .skip(window.start)
+            .take(window.len())
+            .collect();
+        for (idx, c) in &page {
             let status_mark = match c.status.as_str() {
                 "completed" => "[完成]",
                 "writing" => "[写作中]",
@@ -416,6 +435,11 @@ impl Tool for GetChapterOutlineTool {
             if let Some(ref n) = c.notes {
                 result.push_str(&format!("   备注: {n}\n"));
             }
+        }
+
+        let note = paging.note(total);
+        if !note.is_empty() {
+            result.push_str(&format!("\n{note}\n"));
         }
 
         // 进度概览（无过滤时显示）
@@ -478,20 +502,52 @@ impl Tool for UpdateChapterOutlineTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "update_chapter_outline".into(),
-            description: "修改单章脉络（用 index 指定，1-based，对应 get_chapter_outline 显示的编号）。可更新标题、梗概、目标、节拍、涉及角色/线索、钩子、备注、章节 ID、状态。status 仅允许 planned→writing→completed 单向推进。".into(),
+            description:
+                "修改单章脉络（用 index 指定，1-based，对应 get_chapter_outline 显示的编号），\
+            只更新提供的字段。status 仅允许 planned→writing→completed 单向推进。"
+                    .into(),
             parameters: object_schema(vec![
-                ("index", "integer", "章序号（1-based）", true),
-                ("title", "string", "章节标题", false),
-                ("volume_order", "string", "所属卷序号（1-based，0=未分卷）", false),
-                ("summary", "string", "章节梗概", false),
-                ("goal", "string", "本章目标", false),
-                ("beats", "array", "节拍列表（如 [\"登场\",\"冲突\"]；逗号分隔字符串亦可），整体替换", false),
-                ("characters", "array", "涉及角色（ID 或名称，写入时自动归一为 ID）列表，整体替换", false),
-                ("threads", "array", "涉及线索（ID 或标题，写入时自动归一为 ID）列表，整体替换", false),
-                ("hook", "string", "章末钩子", false),
-                ("notes", "string", "其他备注", false),
-                ("chapter_id", "string", "对齐 structure.toml 的章节 ID（ch_XX）；传空字符串清除", false),
-                ("status", "string", "创作进度: planned/writing/completed（仅单向推进）", false),
+                ("index", "integer", "章序号（1-based）", true).into(),
+                ("title", "string", "章节标题", false).into(),
+                (
+                    "volume_order",
+                    "string",
+                    "所属卷序号（1-based，0=未分卷）",
+                    false,
+                )
+                    .into(),
+                ("summary", "string", "章节梗概", false).into(),
+                ("goal", "string", "本章目标", false).into(),
+                ("beats", "array", "节拍列表（整体替换）", false).into(),
+                (
+                    "characters",
+                    "array",
+                    "涉及角色（ID 或名称，自动归一为 ID；整体替换）",
+                    false,
+                )
+                    .into(),
+                (
+                    "threads",
+                    "array",
+                    "涉及线索（ID 或标题，自动归一为 ID；整体替换）",
+                    false,
+                )
+                    .into(),
+                ("hook", "string", "章末钩子", false).into(),
+                ("notes", "string", "备注", false).into(),
+                (
+                    "chapter_id",
+                    "string",
+                    "对齐的章节 ID（ch_XX）；传空字符串清除",
+                    false,
+                )
+                    .into(),
+                Prop::enumerated(
+                    "status",
+                    &["planned", "writing", "completed"],
+                    "创作进度（仅单向推进）",
+                    false,
+                ),
             ]),
         }
     }
@@ -623,10 +679,15 @@ impl Tool for DeleteChapterOutlineTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "delete_chapter_outline".into(),
-            description: "删除单章脉络（用 index 指定，1-based）。仅删除 chapters.toml 中的设计记录，不影响 structure.toml 的章节实现。".into(),
-            parameters: object_schema(vec![
-                ("index", "integer", "章序号（1-based，对应 get_chapter_outline 显示的编号）", true),
-            ]),
+            description: "删除单章脉络（用 index 指定，1-based）。仅删除章节脉络中的设计记录，\
+            不影响已落地的章节与正文。"
+                .into(),
+            parameters: object_schema(vec![(
+                "index",
+                "integer",
+                "章序号（1-based，对应 get_chapter_outline 显示的编号）",
+                true,
+            )]),
         }
     }
 
@@ -795,7 +856,10 @@ impl Tool for PopulateScenesFromBeatsTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "populate_scenes_from_beats".into(),
-            description: "按章节脉络的节拍（beats）一键生成场景骨架：每个节拍创建一个待写场景\n            （叙事功能存完整节拍文本），并同步到脉络的 scenes 列表。\n            场景标题按优先级取：titles 显式指定（推荐——断句启发式产不出「遗蜕留书」这类语义标题）＞\n            节拍前缀标记（【标题】… / [标题]… / 标题：…）＞ 8-12 字窗口断句；\n            也可传 auto_titles=true 让模型从节拍批量提炼 4-6 字短标题（无 provider 或失败自动回退断句）。\n            POV 默认取本章脉络的第一个角色（本章主咖），可用 default_pov 覆盖。\n            前提：该章已 create_chapter 落实（chapter_id 已回填）。\n            生成的是骨架，写正文仍用 write_fragment_text 逐场景推进。"
+            description: "按章节脉络的节拍一键生成场景骨架：每个节拍创建一个待写场景（叙事功能存完整节拍文本），\
+            并同步到脉络的 scenes 列表。场景标题优先级：titles 显式指定（推荐 4-6 字语义短标题）＞ \
+            auto_titles=true 由模型从节拍提炼 ＞ 节拍前缀标记（【标题】… / 标题：…）或断句。\
+            POV 默认取脉络的第一个角色，可用 default_pov 覆盖。前提：该章已 create_chapter 落实。"
                 .into(),
             parameters: object_schema(vec![
                 (
@@ -807,19 +871,21 @@ impl Tool for PopulateScenesFromBeatsTool {
                 (
                     "titles",
                     "array",
-                    "可选（推荐）：显式指定本次新生成场景的标题（字符串数组，按序对应第 i 个新场景；推荐 4-6 字语义短标题，如「遗蜕留书」，无需带「第N幕·」前缀）。提供数少于新场景时其余按节拍自动提取，多余忽略",
+                    "可选（推荐）：显式指定新场景标题（字符串数组，按序对应第 i 个新场景）；\
+                    提供数少于新场景时其余按节拍提取，多余忽略",
                     false,
                 ),
                 (
                     "auto_titles",
                     "boolean",
-                    "可选：让模型从节拍文本批量提炼 4-6 字场景短标题（一次 LLM 调用；无 provider 或调用失败自动回退节拍断句）。显式 titles 对应位置优先于模型提炼。默认 false",
+                    "可选：让模型从节拍批量提炼场景短标题（无 provider 或失败自动回退节拍断句；显式 titles 优先）。\
+                    默认 false",
                     false,
                 ),
                 (
                     "default_pov",
                     "string",
-                    "可选：新建场景的默认 POV（角色 ID 或名称，名称自动归一为 ID）。未传时自动取本章脉络的第一个角色（本章主咖）；本章无角色则不设 POV",
+                    "可选：新建场景的默认 POV（角色 ID 或名称）。未传时取本章脉络的第一个角色；本章无角色则不设",
                     false,
                 ),
             ]),
@@ -1102,7 +1168,7 @@ mod tests {
     }
 
     /// 脉络引用归一（回归：threads/characters 传标题/名字时被原样存储，
-    /// 消费侧按 ID 查找 → get_scene_context 报「threads.toml 中不存在」、
+    /// 消费侧按 ID 查找 → prepare_writing 报「threads.toml 中不存在」、
     /// prepare_writing 角色速查静默缺人）。
     #[test]
     fn design_and_update_resolve_thread_and_character_refs() {
@@ -1846,5 +1912,36 @@ mod tests {
             .execute(&serde_json::json!({"chapters": "{\"bad\": 1}"}))
             .unwrap_err();
         assert!(err.contains("不是 JSON 数组"), "{err}");
+    }
+
+    /// get_chapter_outline 分页：尾注说明范围；offset 超出章节数时明确回报
+    #[test]
+    fn get_chapter_outline_pages_and_reports_beyond() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        story_project_format::init::init_project(dir, "page-test").unwrap();
+        let paths = story_project_format::ProjectPaths::new(dir);
+        let mut toml = String::new();
+        for i in 1..=3 {
+            toml.push_str(&format!(
+                "[[chapters]]\ntitle = \"第{i}章\"\nvolume_order = 1\nstatus = \"planned\"\n\n"
+            ));
+        }
+        std::fs::write(paths.chapters_toml(), toml).unwrap();
+        let tool = GetChapterOutlineTool::new(ToolContext::new(dir.to_path_buf()));
+        let rows = |out: &str| out.matches("[待写]").count();
+
+        let page = tool.execute(&serde_json::json!({ "limit": 2 })).unwrap();
+        assert!(
+            page.contains("共 3 条，显示第 1–2 条；还有 1 条未列出，传 offset=2"),
+            "{page}"
+        );
+        assert_eq!(rows(&page), 2);
+        let beyond = tool.execute(&serde_json::json!({ "offset": 3 })).unwrap();
+        assert!(
+            beyond.contains("共 3 章脉络；offset=3 已超出范围（可用 0–2）"),
+            "{beyond}"
+        );
+        assert_eq!(rows(&beyond), 0, "{beyond}");
     }
 }

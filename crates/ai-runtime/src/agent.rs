@@ -30,35 +30,346 @@ pub trait Tool: Send + Sync {
 
     /// 执行工具，返回结果文本（给 LLM 作为下一轮的上下文）
     fn execute(&self, arguments: &serde_json::Value) -> Result<String, String>;
+
+    /// 是否为交互式工具：执行时阻塞等待用户输入（如向用户提问）。
+    ///
+    /// 交互式工具即使不改项目，也始终在调用线程上单独执行——不与同一轮
+    /// 的其它只读调用并发（见 [`Agent`] 的批量执行），也不参与超时转后台。
+    fn is_interactive(&self) -> bool {
+        false
+    }
+}
+
+// ============================================================================
+// ToolGroup
+// ============================================================================
+
+/// 工具分组 — 按需加载的单位。
+///
+/// `Core` 常驻（每轮请求都携带）；其余分组由 Agent 按任务需要经
+/// [`LOAD_TOOLS_TOOL_NAME`] 加载。一个工具可属于多个分组，暴露时按名称去重。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ToolGroup {
+    /// 基础查询、用户交互、正文读取
+    Core,
+    /// 动笔准备、正文写作、续写
+    Writing,
+    /// 正文局部修改、整体改写
+    Editing,
+    /// 章节、场景、片段的结构管理
+    Structure,
+    /// 角色、地点、道具、组织
+    Entity,
+    /// 断言、关系、证据
+    Knowledge,
+    /// 伏笔、线索、观察者认知
+    Thread,
+    /// 故事大纲
+    Outline,
+    /// 章节脉络、节拍规划
+    Planning,
+    /// 世界观、纪元历法
+    Worldview,
+    /// 实体锚定、未锚定指代处置
+    Anchor,
+    /// AI 味、视角越权检测
+    Check,
+    /// 版本历史、恢复
+    History,
+    /// 项目修复、数据维护
+    Maintenance,
+}
+
+impl ToolGroup {
+    /// 全部分组（枚举声明顺序，即默认展示顺序）
+    pub const ALL: &'static [ToolGroup] = &[
+        ToolGroup::Core,
+        ToolGroup::Writing,
+        ToolGroup::Editing,
+        ToolGroup::Structure,
+        ToolGroup::Entity,
+        ToolGroup::Knowledge,
+        ToolGroup::Thread,
+        ToolGroup::Outline,
+        ToolGroup::Planning,
+        ToolGroup::Worldview,
+        ToolGroup::Anchor,
+        ToolGroup::Check,
+        ToolGroup::History,
+        ToolGroup::Maintenance,
+    ];
+
+    /// 分组标识（`load_tools` 的 `groups` 参数取值）
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ToolGroup::Core => "core",
+            ToolGroup::Writing => "writing",
+            ToolGroup::Editing => "editing",
+            ToolGroup::Structure => "structure",
+            ToolGroup::Entity => "entity",
+            ToolGroup::Knowledge => "knowledge",
+            ToolGroup::Thread => "thread",
+            ToolGroup::Outline => "outline",
+            ToolGroup::Planning => "planning",
+            ToolGroup::Worldview => "worldview",
+            ToolGroup::Anchor => "anchor",
+            ToolGroup::Check => "check",
+            ToolGroup::History => "history",
+            ToolGroup::Maintenance => "maintenance",
+        }
+    }
+
+    /// 一句话职责说明（进 `load_tools` 的工具描述）
+    pub const fn description(self) -> &'static str {
+        match self {
+            ToolGroup::Core => "基础查询、用户交互、正文读取",
+            ToolGroup::Writing => "动笔准备、正文写作、续写",
+            ToolGroup::Editing => "正文局部修改、整体改写",
+            ToolGroup::Structure => "章节、场景、片段的结构管理",
+            ToolGroup::Entity => "角色、地点、道具、组织",
+            ToolGroup::Knowledge => "断言、关系、证据",
+            ToolGroup::Thread => "伏笔、线索、观察者认知",
+            ToolGroup::Outline => "故事大纲",
+            ToolGroup::Planning => "章节脉络、节拍规划",
+            ToolGroup::Worldview => "世界观、纪元历法",
+            ToolGroup::Anchor => "实体锚定、未锚定指代处置",
+            ToolGroup::Check => "AI 味、视角越权检测",
+            ToolGroup::History => "版本历史、恢复",
+            ToolGroup::Maintenance => "项目修复、数据维护",
+        }
+    }
+
+    /// 解析分组标识（大小写不敏感）；未知返回 `None`
+    pub fn parse(s: &str) -> Option<ToolGroup> {
+        let lower = s.trim().to_ascii_lowercase();
+        ToolGroup::ALL.iter().copied().find(|g| g.as_str() == lower)
+    }
+}
+
+// ============================================================================
+// ToolGroups — 已加载分组的会话内状态
+// ============================================================================
+
+/// 工具分组的加载状态，按会话（[`Agent`] 实例）隔离。
+///
+/// 记录顺序即暴露顺序：常驻分组在前，后加载的分组追加在后，此前已发送
+/// 的工具定义前缀不因加载而移动——模型侧的前缀缓存（tools 块在消息之前）
+/// 得以延续。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolGroups {
+    loaded: Vec<ToolGroup>,
+}
+
+impl Default for ToolGroups {
+    fn default() -> Self {
+        Self {
+            loaded: vec![ToolGroup::Core],
+        }
+    }
+}
+
+impl ToolGroups {
+    /// 当前已加载的分组（加载顺序）
+    pub fn loaded(&self) -> &[ToolGroup] {
+        &self.loaded
+    }
+
+    pub fn is_loaded(&self, group: ToolGroup) -> bool {
+        self.loaded.contains(&group)
+    }
+
+    /// 追加载入分组（幂等：已加载的跳过）。返回本次新载入的分组。
+    pub fn load(&mut self, groups: impl IntoIterator<Item = ToolGroup>) -> Vec<ToolGroup> {
+        let mut newly = Vec::new();
+        for g in groups {
+            if !self.loaded.contains(&g) {
+                self.loaded.push(g);
+                newly.push(g);
+            }
+        }
+        newly
+    }
+
+    /// 重置为给定分组（新任务开始时重新评估用）；`Core` 始终保留。
+    pub fn reset_to(&mut self, groups: impl IntoIterator<Item = ToolGroup>) {
+        self.loaded.clear();
+        self.load(groups);
+        if !self.is_loaded(ToolGroup::Core) {
+            self.loaded.insert(0, ToolGroup::Core);
+        }
+    }
 }
 
 // ============================================================================
 // ToolRegistry
 // ============================================================================
 
-/// 注册表中的一项：工具本体 + 它对项目的影响面。
+/// 注册表中的一项：工具本体 + 它对项目的影响面 + 分组。
 ///
-/// 名称在注册时取一次并缓存：`execute` / `is_read_only` 都要按名查找，
-/// 旧实现每次比较都现构造一个 `ToolDef`（含描述字符串与整个 JSON Schema），
-/// 83 个工具的注册表下一次调用要白白构造几十个 `ToolDef`。
+/// 名称、定义与定义体积都在注册时取一次并缓存：`execute` / `is_read_only`
+/// 按名查找，`definitions()` 每轮请求都要给出全部工具定义，上下文预算还要
+/// 算上工具定义的 token——旧实现每次都现构造 `ToolDef`（含描述字符串与
+/// 整个 JSON Schema），几十个工具的注册表一次调用要白白构造几十份。
+///
+/// 定义可以随注册表实例而异（如同一工具在 MCP 与内置 Agent 注册表下的
+/// 转后台说明不同），所以缓存严格按实例、不做跨注册表共享。
 struct RegisteredTool {
-    /// 缓存的定义名（注册时从 `definition()` 取一次）
     name: String,
     tool: Box<dyn Tool>,
     /// 是否只读（不改动项目文档树）。
     /// 由注册点声明，是读 / 写分类的**唯一真源**。
     read_only: bool,
+    /// 交互式工具（阻塞等待用户）：不参与并发执行
+    interactive: bool,
+    /// 缓存的定义（注册时从 `definition()` 取一次）
+    def: Arc<ToolDef>,
+    /// 定义序列化后的字符数（体积预算守卫用）
+    def_chars: usize,
+    /// 定义的 token 估算（上下文预算用）
+    def_tokens: usize,
+    /// 所属分组（去重、按枚举顺序；未声明时为 `[Core]`）
+    groups: Vec<ToolGroup>,
+    /// 分组是否由注册点显式声明
+    groups_declared: bool,
+    /// 兼容工具：按合并前的旧名注册、保留原有校验口径的独立执行体。
+    ///
+    /// `Some(正式工具名)` 时不进任何工具列表，分组与按需加载跟随正式工具
+    /// （见 [`ToolRegistry::register_legacy`]）
+    legacy_of: Option<String>,
+}
+
+/// 兼容别名：旧工具名 → 正式工具名。
+///
+/// 别名不出现在任何工具列表里（不给模型制造选择歧义），但按名调用照常
+/// 执行——MCP 老客户端、用户自定义系统提示词里写死的旧名都靠它继续工作。
+struct ToolAlias {
+    name: String,
+    target: String,
+    /// 旧参数形状 → 新参数形状（参数同名同义时为 `None`）
+    map: Option<fn(&serde_json::Value) -> serde_json::Value>,
+}
+
+/// 分组的关键词预加载规则
+struct GroupKeywords {
+    group: ToolGroup,
+    keywords: Vec<String>,
 }
 
 /// 工具注册表 — 管理可用工具
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: Vec<RegisteredTool>,
+    aliases: Vec<ToolAlias>,
+    keywords: Vec<GroupKeywords>,
+}
+
+/// 去重并按枚举顺序排列分组；空列表回落为常驻分组
+fn normalize_groups(groups: &[ToolGroup]) -> Vec<ToolGroup> {
+    let mut out: Vec<ToolGroup> = groups.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    if out.is_empty() {
+        out.push(ToolGroup::Core);
+    }
+    out
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 注册工具并声明所属分组（会改动项目）。
+    ///
+    /// [`register`](Self::register) / [`register_readonly`](Self::register_readonly)
+    /// 等价于声明为 `Core`（常驻）；其余分组由 Agent 经 `load_tools` 按需加载。
+    pub fn register_with_groups(&mut self, tool: Box<dyn Tool>, groups: &[ToolGroup]) {
+        self.push(tool, false, groups, None);
+    }
+
+    /// 注册只读工具并声明所属分组（不改动项目文档树）
+    pub fn register_readonly_with_groups(&mut self, tool: Box<dyn Tool>, groups: &[ToolGroup]) {
+        self.push(tool, true, groups, None);
+    }
+
+    /// 注册兼容工具：合并前的旧工具保留自己的执行体，按旧名照常调用。
+    ///
+    /// 适用于旧入口的校验口径与合并后工具不同的场合（如批量保存摘要的旧
+    /// 入口只允许写摘要、且拒绝空摘要）——参数映射表达不了这些约束，硬并
+    /// 进去会放宽旧调用的语义。兼容工具：
+    /// - 不进任何工具列表（[`definitions`](Self::definitions)、分组目录、只读
+    ///   暴露表），不计入 [`len`](Self::len)；
+    /// - 分组与按需加载跟随 `canonical`：正式工具可用时旧名才可用；
+    /// - 读写分类在注册点声明，项目闸门与其它工具一视同仁；
+    /// - 不参与并发执行。
+    pub fn register_legacy(&mut self, tool: Box<dyn Tool>, read_only: bool, canonical: &str) {
+        debug_assert!(
+            self.find(canonical).is_some(),
+            "兼容工具的正式工具未注册：{canonical}"
+        );
+        self.push(tool, read_only, &[], Some(canonical));
+    }
+
+    /// 登记兼容别名：按 `alias` 调用等同调用 `target`（参数原样透传）。
+    ///
+    /// 别名不进 [`definitions`](Self::definitions)，读写分类跟随目标工具。
+    pub fn register_alias(&mut self, alias: &str, target: &str) {
+        self.push_alias(alias, target, None);
+    }
+
+    /// 登记参数形状不同的兼容别名：调用时先经 `map` 把旧参数转成新参数
+    pub fn register_alias_mapped(
+        &mut self,
+        alias: &str,
+        target: &str,
+        map: fn(&serde_json::Value) -> serde_json::Value,
+    ) {
+        self.push_alias(alias, target, Some(map));
+    }
+
+    fn push_alias(
+        &mut self,
+        alias: &str,
+        target: &str,
+        map: Option<fn(&serde_json::Value) -> serde_json::Value>,
+    ) {
+        debug_assert!(
+            self.find(target).is_some(),
+            "别名的目标未注册：{alias} → {target}"
+        );
+        debug_assert!(
+            self.find(alias).is_none() && !self.has_alias(alias),
+            "别名与已有工具名冲突：{alias}"
+        );
+        self.aliases.push(ToolAlias {
+            name: alias.to_string(),
+            target: target.to_string(),
+            map,
+        });
+    }
+
+    /// 声明分组的关键词：用户输入命中任一关键词时，该分组随新任务一并预加载。
+    ///
+    /// 只做子串匹配（不区分大小写），不额外调用模型；仅用于预加载，
+    /// 不限制后续能力（Agent 仍可随时 `load_tools`）。
+    pub fn set_group_keywords(&mut self, group: ToolGroup, keywords: &[&str]) {
+        match self.keywords.iter_mut().find(|k| k.group == group) {
+            Some(entry) => entry.keywords = keywords.iter().map(|k| k.to_lowercase()).collect(),
+            None => self.keywords.push(GroupKeywords {
+                group,
+                keywords: keywords.iter().map(|k| k.to_lowercase()).collect(),
+            }),
+        }
+    }
+
+    /// 用户输入命中的预加载分组（按声明顺序，不含 `Core`）
+    pub fn preload_groups_for(&self, input: &str) -> Vec<ToolGroup> {
+        let lower = input.to_lowercase();
+        self.keywords
+            .iter()
+            .filter(|k| k.keywords.iter().any(|w| lower.contains(w)))
+            .map(|k| k.group)
+            .collect()
     }
 
     /// 注册工具（默认按"会改动项目"处理）
@@ -70,35 +381,102 @@ impl ToolRegistry {
     /// 此前分类散在 `studio-lib` 的一个名字白名单里，注册表改名或新增工具时
     /// 不会被编译器或测试发现，MCP 只读模式与闸门读锁都跟着失真。
     pub fn register(&mut self, tool: Box<dyn Tool>) {
-        self.push(tool, false);
+        self.push(tool, false, &[], None);
     }
 
     /// 注册只读工具：不改动项目文档树，可参与共享读锁与 MCP 只读模式
     pub fn register_readonly(&mut self, tool: Box<dyn Tool>) {
-        self.push(tool, true);
+        self.push(tool, true, &[], None);
     }
 
-    fn push(&mut self, tool: Box<dyn Tool>, read_only: bool) {
-        let name = tool.definition().name;
+    fn push(
+        &mut self,
+        tool: Box<dyn Tool>,
+        read_only: bool,
+        groups: &[ToolGroup],
+        legacy_of: Option<&str>,
+    ) {
+        let def = Arc::new(tool.definition());
+        let name = def.name.clone();
+        let interactive = tool.is_interactive();
         debug_assert!(
-            !self.tools.iter().any(|t| t.name == name),
+            !self.find(&name).is_some() && !self.has_alias(&name),
             "工具名重复注册：{name}（同名工具会让 execute 只命中第一个）"
         );
+        let serialized = serde_json::to_string(&*def).unwrap_or_default();
         self.tools.push(RegisteredTool {
             name,
             tool,
             read_only,
+            interactive,
+            def_chars: serialized.chars().count(),
+            def_tokens: estimate_text_tokens(&serialized),
+            def,
+            // 兼容工具没有自己的分组（跟随正式工具），不算「未声明」
+            groups_declared: !groups.is_empty() || legacy_of.is_some(),
+            groups: normalize_groups(if legacy_of.is_some() { &[] } else { groups }),
+            legacy_of: legacy_of.map(str::to_string),
         });
     }
 
-    /// 获取所有工具定义（给 LLM）
-    pub fn definitions(&self) -> Vec<ToolDef> {
-        self.tools.iter().map(|t| t.tool.definition()).collect()
+    fn find(&self, name: &str) -> Option<&RegisteredTool> {
+        self.tools.iter().find(|t| t.name == name)
     }
 
-    /// 工具数量
+    /// 正式工具（不含兼容工具）——所有「给模型看的列表」都从这里取
+    fn listed(&self) -> impl Iterator<Item = &RegisteredTool> {
+        self.tools.iter().filter(|t| t.legacy_of.is_none())
+    }
+
+    /// 名字对应的生效工具：别名落到它的目标工具上，兼容工具落到它的正式工具上
+    /// （分组与按需加载都以正式工具为准；未知名字返回 `None`）
+    fn effective(&self, name: &str) -> Option<&RegisteredTool> {
+        let found = match self.find(name) {
+            Some(found) => found,
+            None => self
+                .aliases
+                .iter()
+                .find(|a| a.name == name)
+                .and_then(|alias| self.find(&alias.target))?,
+        };
+        match &found.legacy_of {
+            Some(canonical) => self.find(canonical).or(Some(found)),
+            None => Some(found),
+        }
+    }
+
+    fn has_alias(&self, name: &str) -> bool {
+        self.aliases.iter().any(|a| a.name == name)
+    }
+
+    /// 获取所有工具定义（给 LLM）。
+    ///
+    /// 含全部正式工具（不含兼容别名与兼容工具）；常驻/按需加载的筛选见
+    /// [`definitions_for`](Self::definitions_for)。
+    pub fn definitions(&self) -> Vec<ToolDef> {
+        self.listed().map(|t| (*t.def).clone()).collect()
+    }
+
+    /// 给定分组下应暴露的工具定义。
+    ///
+    /// 按分组传入顺序展开、工具按名称去重：先传 `Core` 再传后加载的分组，
+    /// 已发送过的定义前缀就不会因新分组加入而挪位。
+    pub fn definitions_for(&self, groups: &[ToolGroup]) -> Vec<ToolDef> {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for g in groups {
+            for t in self.listed() {
+                if t.groups.contains(g) && seen.insert(t.name.as_str()) {
+                    out.push((*t.def).clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// 工具数量（正式工具，不含兼容别名与兼容工具）
     pub fn len(&self) -> usize {
-        self.tools.len()
+        self.listed().count()
     }
 
     /// 是否为空
@@ -106,25 +484,134 @@ impl ToolRegistry {
         self.tools.is_empty()
     }
 
-    /// 该工具是否只读。未知名字按"会写"处理（安全默认）。
-    pub fn is_read_only(&self, name: &str) -> bool {
-        self.tools
-            .iter()
-            .find(|t| t.name == name)
-            .map(|t| t.read_only)
-            .unwrap_or(false)
+    /// 全部正式工具定义的序列化字符数（体积预算守卫用）
+    pub fn definition_chars(&self) -> usize {
+        self.listed().map(|t| t.def_chars).sum()
     }
 
-    /// 全部只读工具名（保持注册顺序）
-    pub fn read_only_names(&self) -> Vec<&str> {
-        self.tools
+    /// 给定分组下工具定义的 token 估算（进上下文预算）
+    pub fn definitions_tokens_for(&self, groups: &[ToolGroup]) -> usize {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut total = 0;
+        for g in groups {
+            for t in self.listed() {
+                if t.groups.contains(g) && seen.insert(t.name.as_str()) {
+                    total += t.def_tokens;
+                }
+            }
+        }
+        total
+    }
+
+    /// 注册表是否声明了需按需加载的分组（否则全部常驻，Agent 不挂 `load_tools`）
+    pub fn has_lazy_groups(&self) -> bool {
+        self.listed()
+            .any(|t| t.groups.iter().any(|g| *g != ToolGroup::Core))
+    }
+
+    /// 是否存在未显式声明分组、回落为常驻的工具（预算守卫测试用）
+    pub fn has_undeclared_groups(&self) -> bool {
+        self.listed().any(|t| !t.groups_declared)
+    }
+
+    /// 工具所属分组（别名与兼容工具已解析到正式工具）
+    pub fn groups_of(&self, name: &str) -> &[ToolGroup] {
+        self.effective(name)
+            .map(|t| t.groups.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// 工具所属的首个非常驻分组（「未加载」提示用；别名已解析）
+    pub fn lazy_group_of(&self, name: &str) -> Option<ToolGroup> {
+        self.groups_of(name)
             .iter()
+            .copied()
+            .find(|g| *g != ToolGroup::Core)
+    }
+
+    /// 该分组集合下，按名调用的工具是否已暴露
+    pub fn is_exposed(&self, name: &str, groups: &[ToolGroup]) -> bool {
+        self.groups_of(name).iter().any(|g| groups.contains(g))
+    }
+
+    /// 分组目录：注册表里出现过的非常驻分组及其工具名
+    /// （分组按枚举顺序，工具保持注册顺序）
+    pub fn group_catalog(&self) -> Vec<(ToolGroup, Vec<&str>)> {
+        ToolGroup::ALL
+            .iter()
+            .filter(|g| **g != ToolGroup::Core)
+            .filter_map(|g| {
+                let names: Vec<&str> = self
+                    .listed()
+                    .filter(|t| t.groups.contains(g))
+                    .map(|t| t.name.as_str())
+                    .collect();
+                (!names.is_empty()).then_some((*g, names))
+            })
+            .collect()
+    }
+
+    /// 全部兼容入口的旧名（登记顺序）：映射别名在前，兼容工具在后。
+    /// 它们都不进任何工具列表
+    pub fn alias_names(&self) -> Vec<&str> {
+        let aliases = self.aliases.iter().map(|a| a.name.as_str());
+        let legacy = self
+            .tools
+            .iter()
+            .filter(|t| t.legacy_of.is_some())
+            .map(|t| t.name.as_str());
+        aliases.chain(legacy).collect()
+    }
+
+    /// 兼容入口（别名或兼容工具）对应的正式工具名；正式工具名或未知名字返回 `None`
+    pub fn alias_target(&self, name: &str) -> Option<&str> {
+        if let Some(alias) = self.aliases.iter().find(|a| a.name == name) {
+            return Some(alias.target.as_str());
+        }
+        self.find(name)
+            .filter(|t| t.legacy_of.is_some())
+            .and_then(|t| t.legacy_of.as_deref())
+    }
+
+    /// 把别名解析成正式工具名；非别名原样返回（兼容工具也是注册过的工具，
+    /// 返回它自己的名字）。未知名字返回 `None`
+    pub fn resolve_name<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if self.find(name).is_some() {
+            return Some(name);
+        }
+        self.aliases
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.target.as_str())
+    }
+
+    /// 该工具是否只读。未知名字按"会写"处理（安全默认）；别名跟随目标工具，
+    /// 兼容工具用注册点为它声明的分类
+    pub fn is_read_only(&self, name: &str) -> bool {
+        self.find(name).map(|t| t.read_only).unwrap_or_else(|| {
+            self.resolve_name(name)
+                .and_then(|n| self.find(n))
+                .is_some_and(|t| t.read_only)
+        })
+    }
+
+    /// 能否与同一轮的其它调用并发执行：只读、非交互式、且不是兼容工具。
+    /// 未知名字按不可并发处理；别名跟随目标工具
+    pub fn is_parallel_safe(&self, name: &str) -> bool {
+        self.resolve_name(name)
+            .and_then(|n| self.find(n))
+            .is_some_and(|t| t.read_only && !t.interactive && t.legacy_of.is_none())
+    }
+
+    /// 全部只读工具名（保持注册顺序；不含别名与兼容工具）
+    pub fn read_only_names(&self) -> Vec<&str> {
+        self.listed()
             .filter(|t| t.read_only)
             .map(|t| t.name.as_str())
             .collect()
     }
 
-    /// 按名称查找并执行工具
+    /// 按名称查找并执行工具（兼容别名照常执行）
     ///
     /// 返回 `Some(Ok(result))` 表示工具找到并执行；
     /// 返回 `Some(Err(msg))` 表示工具找到但执行失败（错误信息会反馈给 LLM）；
@@ -134,17 +621,27 @@ impl ToolRegistry {
         name: &str,
         arguments: &serde_json::Value,
     ) -> Option<Result<String, String>> {
+        let (target, arguments) = match self.aliases.iter().find(|a| a.name == name) {
+            Some(alias) => {
+                let mapped = alias
+                    .map
+                    .map_or_else(|| arguments.clone(), |f| f(arguments));
+                (alias.target.as_str(), mapped)
+            }
+            None => (name, arguments.clone()),
+        };
         self.tools
             .iter()
-            .find(|t| t.name == name)
-            .map(|t| t.tool.execute(arguments))
+            .find(|t| t.name == target)
+            .map(|t| t.tool.execute(&arguments))
     }
 
     /// 逐工具包装（装饰器入口）：保持注册顺序，`definition()` 由包装器透传。
     /// studio-lib 用它给全部工具套项目并发闸门（读共享 / 写排他）。
     ///
     /// 闭包同时收到该工具的读写分类——装饰器不必自己再翻一遍白名单，
-    /// 分类始终只有注册点一个来源。
+    /// 分类始终只有注册点一个来源。缓存的定义、分组、别名与关键词规则
+    /// 原样带过去：包装只换执行体，不改变工具的面貌。
     pub fn map_tools(self, wrap: impl Fn(Box<dyn Tool>, bool) -> Box<dyn Tool>) -> ToolRegistry {
         ToolRegistry {
             tools: self
@@ -153,12 +650,21 @@ impl ToolRegistry {
                 .map(|t| {
                     let read_only = t.read_only;
                     RegisteredTool {
-                        name: t.name,
                         tool: wrap(t.tool, read_only),
                         read_only,
+                        name: t.name,
+                        interactive: t.interactive,
+                        def: t.def,
+                        def_chars: t.def_chars,
+                        def_tokens: t.def_tokens,
+                        groups: t.groups,
+                        groups_declared: t.groups_declared,
+                        legacy_of: t.legacy_of,
                     }
                 })
                 .collect(),
+            aliases: self.aliases,
+            keywords: self.keywords,
         }
     }
 }
@@ -296,11 +802,28 @@ pub enum AgentStep {
     ToolCall {
         tool_name: String,
         arguments: serde_json::Value,
+        /// 调用 ID：工具调用与其结果 / 失败据此精确配对（同一轮里可能有
+        /// 多个同名工具并发执行，按工具名匹配会错位）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
     },
     /// 工具执行结果
-    ToolResult { tool_name: String, content: String },
-    /// 错误
-    Error { message: String },
+    ToolResult {
+        tool_name: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+    },
+    /// 错误。
+    ///
+    /// `tool_call_id` 为 `Some` 表示这是某一次工具调用的失败（前端只把该
+    /// 调用标记为失败）；为 `None` 是会话级错误（取消 / 截断），未返回结果的
+    /// 工具调用都应按中断收尾
+    Error {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+    },
     /// 任务计划分解
     Planning { plan: TaskPlan },
     /// 子任务进度更新
@@ -358,6 +881,41 @@ type DeltaCallback = Arc<dyn Fn(String) + Send + Sync>;
 // Agent
 // ============================================================================
 
+/// 按需加载工具的元工具名。
+///
+/// 不是注册表里的工具：它改的是 Agent 自己的分组加载状态，由
+/// [`Agent`] 在工具循环里原生处理，所以不会出现在 MCP 的 tools/list 里
+/// （MCP 一次性暴露全部工具，无需加载）。
+pub const LOAD_TOOLS_TOOL_NAME: &str = "load_tools";
+
+/// 单轮并发执行的工具数上限。
+///
+/// 只读查询（结构 / 实体 / 线索）互不依赖时并行跑可省往返等待；上限防止
+/// 一次七八个 LLM 型查询（ai_check、profile_check）把 provider 打到限流。
+const MAX_PARALLEL_TOOLS: usize = 4;
+
+/// 一次工具调用的结局（三种分支各自对应不同的回执与 step）
+enum ToolOutcome {
+    /// 执行成功（已过长度闸）
+    Ok(String),
+    /// 巧行失败
+    Failed(String),
+    /// 注册表里没有这个工具
+    Unknown,
+}
+
+/// 一次工具调用在执行前的分类（串行与并发共用的唯一判定，见 `Agent::dispatch_of`）
+enum Dispatch {
+    /// `load_tools`：Agent 原生处理，不进注册表
+    LoadTools,
+    /// 可以执行（已暴露，或注册表没有按需分组）
+    Run,
+    /// 工具存在，但所属分组尚未加载；附带指明分组的回执
+    Blocked(String),
+    /// 注册表里没有这个工具
+    Unknown,
+}
+
 /// Agent 主循环 — 基于 ReAct 模式管理多轮对话与工具调用。
 ///
 /// 持有 owned 的 provider 和 tool registry（Arc），
@@ -367,8 +925,18 @@ pub struct Agent {
     provider: Arc<dyn AiProvider>,
     tools: Arc<ToolRegistry>,
     system_prompt: String,
+    /// system prompt 的 token 估算（构造时算一次）
+    system_tokens: usize,
     /// 对话历史（System + 多轮 User/Assistant/Tool）
     messages: Vec<Message>,
+    /// 与 `messages` 等长的逐条 token 估算缓存（push / truncate / drain 同步维护）
+    msg_tokens: Vec<usize>,
+    /// scratchpad 渲染文本的 token 估算（只在压缩时变化）
+    scratchpad_tokens: usize,
+    /// 已加载的工具分组；注册表未声明按需分组时为 `None`（全部常驻）
+    tool_groups: Option<ToolGroups>,
+    /// `load_tools` 的工具定义及其 token（有按需分组时构造一次）
+    load_tools_def: Option<(Arc<ToolDef>, usize)>,
     /// 当前运行状态
     state: AgentState,
     /// 任务计划（plan-first 产物，单次指令内有效）
@@ -392,18 +960,47 @@ impl Agent {
         provider: Arc<dyn AiProvider>,
         tools: Arc<ToolRegistry>,
     ) -> Self {
+        let system_prompt = system_prompt.into();
+        let system_tokens = estimate_text_tokens(&system_prompt);
+        // 注册表声明了按需分组才启用分组加载：分组状态存放在 Agent 实例上，
+        // 同一注册表（Arc）被多个会话共享时各会话的加载进度互不可见
+        let (tool_groups, load_tools_def) = if tools.has_lazy_groups() {
+            let def = Arc::new(load_tools_definition(&tools));
+            let tokens = estimate_text_tokens(&serde_json::to_string(&*def).unwrap_or_default());
+            (Some(ToolGroups::default()), Some((def, tokens)))
+        } else {
+            (None, None)
+        };
         Self {
-            system_prompt: system_prompt.into(),
+            system_prompt,
+            system_tokens,
             config,
             provider,
             tools,
             messages: Vec::new(),
+            msg_tokens: Vec::new(),
+            scratchpad_tokens: 0,
+            tool_groups,
+            load_tools_def,
             state: AgentState::Idle,
             plan: None,
             scratchpad: Scratchpad::default(),
             trace: AgentTrace::default(),
             cancel_token: CancelToken::new(),
         }
+    }
+
+    /// 当前已加载的工具分组（注册表全部常驻时为 `None`）
+    pub fn tool_groups(&self) -> Option<&[ToolGroup]> {
+        self.tool_groups.as_ref().map(|g| g.loaded())
+    }
+
+    /// 估算当前请求的上下文 token（压缩阈值判据）。
+    ///
+    /// 覆盖实际会发出的全部内容：system prompt、scratchpad、当前暴露的
+    /// 工具定义、历史消息（含 tool_calls 参数）。各分项均有缓存，每轮只是求和。
+    pub fn estimate_context_tokens(&self) -> usize {
+        self.static_tokens() + self.tools_tokens() + self.msg_tokens.iter().sum::<usize>()
     }
 
     /// 获取当前 trace
@@ -472,8 +1069,12 @@ impl Agent {
         );
         self.state = AgentState::Idle;
 
+        // 工具分组随新任务重新评估：关键词命中即按新任务预加载（不额外调模型），
+        // 没命中的追问沿用上一任务的分组——见 `preload_tool_groups`
+        self.preload_tool_groups(user_input);
+
         // 追加用户消息到历史
-        self.messages.push(Message::user(user_input));
+        self.push_message(Message::user(user_input));
 
         // 计划阶段（可选）—— 交给 LLM 在首轮自然处理；
         // 若需要显式 plan-first，在此处插入规划逻辑（见 plan_first 辅助方法）。
@@ -495,10 +1096,12 @@ impl Agent {
                 self.state = AgentState::Cancelled;
                 let msg = "用户取消了执行";
                 self.trace.steps.push(AgentStep::Error {
+                    tool_call_id: None,
                     message: msg.to_string(),
                 });
                 self.emit_step(
                     AgentStep::Error {
+                        tool_call_id: None,
                         message: msg.to_string(),
                     },
                     &on_step,
@@ -517,10 +1120,12 @@ impl Agent {
                     self.state = AgentState::Cancelled;
                     let msg = "用户取消了执行";
                     self.trace.steps.push(AgentStep::Error {
+                        tool_call_id: None,
                         message: msg.to_string(),
                     });
                     self.emit_step(
                         AgentStep::Error {
+                            tool_call_id: None,
                             message: msg.to_string(),
                         },
                         &on_step,
@@ -552,7 +1157,7 @@ impl Agent {
                                 "LLM call rejected: provider likely does not support tools, retrying without tools"
                             );
                             tools_disabled = true;
-                            self.messages.truncate(checkpoint);
+                            self.truncate_messages(checkpoint);
                             self.call_llm(false, on_delta.clone(), &on_step)?
                         } else {
                             return Err(e);
@@ -570,10 +1175,12 @@ impl Agent {
                 self.state = AgentState::Cancelled;
                 let msg = "用户取消了执行";
                 self.trace.steps.push(AgentStep::Error {
+                    tool_call_id: None,
                     message: msg.to_string(),
                 });
                 self.emit_step(
                     AgentStep::Error {
+                        tool_call_id: None,
                         message: msg.to_string(),
                     },
                     &on_step,
@@ -611,7 +1218,7 @@ impl Agent {
 
                 // assistant 消息（含 tool_calls）先加入历史——
                 // 必须在 tool 结果之前，否则 API 会拒绝或模型困惑
-                self.messages.push(Message::assistant_with_tools(
+                self.push_message(Message::assistant_with_tools(
                     response.text.clone(),
                     response.tool_calls.clone(),
                 ));
@@ -627,98 +1234,8 @@ impl Agent {
                 // 收集本轮所有工具执行结果，用于和签名一起做重复检测
                 let mut result_parts: Vec<String> = Vec::new();
 
-                // 执行工具调用
-                for tc in &response.tool_calls {
-                    self.trace.tool_call_count += 1;
-                    self.trace.steps.push(AgentStep::ToolCall {
-                        tool_name: tc.name.clone(),
-                        arguments: tc.arguments.clone(),
-                    });
-                    self.emit_step(
-                        AgentStep::ToolCall {
-                            tool_name: tc.name.clone(),
-                            arguments: tc.arguments.clone(),
-                        },
-                        &on_step,
-                    );
-
-                    let result = match self.tools.execute(&tc.name, &tc.arguments) {
-                        Some(Ok(raw_output)) => {
-                            // 全局结果守卫：超长结果截断并引导模型改用过滤参数，
-                            // 防止一次大范围查询（全书结构/全部出场记录等）撑爆上下文
-                            let output = clamp_tool_result(&raw_output);
-                            tracing::debug!(
-                                target: "agent::tool",
-                                tool = %tc.name,
-                                result_len = output.len(),
-                                "tool executed successfully"
-                            );
-                            self.trace.steps.push(AgentStep::ToolResult {
-                                tool_name: tc.name.clone(),
-                                content: output.clone(),
-                            });
-                            self.emit_step(
-                                AgentStep::ToolResult {
-                                    tool_name: tc.name.clone(),
-                                    content: output.clone(),
-                                },
-                                &on_step,
-                            );
-                            result_parts.push(format!(
-                                "{}→{}",
-                                tc.name,
-                                truncate_chars(&output, 200)
-                            ));
-                            output
-                        }
-                        Some(Err(err)) => {
-                            tracing::warn!(
-                                target: "agent::tool",
-                                tool = %tc.name,
-                                error = %err,
-                                "tool execution failed"
-                            );
-                            // 工具执行失败 —— 错误信息反馈给 LLM（而非丢弃）
-                            let msg = format!("工具 {} 执行失败: {}", tc.name, err);
-                            self.trace.steps.push(AgentStep::Error {
-                                message: msg.clone(),
-                            });
-                            self.emit_step(
-                                AgentStep::Error {
-                                    message: msg.clone(),
-                                },
-                                &on_step,
-                            );
-                            result_parts.push(format!(
-                                "{}→ERR:{}",
-                                tc.name,
-                                truncate_chars(&msg, 200)
-                            ));
-                            msg
-                        }
-                        None => {
-                            tracing::warn!(
-                                target: "agent::tool",
-                                tool = %tc.name,
-                                "unknown tool requested"
-                            );
-                            let err = format!("未知工具: {}", tc.name);
-                            self.trace.steps.push(AgentStep::Error {
-                                message: err.clone(),
-                            });
-                            self.emit_step(
-                                AgentStep::Error {
-                                    message: err.clone(),
-                                },
-                                &on_step,
-                            );
-                            err
-                        }
-                    };
-
-                    // 工具结果加入对话历史（assistant 消息已先于循环 push）
-                    self.messages.push(Message::tool(tc.id.clone(), result));
-                }
+                // 执行工具调用（结果顺序与模型发起的 Tool Calls 一致）
+                self.execute_tool_calls(&response.tool_calls, &mut result_parts, &on_step);
 
                 // —— 重复检测：签名 = 调用 + 结果 ——
                 // 只有"相同调用 + 相同结果"才算死循环。
@@ -753,10 +1270,12 @@ impl Agent {
                             current_call_signature.chars().take(300).collect::<String>()
                         );
                         self.trace.steps.push(AgentStep::Error {
+                            tool_call_id: None,
                             message: msg.clone(),
                         });
                         self.emit_step(
                             AgentStep::Error {
+                                tool_call_id: None,
                                 message: msg.clone(),
                             },
                             &on_step,
@@ -798,10 +1317,12 @@ impl Agent {
                             repeated.chars().take(60).collect::<String>()
                         );
                         self.trace.steps.push(AgentStep::Error {
+                            tool_call_id: None,
                             message: msg.clone(),
                         });
                         self.emit_step(
                             AgentStep::Error {
+                                tool_call_id: None,
                                 message: msg.clone(),
                             },
                             &on_step,
@@ -835,10 +1356,12 @@ impl Agent {
                          请精简问题或重试。"
                     );
                     self.trace.steps.push(AgentStep::Error {
+                        tool_call_id: None,
                         message: msg.clone(),
                     });
                     self.emit_step(
                         AgentStep::Error {
+                            tool_call_id: None,
                             message: msg.clone(),
                         },
                         &on_step,
@@ -856,7 +1379,7 @@ impl Agent {
                         },
                         &on_step,
                     );
-                    self.messages.push(Message::assistant(text));
+                    self.push_message(Message::assistant(text));
                 }
                 self.state = AgentState::Completed;
                 return Ok(self.trace.clone());
@@ -873,7 +1396,7 @@ impl Agent {
         );
         // 记入对话历史：这样用户回复"继续"时，模型知道上次是因上限而停，
         // 能基于已有的工具调用结果继续推进，而不是从头开始。
-        self.messages.push(Message::assistant(msg.clone()));
+        self.push_message(Message::assistant(msg.clone()));
         self.trace.steps.push(AgentStep::AiText {
             content: msg.clone(),
         });
@@ -884,6 +1407,310 @@ impl Agent {
             &on_step,
         );
         Ok(self.trace.clone())
+    }
+
+    // ========================================================================
+    // 工具执行
+    // ========================================================================
+
+    /// 执行同一轮的工具调用，结果按模型发起顺序记入历史与 trace。
+    ///
+    /// 连续的只读调用（不含交互式工具）有限并发（上限 [`MAX_PARALLEL_TOOLS`]）；
+    /// 写调用、交互式工具与未知调用在各自位置上单独执行——读不会越过前面的
+    /// 写，写与写之间保持发起顺序，读写混合批次的语义与逐个执行完全一致。
+    ///
+    /// 每个调用（无论走并发还是单独执行）都先经 [`dispatch_of`](Self::dispatch_of)
+    /// 这同一道闸：可不可以执行、能不能进并发批次，只由它的结论决定。
+    fn execute_tool_calls(
+        &mut self,
+        tool_calls: &[ToolCall],
+        result_parts: &mut Vec<String>,
+        on_step: &Option<StepCallback>,
+    ) {
+        let mut i = 0;
+        while i < tool_calls.len() {
+            let run = self.parallel_run_len(&tool_calls[i..]);
+            if run >= 2 {
+                // 批次内每个调用都已确认「可执行 + 只读非交互」，才交给并发执行
+                let batch = &tool_calls[i..i + run];
+                for tc in batch {
+                    self.record_tool_call(tc, on_step);
+                }
+                let outcomes = run_parallel(&self.tools, batch);
+                for (tc, outcome) in batch.iter().zip(outcomes) {
+                    self.record_tool_outcome(tc, outcome, result_parts, on_step);
+                }
+            } else {
+                let tc = &tool_calls[i];
+                self.record_tool_call(tc, on_step);
+                let outcome = self.run_alone(tc);
+                self.record_tool_outcome(tc, outcome, result_parts, on_step);
+            }
+            i += run;
+        }
+    }
+
+    /// 一次工具调用在执行前的分类——串行与并发共用的唯一判定。
+    ///
+    /// 能否执行、能否进并发批次，都只看这里的结论：未加载的工具、未知工具、
+    /// `load_tools` 与写 / 交互式调用一律不进并发批次，由 [`run_alone`](Self::run_alone)
+    /// 在调用线程上处理；并发路径因此不可能绕过「未加载的工具不执行」。
+    fn dispatch_of(&self, tc: &ToolCall) -> Dispatch {
+        if self.tool_groups.is_some() && tc.name == LOAD_TOOLS_TOOL_NAME {
+            return Dispatch::LoadTools;
+        }
+        if !self.is_tool_exposed(&tc.name) {
+            // 回执指明所属分组，模型补一次 load_tools 即可，不必猜分组名
+            return match self.tools.lazy_group_of(&tc.name) {
+                Some(group) => Dispatch::Blocked(format!(
+                    "属于「{}」分组，尚未加载——先调用 load_tools(groups=[\"{}\"])，加载后重试",
+                    group.as_str(),
+                    group.as_str()
+                )),
+                None => Dispatch::Unknown,
+            };
+        }
+        Dispatch::Run
+    }
+
+    /// 从 `calls` 起连续可进并发批次的调用数（至少为 1）。
+    ///
+    /// 候选必须同时满足：`dispatch_of` 判为可执行，且只读非交互。首个调用
+    /// 不满足时返回 1——它单独执行，保持原有顺序语义。
+    fn parallel_run_len(&self, calls: &[ToolCall]) -> usize {
+        calls
+            .iter()
+            .take(MAX_PARALLEL_TOOLS)
+            .take_while(|tc| {
+                matches!(self.dispatch_of(tc), Dispatch::Run)
+                    && self.tools.is_parallel_safe(&tc.name)
+            })
+            .count()
+            .max(1)
+    }
+
+    /// 在调用线程上单独执行一次调用（写 / 交互 / load_tools / 不可执行的都在这里）
+    fn run_alone(&mut self, tc: &ToolCall) -> ToolOutcome {
+        match self.dispatch_of(tc) {
+            Dispatch::LoadTools => match self.load_tool_groups(&tc.arguments) {
+                Ok(text) => ToolOutcome::Ok(text),
+                Err(e) => ToolOutcome::Failed(e),
+            },
+            Dispatch::Run => match self.tools.execute(&tc.name, &tc.arguments) {
+                Some(Ok(raw)) => ToolOutcome::Ok(clamp_tool_result(&raw)),
+                Some(Err(err)) => ToolOutcome::Failed(err),
+                None => ToolOutcome::Unknown,
+            },
+            Dispatch::Blocked(msg) => ToolOutcome::Failed(msg),
+            Dispatch::Unknown => ToolOutcome::Unknown,
+        }
+    }
+
+    /// 登记（并推送）一次工具调用
+    fn record_tool_call(&mut self, tc: &ToolCall, on_step: &Option<StepCallback>) {
+        self.trace.tool_call_count += 1;
+        let step = AgentStep::ToolCall {
+            tool_name: tc.name.clone(),
+            arguments: tc.arguments.clone(),
+            tool_call_id: Some(tc.id.clone()),
+        };
+        self.trace.steps.push(step.clone());
+        self.emit_step(step, on_step);
+    }
+
+    /// 把一次工具调用的结局记入 trace / 历史 / 重复检测签名
+    fn record_tool_outcome(
+        &mut self,
+        tc: &ToolCall,
+        outcome: ToolOutcome,
+        result_parts: &mut Vec<String>,
+        on_step: &Option<StepCallback>,
+    ) {
+        // 工具结果加入对话历史（assistant 消息已先于本循环 push）
+        let result = match outcome {
+            ToolOutcome::Ok(output) => {
+                tracing::debug!(
+                    target: "agent::tool",
+                    tool = %tc.name,
+                    result_len = output.len(),
+                    "tool executed successfully"
+                );
+                let step = AgentStep::ToolResult {
+                    tool_name: tc.name.clone(),
+                    content: output.clone(),
+                    tool_call_id: Some(tc.id.clone()),
+                };
+                self.trace.steps.push(step.clone());
+                self.emit_step(step, on_step);
+                result_parts.push(format!("{}→{}", tc.name, truncate_chars(&output, 200)));
+                output
+            }
+            ToolOutcome::Failed(err) => {
+                tracing::warn!(
+                    target: "agent::tool",
+                    tool = %tc.name,
+                    error = %err,
+                    "tool execution failed"
+                );
+                // 工具执行失败 —— 错误信息反馈给 LLM（而非丢弃）
+                let msg = format!("工具 {} 执行失败: {}", tc.name, err);
+                self.emit_error(msg.clone(), Some(tc.id.clone()), on_step);
+                result_parts.push(format!("{}→ERR:{}", tc.name, truncate_chars(&msg, 200)));
+                msg
+            }
+            ToolOutcome::Unknown => {
+                tracing::warn!(
+                    target: "agent::tool",
+                    tool = %tc.name,
+                    "unknown tool requested"
+                );
+                let msg = format!("未知工具: {}", tc.name);
+                self.emit_error(msg.clone(), Some(tc.id.clone()), on_step);
+                msg
+            }
+        };
+        self.push_message(Message::tool(tc.id.clone(), result));
+    }
+
+    /// 记录并推送一条 Error 步骤。
+    ///
+    /// `tool_call_id` 为 `Some` 时这是一次工具调用的失败：前端据此只把该
+    /// 调用标记为失败，同批其它调用不受影响
+    fn emit_error(
+        &mut self,
+        message: String,
+        tool_call_id: Option<String>,
+        on_step: &Option<StepCallback>,
+    ) {
+        let step = AgentStep::Error {
+            message,
+            tool_call_id,
+        };
+        self.trace.steps.push(step.clone());
+        self.emit_step(step, on_step);
+    }
+
+    // ========================================================================
+    // 工具分组（按需加载）
+    // ========================================================================
+
+    /// 发给模型的工具定义：`load_tools` 置于最前，其后是常驻工具与已加载
+    /// 分组的工具（加载顺序）。新分组只会追加在尾部，既有定义前缀不挪位
+    fn exposed_definitions(&self) -> Vec<ToolDef> {
+        let Some(loaded) = &self.tool_groups else {
+            return self.tools.definitions();
+        };
+        let mut defs = Vec::new();
+        if let Some((def, _)) = &self.load_tools_def {
+            defs.push((**def).clone());
+        }
+        defs.extend(self.tools.definitions_for(loaded.loaded()));
+        defs
+    }
+
+    /// 当前暴露的工具定义的 token 估算
+    fn tools_tokens(&self) -> usize {
+        match &self.tool_groups {
+            None => self.tools.definitions_tokens_for(&[ToolGroup::Core]),
+            Some(loaded) => {
+                self.load_tools_def
+                    .as_ref()
+                    .map_or(0, |(_, tokens)| *tokens)
+                    + self.tools.definitions_tokens_for(loaded.loaded())
+            }
+        }
+    }
+
+    /// 该工具当前是否可调用（别名跟随目标工具的分组）
+    fn is_tool_exposed(&self, name: &str) -> bool {
+        match &self.tool_groups {
+            None => true,
+            Some(loaded) => self.tools.is_exposed(name, loaded.loaded()),
+        }
+    }
+
+    /// 新任务开始时重新评估工具分组（本地关键词匹配，不额外调模型）。
+    ///
+    /// 命中任一分组关键词 → 视为新任务：重置为「常驻 + 命中分组」，会话里
+    /// 先前为别的任务加载的分组随之卸载，避免越聊工具越多；
+    /// 未命中 → 视为上一任务的追问（「继续」「再改一下」），保留已加载分组，
+    /// 免得每句追问都要重新加载。
+    fn preload_tool_groups(&mut self, user_input: &str) {
+        if self.tool_groups.is_none() {
+            return;
+        }
+        let matched = self.tools.preload_groups_for(user_input);
+        if matched.is_empty() {
+            return;
+        }
+        if let Some(loaded) = self.tool_groups.as_mut() {
+            loaded.reset_to(std::iter::once(ToolGroup::Core).chain(matched));
+        }
+    }
+
+    /// `load_tools` 的执行体：解析分组名 → 追加载入（幂等）→ 回执列出工具
+    fn load_tool_groups(&mut self, arguments: &serde_json::Value) -> Result<String, String> {
+        let Some(loaded) = self.tool_groups.as_mut() else {
+            return Err("当前工具集无需按需加载".into());
+        };
+        let requested = parse_groups_arg(arguments)?;
+        let catalog = self.tools.group_catalog();
+        let mut groups: Vec<ToolGroup> = Vec::new();
+        let mut unknown: Vec<String> = Vec::new();
+        for raw in &requested {
+            if raw.eq_ignore_ascii_case("all") {
+                groups.extend(catalog.iter().map(|(g, _)| *g));
+            } else {
+                match ToolGroup::parse(raw) {
+                    Some(g) => groups.push(g),
+                    None => unknown.push(raw.clone()),
+                }
+            }
+        }
+        if !unknown.is_empty() {
+            return Err(format!(
+                "未知分组 {}。可用分组：{}",
+                unknown
+                    .iter()
+                    .map(|u| format!("「{u}」"))
+                    .collect::<Vec<_>>()
+                    .join(""),
+                catalog
+                    .iter()
+                    .map(|(g, _)| g.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            ));
+        }
+        let mut deduped: Vec<ToolGroup> = Vec::new();
+        for g in groups {
+            if !deduped.contains(&g) {
+                deduped.push(g);
+            }
+        }
+        let before = loaded.loaded().to_vec();
+        let newly = loaded.load(deduped.iter().copied());
+        // （`loaded` 的可变借用到此为止，后面只读注册表）
+        Ok(format_load_tools_result(
+            &self.tools,
+            &deduped,
+            &newly,
+            &before,
+        ))
+    }
+
+    // ========================================================================
+    // 历史维护（messages 与逐条 token 缓存同步）
+    // ========================================================================
+
+    fn push_message(&mut self, message: Message) {
+        self.msg_tokens.push(message_tokens(&message));
+        self.messages.push(message);
+    }
+
+    fn truncate_messages(&mut self, len: usize) {
+        self.messages.truncate(len);
+        self.msg_tokens.truncate(len);
     }
 
     // ========================================================================
@@ -899,7 +1726,8 @@ impl Agent {
         on_step: &Option<StepCallback>,
     ) -> Result<GenerateResponse, AiError> {
         let tools = if with_tools {
-            self.tools.definitions()
+            // 只带当前暴露的工具（常驻 + 已加载分组）
+            self.exposed_definitions()
         } else {
             Vec::new()
         };
@@ -1194,9 +2022,10 @@ impl Agent {
             self.system_prompt.clone()
         } else {
             format!(
-                "{}\n\n--- 记忆 ---\n{}",
+                "{}{sep}{}",
                 self.system_prompt,
-                self.scratchpad.render()
+                self.scratchpad.render(),
+                sep = MEMORY_SEPARATOR
             )
         };
 
@@ -1214,9 +2043,13 @@ impl Agent {
     // 上下文压缩
     // ========================================================================
 
-    /// 当上下文超出预算时，压缩早期消息到 scratchpad
+    /// 当上下文超出预算时，压缩早期消息到 scratchpad。
+    ///
+    /// 判据是 [`estimate_context_tokens`](Self::estimate_context_tokens)：工具
+    /// 定义与 system prompt 是每轮请求的固定开销，不计入的话估算值未到阈值、
+    /// 实际请求已超出模型窗口。
     fn compact_if_needed(&mut self, on_step: &Option<StepCallback>) -> Result<(), AiError> {
-        let estimated = self.estimate_tokens();
+        let estimated = self.estimate_context_tokens();
         let threshold = (self.config.max_context_tokens as f64 * 0.7) as usize;
 
         if estimated <= threshold {
@@ -1262,16 +2095,22 @@ impl Agent {
         // 构建压缩请求
         let compacted_summary = self.summarize_transcript(&transcript)?;
 
-        // 更新 scratchpad
+        // 更新 scratchpad：摘要进记忆，渲染文本的 token 估算随之刷新
         self.scratchpad
             .completed_actions
             .push(compacted_summary.summary.clone());
+        self.scratchpad_tokens = estimate_text_tokens(&self.scratchpad.render());
 
-        let tokens_saved = estimated - self.estimate_tokens_after_removal(compact_count);
-
-        // 从 messages 中移除已压缩的消息
+        // 从 messages 中移除已压缩的消息（逐条 token 缓存同步）
         self.messages
             .drain(first_removable..first_removable + compact_count);
+        self.msg_tokens
+            .drain(first_removable..first_removable + compact_count);
+
+        // 净节省 = 压缩前后的完整请求估算之差。`estimated` 是函数入口处、
+        // 任何状态变更之前测得的值；这里在全部变更完成后再测一次，两个
+        // 测量点都落在稳定状态上，摘要本身的占用自动扣除
+        let tokens_saved = estimated.saturating_sub(self.estimate_context_tokens());
 
         // 记录压缩事件
         let step = AgentStep::ContextCompacted {
@@ -1308,17 +2147,15 @@ impl Agent {
         })
     }
 
-    /// 估算当前 messages 的 token 数（粗略：字符数 / 3）
-    fn estimate_tokens(&self) -> usize {
-        self.messages
-            .iter()
-            .map(|m| m.content.chars().count() / 3 + 4)
-            .sum()
-    }
-
-    /// 估算移除 N 条消息后的 token 数
-    fn estimate_tokens_after_removal(&self, count: usize) -> usize {
-        self.estimate_tokens().saturating_sub(count * 20)
+    /// system prompt 与 scratchpad 的 token（请求的固定文本部分）
+    fn static_tokens(&self) -> usize {
+        // 与 build_request 的拼接口径一致：非空 scratchpad 连同分隔标记一起注入
+        self.system_tokens
+            + if self.scratchpad_tokens > 0 {
+                self.scratchpad_tokens + estimate_text_tokens(MEMORY_SEPARATOR)
+            } else {
+                0
+            }
     }
 
     // ========================================================================
@@ -1341,19 +2178,21 @@ struct CompactSummary {
     summary: String,
 }
 
-/// 找到一个安全的 drain 结束位置，避免破坏 tool_use ↔ tool_result 配对。
+/// scratchpad 注入 system prompt 时的分隔标记（拼接口径见 `build_request`）
+const MEMORY_SEPARATOR: &str = "\n\n--- 记忆 ---\n";
+
+/// 单条消息的 token 估算：正文 + 各 tool_call 的名称与参数 + 每条消息的固定开销。
 ///
-/// Anthropic API 要求：每条含 tool_use 的 assistant 消息之后，必须紧跟一条
-/// user 消息包含所有对应的 tool_result。若 drain 把 assistant(tool_use) 切掉
-/// 但留下孤立的 tool_result（或反之），下一轮请求会 400。
-///
-/// 从期望位置 `desired` 开始往前找，返回第一个满足以下条件的位置 `end`：
-/// - `messages[end-1]` 不是 `Role::Tool`（不能切在 tool_result 序列中间）
-/// - `messages[end]` 不是含 tool_calls 的 assistant 之后紧跟的 tool result 开头
-///
-/// 简化策略：end 必须落在"tool_result 序列已完整结束"的边界，即 end 处的消息
-/// 不是 Tool 角色，且 end-1 处的消息也不是 Tool 角色（整个 tool_result 批次被
-/// 完整包含或完整排除）。
+/// tool_calls 的参数（如整段正文）与工具结果都算在内——它们是请求体的一部分，
+/// 漏算任何一项都会让预算虚低。
+fn message_tokens(m: &Message) -> usize {
+    let mut tokens = estimate_text_tokens(&m.content) + 4;
+    for tc in &m.tool_calls {
+        tokens += estimate_text_tokens(&tc.name) + estimate_text_tokens(&tc.arguments.to_string());
+    }
+    tokens
+}
+
 /// 按字符边界安全截断字符串，避免在 UTF-8 多字节字符中间切断（会 panic）。
 /// 用于工具结果摘要等需要限制长度的场景。
 fn truncate_chars(s: &str, max_chars: usize) -> &str {
@@ -1362,6 +2201,181 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
     let end = s.char_indices().nth(max_chars).map_or(s.len(), |(i, _)| i);
     &s[..end]
+}
+
+/// 粗略估算文本的 token 数（上下文预算用）。
+///
+/// 按字符类别分别计价：CJK（汉字、假名、全角标点）约 0.75 token/字，其余
+/// （英文、数字、半角符号、空白）约 0.3 token/字符。此前统一按「字符数 / 3」
+/// 估，而主流 tokenizer 下中文正文实际是 0.6~1 token/字——中文内容被低估
+/// 两三倍，估算值还没到压缩阈值，真实请求早已超出模型窗口。
+pub fn estimate_text_tokens(text: &str) -> usize {
+    let mut cjk = 0usize;
+    let mut other = 0usize;
+    for ch in text.chars() {
+        if is_wide(ch) {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    cjk * 3 / 4 + (other * 3 + 5) / 10
+}
+
+/// 是否为宽字符（CJK 文字与全角标点）
+fn is_wide(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{303F}'      // CJK 标点
+            | '\u{3040}'..='\u{30FF}' // 平假名、片假名
+            | '\u{3400}'..='\u{4DBF}' // 汉字扩展 A
+            | '\u{4E00}'..='\u{9FFF}' // 汉字基本区
+            | '\u{F900}'..='\u{FAFF}' // 汉字兼容区
+            | '\u{FF00}'..='\u{FFEF}' // 全角形式
+            | '\u{20000}'..='\u{2FA1F}' // 汉字扩展 B 及以后
+    )
+}
+
+/// `load_tools` 的工具定义：参数 schema + 当前注册表的分组目录。
+///
+/// 目录逐组列出职责与工具名——模型据此判断「要用的能力在哪个组」，
+/// 而不是靠猜；这也是未加载工具对模型唯一可见的地方。公开出来供工具
+/// 体积预算守卫计入（它每轮请求都随常驻工具一起发送）。
+pub fn load_tools_definition(registry: &ToolRegistry) -> ToolDef {
+    let mut description = String::from(
+        "按需加载工具组。可调用的工具按组划分：基础工具常驻，其余分组须先用本工具\
+         加载，加载后即可直接调用。需要的能力不在当前工具列表里时，先加载对应\
+         分组，不要调用未列出的工具。可一次加载多个分组，重复加载无副作用；\
+         groups=[\"all\"] 加载全部（仅复杂任务使用，会显著增加每轮请求体积）。可用分组：",
+    );
+    for (group, names) in registry.group_catalog() {
+        description.push_str(&format!(
+            "\n- {}（{}）：{}",
+            group.as_str(),
+            group.description(),
+            names.join(", ")
+        ));
+    }
+    ToolDef {
+        name: LOAD_TOOLS_TOOL_NAME.into(),
+        description,
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "groups": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "要加载的分组名列表，如 [\"entity\", \"knowledge\"]；[\"all\"] 加载全部分组"
+                }
+            },
+            "required": ["groups"]
+        }),
+    }
+}
+
+/// 在有限并发的线程上执行一批只读调用，结局顺序与 `calls` 一致。
+///
+/// 用 scoped thread：注册表与参数都是借用的，批次跑完即汇合，不产生脱离
+/// Agent 生命周期的线程。线程 panic 转成工具失败回传模型（而不是让整个
+/// 对话崩溃）。
+fn run_parallel(registry: &ToolRegistry, calls: &[ToolCall]) -> Vec<ToolOutcome> {
+    let joined: Vec<Option<Result<String, String>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(calls.len());
+        for tc in calls {
+            handles.push(scope.spawn(move || registry.execute(&tc.name, &tc.arguments)));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Some(Err("工具执行线程异常退出".into())))
+            })
+            .collect()
+    });
+    joined
+        .into_iter()
+        .map(|outcome| match outcome {
+            Some(Ok(raw)) => ToolOutcome::Ok(clamp_tool_result(&raw)),
+            Some(Err(err)) => ToolOutcome::Failed(err),
+            None => ToolOutcome::Unknown,
+        })
+        .collect()
+}
+
+/// 解析 `load_tools` 的 `groups` 参数。
+///
+/// 接受原生字符串数组；也兼容模型把数组序列化成字符串（`"[\"entity\"]"`）
+/// 或直接给逗号分隔的单一字符串——与各工具批量参数的宽松口径一致。
+fn parse_groups_arg(arguments: &serde_json::Value) -> Result<Vec<String>, String> {
+    let missing = || "缺少参数: groups（分组名数组，可用分组见工具说明）".to_string();
+    let Some(raw) = arguments.get("groups").filter(|v| !v.is_null()) else {
+        return Err(missing());
+    };
+    let list: Vec<String> = match raw {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        serde_json::Value::String(s) if s.trim_start().starts_with('[') => {
+            serde_json::from_str(s).unwrap_or_default()
+        }
+        serde_json::Value::String(s) => s
+            .split([',', '，', ' ', '/'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => return Err("groups 需为分组名数组，如 [\"entity\", \"knowledge\"]".into()),
+    };
+    if list.is_empty() {
+        return Err(missing());
+    }
+    Ok(list)
+}
+
+/// `load_tools` 的回执：新载入的分组逐组列出工具名，已加载的只报名字
+fn format_load_tools_result(
+    registry: &ToolRegistry,
+    requested: &[ToolGroup],
+    newly: &[ToolGroup],
+    before: &[ToolGroup],
+) -> String {
+    let catalog = registry.group_catalog();
+    let names_of = |g: &ToolGroup| -> String {
+        catalog
+            .iter()
+            .find(|(x, _)| x == g)
+            .map(|(_, names)| names.join(", "))
+            .unwrap_or_default()
+    };
+    let mut out = String::new();
+    if !newly.is_empty() {
+        let parts: Vec<String> = newly
+            .iter()
+            .map(|g| format!("{}（{}）", g.as_str(), names_of(g)))
+            .collect();
+        out.push_str(&format!(
+            "已加载工具组：{}。以上工具现在可以直接调用。",
+            parts.join("；")
+        ));
+    }
+    let already: Vec<&str> = requested
+        .iter()
+        .filter(|g| before.contains(g))
+        .map(|g| g.as_str())
+        .collect();
+    if !already.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&format!(
+            "{} 此前已加载，对应工具可直接调用。",
+            already.join("、")
+        ));
+    }
+    out
 }
 
 /// 单个工具结果的字符上限：超出即截断（保留前半），并附上引导文字
@@ -1380,12 +2394,26 @@ pub fn clamp_tool_result(raw: &str) -> String {
     }
     format!(
         "{}\n\n⚠️ 工具结果过长（共 {total} 字），已截断只保留前 {MAX_TOOL_RESULT_CHARS} 字。\
-         这通常意味着查询范围太大：请改用工具的过滤 / 范围参数（如 volume_order、status、\
-         scope、chapter_id、section 等）缩小到需要的部分，或分批获取；不要原样重复这次调用。",
+         这通常意味着查询范围太大：请改用工具的过滤 / 分页参数（如 volume_order、status、\
+         scope、chapter_id、section、limit、offset 等）缩小到需要的部分，或分批获取；\
+         不要原样重复这次调用。",
         truncate_chars(raw, MAX_TOOL_RESULT_CHARS)
     )
 }
 
+/// 找到一个安全的 drain 结束位置，避免破坏 tool_use ↔ tool_result 配对。
+///
+/// Anthropic API 要求：每条含 tool_use 的 assistant 消息之后，必须紧跟一条
+/// user 消息包含所有对应的 tool_result。若 drain 把 assistant(tool_use) 切掉
+/// 但留下孤立的 tool_result（或反之），下一轮请求会 400。
+///
+/// 从期望位置 `desired` 开始往前找，返回第一个满足以下条件的位置 `end`：
+/// - `messages[end-1]` 不是 `Role::Tool`（不能切在 tool_result 序列中间）
+/// - `messages[end]` 不是含 tool_calls 的 assistant 之后紧跟的 tool result 开头
+///
+/// 简化策略：end 必须落在"tool_result 序列已完整结束"的边界，即 end 处的消息
+/// 不是 Tool 角色，且 end-1 处的消息也不是 Tool 角色（整个 tool_result 批次被
+/// 完整包含或完整排除）。
 fn find_safe_drain_boundary(messages: &[Message], desired: usize) -> usize {
     use crate::provider::Role;
     if messages.is_empty() || desired == 0 {
@@ -1946,7 +2974,7 @@ mod tests {
             matches!(last, AgentStep::Error { .. }),
             "空输出截断应报错，实际最后一步: {last:?}"
         );
-        if let AgentStep::Error { message } = last {
+        if let AgentStep::Error { message, .. } = last {
             assert!(
                 message.contains("截断") || message.contains("空响应"),
                 "错误信息应说明截断原因: {message}"
@@ -2013,7 +3041,7 @@ mod tests {
         let has_loop_error = trace
             .steps
             .iter()
-            .any(|s| matches!(s, AgentStep::Error { message } if message.contains("死循环")));
+            .any(|s| matches!(s, AgentStep::Error { message, .. } if message.contains("死循环")));
         assert!(
             !has_loop_error,
             "不应触发死循环检测（相同调用但结果每次不同）"
@@ -2471,7 +3499,7 @@ mod tests {
         let has_loop_error = trace
             .steps
             .iter()
-            .any(|s| matches!(s, AgentStep::Error { message } if message.contains("死循环")));
+            .any(|s| matches!(s, AgentStep::Error { message, .. } if message.contains("死循环")));
         assert!(
             has_loop_error,
             "重复工具调用应触发死循环中断，但 trace 中未找到相关错误。steps: {:?}",
@@ -2833,5 +3861,1253 @@ mod tests {
         // 最终回复
         assert_eq!(msgs[3].role, Role::Assistant);
         assert!(msgs[3].content.contains("正文已完成"));
+    }
+
+    // —— 工具分组 / 别名 / 定义缓存 ——
+
+    fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments,
+            thought_signature: None,
+        }
+    }
+
+    fn text_response(text: &str) -> GenerateResponse {
+        GenerateResponse {
+            text: text.to_string(),
+            usage: TokenUsage::default(),
+            stop_reason: StopReason::EndTurn,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    fn calls_response(calls: Vec<ToolCall>) -> GenerateResponse {
+        GenerateResponse {
+            text: String::new(),
+            usage: TokenUsage::default(),
+            stop_reason: StopReason::ToolUse,
+            tool_calls: calls,
+        }
+    }
+
+    /// 按名构造一个回显工具：返回 "name:参数 JSON"
+    fn echo_tool(name: &'static str) -> impl Tool {
+        struct Echo(&'static str);
+        impl Tool for Echo {
+            fn definition(&self) -> ToolDef {
+                ToolDef {
+                    name: self.0.to_string(),
+                    description: format!("{} 的说明", self.0),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": { "x": { "type": "string", "description": "参数" } }
+                    }),
+                }
+            }
+            fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
+                Ok(format!("{}:{}", self.0, arguments))
+            }
+        }
+        Echo(name)
+    }
+
+    fn tool_names(defs: &[ToolDef]) -> Vec<&str> {
+        defs.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    #[test]
+    fn tool_group_parse_roundtrip() {
+        for group in ToolGroup::ALL {
+            assert_eq!(ToolGroup::parse(group.as_str()), Some(*group));
+            assert_eq!(
+                ToolGroup::parse(&format!(" {} ", group.as_str().to_uppercase())),
+                Some(*group)
+            );
+        }
+        assert_eq!(ToolGroup::parse("nope"), None);
+    }
+
+    /// 分组筛选按传入顺序展开并去重；别名照常执行并跟随目标工具的读写分类；
+    /// 定义在注册时缓存，之后不再调用工具的 `definition()`
+    #[test]
+    fn registry_filters_dedupes_aliases_and_caches_definitions() {
+        // 统计 definition() 被调用的次数
+        static DEFINITION_CALLS: AtomicUsize = AtomicUsize::new(0);
+        struct Counting;
+        impl Tool for Counting {
+            fn definition(&self) -> ToolDef {
+                DEFINITION_CALLS.fetch_add(1, Ordering::SeqCst);
+                ToolDef {
+                    name: "counting".into(),
+                    description: "统计 definition 调用".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            fn execute(&self, _: &serde_json::Value) -> Result<String, String> {
+                Ok("ok".into())
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(echo_tool("core_tool")));
+        registry.register_with_groups(Box::new(echo_tool("entity_tool")), &[ToolGroup::Entity]);
+        registry.register_readonly_with_groups(
+            Box::new(echo_tool("shared_tool")),
+            &[ToolGroup::Entity, ToolGroup::Knowledge],
+        );
+        registry.register_with_groups(
+            Box::new(echo_tool("knowledge_tool")),
+            &[ToolGroup::Knowledge],
+        );
+        registry.register(Box::new(Counting));
+
+        assert!(registry.has_lazy_groups());
+        assert!(
+            registry.has_undeclared_groups(),
+            "未声明分组的工具回落为常驻"
+        );
+
+        // 常驻：未声明分组的两个工具
+        assert_eq!(
+            tool_names(&registry.definitions_for(&[ToolGroup::Core])),
+            vec!["core_tool", "counting"]
+        );
+        // 多分组工具只出现一次；分组按传入顺序展开，常驻在前
+        assert_eq!(
+            tool_names(&registry.definitions_for(&[
+                ToolGroup::Core,
+                ToolGroup::Entity,
+                ToolGroup::Knowledge
+            ])),
+            vec![
+                "core_tool",
+                "counting",
+                "entity_tool",
+                "shared_tool",
+                "knowledge_tool"
+            ]
+        );
+        // 先加载 knowledge 再加载 entity：既有前缀不挪位，新分组追加在后
+        assert_eq!(
+            tool_names(&registry.definitions_for(&[
+                ToolGroup::Core,
+                ToolGroup::Knowledge,
+                ToolGroup::Entity
+            ])),
+            vec![
+                "core_tool",
+                "counting",
+                "shared_tool",
+                "knowledge_tool",
+                "entity_tool"
+            ]
+        );
+        // definitions() 含全部正式工具
+        assert_eq!(registry.len(), 5);
+        assert_eq!(registry.definitions().len(), 5);
+
+        // 别名：参数透传
+        registry.register_alias("old_entity_tool", "entity_tool");
+        // 别名：参数形状映射
+        registry.register_alias_mapped("old_shared_tool", "shared_tool", |args| {
+            serde_json::json!({ "x": format!("mapped:{}", args["x"].as_str().unwrap_or_default()) })
+        });
+        assert!(!registry.has_alias("entity_tool"));
+        assert!(registry.alias_names().contains(&"old_entity_tool"));
+        assert_eq!(
+            registry.resolve_name("old_entity_tool"),
+            Some("entity_tool")
+        );
+        assert_eq!(registry.resolve_name("core_tool"), Some("core_tool"));
+        assert_eq!(registry.resolve_name("missing"), None);
+        // 别名不进工具列表
+        assert!(!tool_names(&registry.definitions()).contains(&"old_entity_tool"));
+
+        let direct = registry
+            .execute("entity_tool", &serde_json::json!({"x": "a"}))
+            .unwrap();
+        assert_eq!(
+            registry
+                .execute("old_entity_tool", &serde_json::json!({"x": "a"}))
+                .unwrap(),
+            direct
+        );
+        assert_eq!(
+            registry
+                .execute("old_shared_tool", &serde_json::json!({"x": "a"}))
+                .unwrap()
+                .unwrap(),
+            "shared_tool:{\"x\":\"mapped:a\"}"
+        );
+        // 读写分类与分组跟随目标工具
+        assert!(!registry.is_read_only("old_entity_tool"));
+        assert!(registry.is_read_only("old_shared_tool"));
+        assert!(registry.is_parallel_safe("old_shared_tool"));
+        assert!(!registry.is_parallel_safe("old_entity_tool"));
+        assert_eq!(registry.groups_of("old_entity_tool"), &[ToolGroup::Entity]);
+        assert!(registry.is_exposed("old_shared_tool", &[ToolGroup::Knowledge]));
+
+        // 定义缓存：注册 5 个工具各调用一次 definition()，之后取定义不再触发
+        let after_register = DEFINITION_CALLS.load(Ordering::SeqCst);
+        registry.definitions();
+        registry.definitions_for(&[ToolGroup::Core]);
+        registry.definition_chars();
+        assert_eq!(DEFINITION_CALLS.load(Ordering::SeqCst), after_register);
+        assert!(registry.definition_chars() > 0);
+
+        // 包装后缓存、分组、别名原样保留
+        let wrapped = registry.map_tools(|t, _| t);
+        assert_eq!(
+            tool_names(&wrapped.definitions_for(&[ToolGroup::Entity])),
+            vec!["entity_tool", "shared_tool"]
+        );
+        assert_eq!(wrapped.resolve_name("old_entity_tool"), Some("entity_tool"));
+        assert_eq!(
+            wrapped
+                .execute("old_shared_tool", &serde_json::json!({"x": "b"}))
+                .unwrap()
+                .unwrap(),
+            "shared_tool:{\"x\":\"mapped:b\"}"
+        );
+        assert_eq!(DEFINITION_CALLS.load(Ordering::SeqCst), after_register);
+    }
+
+    /// 分组加载状态：幂等、保持加载顺序、重置时常驻分组始终保留
+    #[test]
+    fn tool_groups_state_is_idempotent_and_ordered() {
+        let mut loaded = ToolGroups::default();
+        assert_eq!(loaded.loaded(), &[ToolGroup::Core]);
+
+        let newly = loaded.load([ToolGroup::Entity, ToolGroup::Knowledge]);
+        assert_eq!(newly, vec![ToolGroup::Entity, ToolGroup::Knowledge]);
+        // 重复加载：无新增、顺序不变
+        assert!(loaded.load([ToolGroup::Knowledge]).is_empty());
+        assert_eq!(
+            loaded.loaded(),
+            &[ToolGroup::Core, ToolGroup::Entity, ToolGroup::Knowledge]
+        );
+
+        loaded.reset_to([ToolGroup::Thread]);
+        assert_eq!(loaded.loaded(), &[ToolGroup::Core, ToolGroup::Thread]);
+        assert!(loaded.is_loaded(ToolGroup::Thread));
+        assert!(!loaded.is_loaded(ToolGroup::Entity));
+    }
+
+    /// 未声明按需分组的注册表：全部常驻、不挂 load_tools
+    #[test]
+    fn agent_without_lazy_groups_exposes_everything() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(echo_tool("only_tool")));
+        let provider = Arc::new(CaptureProvider::new(vec![text_response("好")]));
+        let mut agent = make_agent(provider.clone(), Arc::new(registry));
+        agent.chat("你好", None, None).unwrap();
+
+        assert_eq!(agent.tool_groups(), None);
+        assert!(!tool_names(&agent.exposed_definitions()).contains(&LOAD_TOOLS_TOOL_NAME));
+    }
+
+    /// 按需加载全链路：未加载的工具不可调用且回执指明分组 → load_tools 后
+    /// 下一轮请求自动携带新工具定义 → 可直接调用；重复加载幂等
+    #[test]
+    fn agent_loads_tool_groups_on_demand() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(echo_tool("core_tool")));
+        registry.register_with_groups(Box::new(echo_tool("entity_tool")), &[ToolGroup::Entity]);
+        registry.register_with_groups(Box::new(echo_tool("thread_tool")), &[ToolGroup::Thread]);
+
+        let responses = vec![
+            // 1. 直接调用未加载的工具 → 被拦，回执指明分组
+            calls_response(vec![tool_call(
+                "t1",
+                "entity_tool",
+                serde_json::json!({"x": "1"}),
+            )]),
+            // 2. 加载分组（含一个未知分组名）
+            calls_response(vec![tool_call(
+                "t2",
+                LOAD_TOOLS_TOOL_NAME,
+                serde_json::json!({"groups": ["entity", "nope"]}),
+            )]),
+            // 3. 正确加载
+            calls_response(vec![tool_call(
+                "t3",
+                LOAD_TOOLS_TOOL_NAME,
+                serde_json::json!({"groups": ["entity"]}),
+            )]),
+            // 4. 调用已加载的工具；顺带重复加载（幂等）
+            calls_response(vec![
+                tool_call("t4", "entity_tool", serde_json::json!({"x": "2"})),
+                tool_call(
+                    "t5",
+                    LOAD_TOOLS_TOOL_NAME,
+                    serde_json::json!({"groups": "entity"}),
+                ),
+            ]),
+            text_response("完成"),
+        ];
+        let provider = Arc::new(CaptureProvider::new(responses));
+        let mut agent = make_agent(provider.clone(), Arc::new(registry));
+        agent.chat("帮我改角色", None, None).unwrap();
+
+        let requests = provider.captured.lock().unwrap();
+        assert_eq!(requests.len(), 5, "五轮请求");
+        // 第 1 轮：只带 load_tools + 常驻
+        assert_eq!(
+            tool_names(&requests[0].tools),
+            vec![LOAD_TOOLS_TOOL_NAME, "core_tool"]
+        );
+        // load_tools 的说明列出可用分组与工具名
+        let load_def = &requests[0].tools[0];
+        assert!(
+            load_def
+                .description
+                .contains("entity（角色、地点、道具、组织）：entity_tool"),
+            "{}",
+            load_def.description
+        );
+        assert!(
+            load_def
+                .description
+                .contains("thread（伏笔、线索、观察者认知）：thread_tool"),
+            "{}",
+            load_def.description
+        );
+        assert!(
+            !load_def.description.contains("core_tool"),
+            "常驻工具不出现在分组目录里"
+        );
+
+        let msgs = agent.messages();
+        let tool_results: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(tool_results.len(), 5, "五次工具调用各有一条结果");
+        assert!(
+            tool_results[0].contains("「entity」分组"),
+            "{}",
+            tool_results[0]
+        );
+        assert!(
+            tool_results[0].contains("load_tools(groups=[\"entity\"])"),
+            "{}",
+            tool_results[0]
+        );
+        // 未知分组：报错并列出可用分组
+        assert!(tool_results[1].contains("未知分组"), "{}", tool_results[1]);
+        assert!(
+            tool_results[1].contains("entity / thread"),
+            "{}",
+            tool_results[1]
+        );
+        assert!(
+            tool_results[2].contains("已加载工具组：entity（entity_tool）"),
+            "{}",
+            tool_results[2]
+        );
+        assert_eq!(tool_results[3], "entity_tool:{\"x\":\"2\"}");
+        assert!(
+            tool_results[4].contains("entity 此前已加载"),
+            "{}",
+            tool_results[4]
+        );
+
+        // 加载后的请求携带新工具定义，常驻前缀不挪位
+        for req in &requests[3..] {
+            assert_eq!(
+                tool_names(&req.tools),
+                vec![LOAD_TOOLS_TOOL_NAME, "core_tool", "entity_tool"]
+            );
+        }
+        assert_eq!(
+            agent.tool_groups(),
+            Some(&[ToolGroup::Core, ToolGroup::Entity][..])
+        );
+
+        // 未知工具仍是「未知工具」而非「未加载」
+        drop(requests);
+        let provider2 = Arc::new(CaptureProvider::new(vec![
+            calls_response(vec![tool_call("u1", "ghost_tool", serde_json::json!({}))]),
+            text_response("好"),
+        ]));
+        let mut agent2 = make_agent(provider2, Arc::new(ToolRegistry::new()));
+        agent2.chat("x", None, None).unwrap();
+        let last_tool = agent2
+            .messages()
+            .iter()
+            .rfind(|m| m.role == Role::Tool)
+            .unwrap();
+        assert!(
+            last_tool.content.contains("未知工具"),
+            "{}",
+            last_tool.content
+        );
+        assert!(!last_tool.content.contains("尚未加载"));
+    }
+
+    /// `all` 一次加载全部分组；缺参 / 空数组的回执引导查看工具说明
+    #[test]
+    fn agent_load_tools_accepts_all_and_rejects_empty() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(echo_tool("core_tool")));
+        registry.register_with_groups(Box::new(echo_tool("entity_tool")), &[ToolGroup::Entity]);
+        registry.register_with_groups(Box::new(echo_tool("thread_tool")), &[ToolGroup::Thread]);
+
+        let responses = vec![
+            calls_response(vec![tool_call(
+                "a",
+                LOAD_TOOLS_TOOL_NAME,
+                serde_json::json!({}),
+            )]),
+            calls_response(vec![tool_call(
+                "b",
+                LOAD_TOOLS_TOOL_NAME,
+                serde_json::json!({"groups": "all"}),
+            )]),
+            text_response("完成"),
+        ];
+        let provider = Arc::new(CaptureProvider::new(responses));
+        let mut agent = make_agent(provider.clone(), Arc::new(registry));
+        agent.chat("你好", None, None).unwrap();
+
+        let results: Vec<String> = agent
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.content.clone())
+            .collect();
+        assert!(results[0].contains("缺少参数: groups"), "{}", results[0]);
+        assert!(
+            results[1].contains("已加载工具组：entity（entity_tool）；thread（thread_tool）"),
+            "{}",
+            results[1]
+        );
+        let requests = provider.captured.lock().unwrap();
+        assert_eq!(
+            tool_names(&requests[2].tools),
+            vec![
+                LOAD_TOOLS_TOOL_NAME,
+                "core_tool",
+                "entity_tool",
+                "thread_tool"
+            ]
+        );
+    }
+
+    /// 工具加载状态按会话隔离：共享同一注册表的两个 Agent 互不影响
+    #[test]
+    fn tool_group_state_is_isolated_per_session() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(echo_tool("core_tool")));
+        registry.register_with_groups(Box::new(echo_tool("entity_tool")), &[ToolGroup::Entity]);
+        let registry = Arc::new(registry);
+
+        // 会话 A：加载 entity 后结束
+        let provider_a = Arc::new(CaptureProvider::new(vec![
+            calls_response(vec![tool_call(
+                "a1",
+                LOAD_TOOLS_TOOL_NAME,
+                serde_json::json!({"groups": ["entity"]}),
+            )]),
+            text_response("A 完成"),
+        ]));
+        let mut agent_a = make_agent(provider_a.clone(), Arc::clone(&registry));
+        agent_a.chat("加载", None, None).unwrap();
+        assert!(agent_a.tool_groups().unwrap().contains(&ToolGroup::Entity));
+
+        // 会话 B：全新 Agent（同一注册表）——仍是初始状态
+        let provider_b = Arc::new(CaptureProvider::new(vec![text_response("B 完成")]));
+        let mut agent_b = make_agent(provider_b.clone(), Arc::clone(&registry));
+        agent_b.chat("你好", None, None).unwrap();
+        assert_eq!(agent_b.tool_groups(), Some(&[ToolGroup::Core][..]));
+        let requests_b = provider_b.captured.lock().unwrap();
+        assert_eq!(
+            tool_names(&requests_b[0].tools),
+            vec![LOAD_TOOLS_TOOL_NAME, "core_tool"],
+            "会话 B 不应看到会话 A 加载的分组"
+        );
+        // 会话 A 的后续请求仍然带着已加载分组
+        let requests_a = provider_a.captured.lock().unwrap();
+        assert!(tool_names(&requests_a[1].tools).contains(&"entity_tool"));
+    }
+
+    /// 别名跟随目标工具：目标常驻则别名随时可调；目标未加载则同样提示加载
+    #[test]
+    fn agent_resolves_aliases_through_target_exposure() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(echo_tool("read_text")));
+        registry.register_with_groups(Box::new(echo_tool("get_threads")), &[ToolGroup::Thread]);
+        registry.register_alias_mapped("read_fragment_text", "read_text", |args| {
+            serde_json::json!({ "x": format!("fragment:{}", args["id"].as_str().unwrap_or_default()) })
+        });
+        registry.register_alias("get_thread_detail", "get_threads");
+
+        let responses = vec![
+            // 别名（常驻目标）可调；别名（未加载目标）被拦
+            calls_response(vec![
+                tool_call(
+                    "a",
+                    "read_fragment_text",
+                    serde_json::json!({"id": "f_0001"}),
+                ),
+                tool_call(
+                    "b",
+                    "get_thread_detail",
+                    serde_json::json!({"thread_id": "t_001"}),
+                ),
+            ]),
+            text_response("完成"),
+        ];
+        let provider = Arc::new(CaptureProvider::new(responses));
+        let mut agent = make_agent(provider.clone(), Arc::new(registry));
+        agent.chat("读一下", None, None).unwrap();
+
+        let results: Vec<String> = agent
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.content.clone())
+            .collect();
+        assert_eq!(results[0], "read_text:{\"x\":\"fragment:f_0001\"}");
+        assert!(results[1].contains("「thread」分组"), "{}", results[1]);
+    }
+
+    /// 关键词预加载：命中的任务随首条消息带齐分组；追问保留；换任务重置，
+    /// 不会越聊工具越多
+    #[test]
+    fn agent_preloads_groups_by_keywords_and_resets_per_task() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(echo_tool("core_tool")));
+        registry.register_with_groups(Box::new(echo_tool("outline_tool")), &[ToolGroup::Outline]);
+        registry.register_with_groups(Box::new(echo_tool("thread_tool")), &[ToolGroup::Thread]);
+        registry.register_with_groups(Box::new(echo_tool("entity_tool")), &[ToolGroup::Entity]);
+        registry.set_group_keywords(ToolGroup::Outline, &["大纲", "卷结构"]);
+        registry.set_group_keywords(ToolGroup::Thread, &["伏笔", "线索"]);
+        registry.set_group_keywords(ToolGroup::Entity, &["角色"]);
+        assert_eq!(
+            registry.preload_groups_for("帮我设计大纲"),
+            vec![ToolGroup::Outline]
+        );
+        assert_eq!(
+            registry.preload_groups_for("整理伏笔和角色"),
+            vec![ToolGroup::Thread, ToolGroup::Entity]
+        );
+        assert!(registry.preload_groups_for("今天天气不错").is_empty());
+
+        let responses = vec![
+            text_response("好的"),
+            text_response("继续"),
+            text_response("换任务"),
+            text_response("闲聊"),
+        ];
+        let provider = Arc::new(CaptureProvider::new(responses));
+        let mut agent = make_agent(provider.clone(), Arc::new(registry));
+
+        // 新任务：命中的分组随首条消息预加载
+        agent.chat("帮我设计大纲", None, None).unwrap();
+        // 追问（无命中）：沿用上一任务的分组
+        agent.chat("继续", None, None).unwrap();
+        // 换任务：先前加载的分组卸载
+        agent.chat("整理伏笔", None, None).unwrap();
+        // 闲聊（无命中）：仍是上一任务的分组
+        agent.chat("你好呀", None, None).unwrap();
+
+        let requests = provider.captured.lock().unwrap();
+        let names: Vec<Vec<&str>> = requests.iter().map(|r| tool_names(&r.tools)).collect();
+        assert_eq!(
+            names,
+            vec![
+                vec![LOAD_TOOLS_TOOL_NAME, "core_tool", "outline_tool"],
+                vec![LOAD_TOOLS_TOOL_NAME, "core_tool", "outline_tool"],
+                vec![LOAD_TOOLS_TOOL_NAME, "core_tool", "thread_tool"],
+                vec![LOAD_TOOLS_TOOL_NAME, "core_tool", "thread_tool"],
+            ]
+        );
+    }
+
+    /// 上下文预算覆盖完整请求：system prompt、已暴露的工具定义、tool_calls
+    /// 参数、工具结果都计入；加载分组后工具部分的估算随之增加
+    #[test]
+    fn context_budget_covers_tools_system_prompt_and_call_arguments() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(echo_tool("core_tool")));
+        registry.register_with_groups(Box::new(echo_tool("entity_tool")), &[ToolGroup::Entity]);
+        let registry = Arc::new(registry);
+        let provider = Arc::new(CaptureProvider::new(vec![
+            text_response("好"),
+            text_response("好"),
+        ]));
+        let mut agent = Agent::new(
+            "你是写作助手".to_string(),
+            AgentConfig::default(),
+            provider.clone(),
+            Arc::clone(&registry),
+        );
+
+        agent.chat("第一句", None, None).unwrap();
+        let with_core = agent.estimate_context_tokens();
+        let exposed_core = agent.exposed_definitions();
+        let expected_tools: usize = exposed_core
+            .iter()
+            .map(|d| estimate_text_tokens(&serde_json::to_string(d).unwrap()))
+            .sum();
+        // 固定部分：system prompt + 工具定义 + 两条消息（各含 4 的固定开销）
+        let messages_tokens: usize = agent.messages().iter().map(message_tokens).sum();
+        assert_eq!(
+            with_core,
+            estimate_text_tokens("你是写作助手") + expected_tools + messages_tokens
+        );
+        assert!(
+            with_core > messages_tokens,
+            "工具定义与系统提示必须计入预算"
+        );
+
+        // 加载分组：工具定义变多，估算随之增加
+        agent
+            .tool_groups
+            .as_mut()
+            .unwrap()
+            .load([ToolGroup::Entity]);
+        assert!(agent.estimate_context_tokens() > with_core);
+
+        // tool_calls 的参数计入：一轮大参数调用后估算明显上升
+        let big = "字".repeat(3000);
+        let provider2 = Arc::new(CaptureProvider::new(vec![
+            calls_response(vec![tool_call(
+                "c1",
+                "entity_tool",
+                serde_json::json!({"x": big}),
+            )]),
+            text_response("完成"),
+        ]));
+        let mut agent2 = Agent::new(
+            "系统".to_string(),
+            AgentConfig::default(),
+            provider2.clone(),
+            registry,
+        );
+        agent2.chat("开始", None, None).unwrap();
+        let after = agent2.estimate_context_tokens();
+        assert!(
+            after >= 3000 * 3 / 4,
+            "tool_calls 参数（3000 个汉字 ≈ 2250 token）应计入预算: {after}"
+        );
+    }
+
+    /// token 估算对中文不再低估：纯中文按 ≈0.75 token/字，ASCII 按 ≈0.3 token/字符
+    #[test]
+    fn estimate_text_tokens_prices_cjk_and_ascii_separately() {
+        let cjk = estimate_text_tokens(&"字".repeat(1000));
+        assert_eq!(cjk, 750);
+        let ascii = estimate_text_tokens(&"a".repeat(1000));
+        assert_eq!(ascii, 300);
+        // 旧口径「字符数 / 3」对这 1000 个汉字只会给出 333
+        assert!(cjk > 1000 / 3);
+        assert_eq!(estimate_text_tokens(""), 0);
+    }
+
+    /// 只读调用有限并发：结果顺序与发起顺序一致，读不越过前面的写，
+    /// 写保持发起顺序；交互式工具不参与并发
+    #[test]
+    fn parallel_read_only_tools_keep_call_order() {
+        // 执行轨迹
+        static ORDER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        ORDER.lock().unwrap().clear();
+
+        /// 两只读工具的汇合点：都到场才放行，等不到对方则超时失败。
+        /// 若被串行执行，先到的那个永远等不到后者——测试据此判定未并发
+        struct Gate {
+            arrived: std::sync::Mutex<usize>,
+            cv: std::sync::Condvar,
+        }
+        impl Gate {
+            fn new() -> Self {
+                Self {
+                    arrived: std::sync::Mutex::new(0),
+                    cv: std::sync::Condvar::new(),
+                }
+            }
+            fn meet(&self) -> Result<(), String> {
+                let mut arrived = self.arrived.lock().unwrap();
+                *arrived += 1;
+                self.cv.notify_all();
+                let (_arrived, timeout) = self
+                    .cv
+                    .wait_timeout_while(arrived, Duration::from_secs(5), |n| *n < 2)
+                    .unwrap();
+                if timeout.timed_out() {
+                    Err("未与另一只读调用并发执行".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        /// 只读工具：登记轨迹；带汇合点的等待另一只读工具同时在场
+        struct ReadTool {
+            name: &'static str,
+            gate: Option<Arc<Gate>>,
+        }
+        impl Tool for ReadTool {
+            fn definition(&self) -> ToolDef {
+                ToolDef {
+                    name: self.name.into(),
+                    description: "只读".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            fn execute(&self, _: &serde_json::Value) -> Result<String, String> {
+                ORDER.lock().unwrap().push(self.name);
+                if let Some(gate) = &self.gate {
+                    gate.meet()?;
+                }
+                Ok(format!("{} 完成", self.name))
+            }
+        }
+        struct WriteTool(&'static str);
+        impl Tool for WriteTool {
+            fn definition(&self) -> ToolDef {
+                ToolDef {
+                    name: self.0.into(),
+                    description: "写".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            fn execute(&self, _: &serde_json::Value) -> Result<String, String> {
+                ORDER.lock().unwrap().push(self.0);
+                Ok(format!("{} 完成", self.0))
+            }
+        }
+        /// 交互式只读工具（如 ask_user）：必须单独执行
+        struct AskTool;
+        impl Tool for AskTool {
+            fn definition(&self) -> ToolDef {
+                ToolDef {
+                    name: "ask_user".into(),
+                    description: "交互".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            fn execute(&self, _: &serde_json::Value) -> Result<String, String> {
+                ORDER.lock().unwrap().push("ask_user");
+                Ok("回答".into())
+            }
+            fn is_interactive(&self) -> bool {
+                true
+            }
+        }
+
+        let gate = Arc::new(Gate::new());
+        let mut registry = ToolRegistry::new();
+        registry.register_readonly(Box::new(ReadTool {
+            name: "read_a",
+            gate: Some(Arc::clone(&gate)),
+        }));
+        registry.register_readonly(Box::new(ReadTool {
+            name: "read_b",
+            gate: Some(Arc::clone(&gate)),
+        }));
+        registry.register_readonly(Box::new(ReadTool {
+            name: "read_c",
+            gate: None,
+        }));
+        registry.register_readonly(Box::new(AskTool));
+        registry.register(Box::new(WriteTool("write_x")));
+        assert!(registry.is_parallel_safe("read_a"));
+        assert!(!registry.is_parallel_safe("ask_user"));
+        assert!(!registry.is_parallel_safe("write_x"));
+        assert!(!registry.is_parallel_safe("ghost"));
+
+        // 批次：[read_a, read_b]（并发）→ write_x（单独）→ read_c（单独，读到写入后的状态）
+        let responses = vec![
+            calls_response(vec![
+                tool_call("1", "read_a", serde_json::json!({})),
+                tool_call("2", "read_b", serde_json::json!({})),
+                tool_call("3", "write_x", serde_json::json!({})),
+                tool_call("4", "read_c", serde_json::json!({})),
+            ]),
+            text_response("完成"),
+        ];
+        let provider = Arc::new(CaptureProvider::new(responses));
+        let mut agent = make_agent(provider.clone(), Arc::new(registry));
+        agent.chat("批次", None, None).unwrap();
+
+        let order = ORDER.lock().unwrap().clone();
+        assert_eq!(order.len(), 4);
+        // 两个读并发：谁先登记都行，但都在写之前
+        let (first, second) = (order[0], order[1]);
+        assert!(
+            matches!((first, second), ("read_a", "read_b") | ("read_b", "read_a")),
+            "前两个应是并发的一对只读调用: {order:?}"
+        );
+        assert_eq!(
+            &order[2..],
+            &["write_x", "read_c"],
+            "读不越过写，写保持发起顺序"
+        );
+
+        // 结果消息顺序 = 发起顺序
+        let results: Vec<String> = agent
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.content.clone())
+            .collect();
+        assert_eq!(
+            results,
+            vec!["read_a 完成", "read_b 完成", "write_x 完成", "read_c 完成"]
+        );
+        // trace 里 ToolCall / ToolResult 的条数与顺序
+        let calls: Vec<&str> = agent
+            .trace()
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                AgentStep::ToolCall { tool_name, .. } => Some(tool_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, vec!["read_a", "read_b", "write_x", "read_c"]);
+    }
+
+    /// 交互式工具不参与并发：[ask_user, read] 的读不会被提前到 ask_user 旁边并行
+    #[test]
+    fn interactive_tool_runs_alone() {
+        static ORDER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        ORDER.lock().unwrap().clear();
+
+        struct Named(&'static str, bool);
+        impl Tool for Named {
+            fn definition(&self) -> ToolDef {
+                ToolDef {
+                    name: self.0.into(),
+                    description: "测试".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            fn execute(&self, _: &serde_json::Value) -> Result<String, String> {
+                ORDER.lock().unwrap().push(self.0);
+                Ok(self.0.into())
+            }
+            fn is_interactive(&self) -> bool {
+                self.1
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register_readonly(Box::new(Named("ask_user", true)));
+        registry.register_readonly(Box::new(Named("read_b", false)));
+        registry.register_readonly(Box::new(Named("read_c", false)));
+
+        let responses = vec![
+            calls_response(vec![
+                tool_call("1", "ask_user", serde_json::json!({})),
+                tool_call("2", "read_b", serde_json::json!({})),
+                tool_call("3", "read_c", serde_json::json!({})),
+            ]),
+            text_response("完成"),
+        ];
+        let provider = Arc::new(CaptureProvider::new(responses));
+        let mut agent = make_agent(provider.clone(), Arc::new(registry));
+        agent.chat("x", None, None).unwrap();
+
+        // ask_user 先单独执行；其后相邻的两个只读调用并发，谁先登记都行
+        let order = ORDER.lock().unwrap().clone();
+        assert_eq!(order.len(), 3, "{order:?}");
+        assert_eq!(order[0], "ask_user", "{order:?}");
+        let mut rest: Vec<&str> = order[1..].to_vec();
+        rest.sort_unstable();
+        assert_eq!(rest, vec!["read_b", "read_c"], "{order:?}");
+    }
+
+    // —— 可用性检查：串行与并发同一道闸 ——
+
+    /// 计数只读工具：记录自己是否真的被执行
+    fn counting_read_tool(name: &'static str, counter: &'static AtomicUsize) -> impl Tool {
+        struct Counting(&'static str, &'static AtomicUsize);
+        impl Tool for Counting {
+            fn definition(&self) -> ToolDef {
+                ToolDef {
+                    name: self.0.to_string(),
+                    description: "只读".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            fn execute(&self, _: &serde_json::Value) -> Result<String, String> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("{} 完成", self.0))
+            }
+        }
+        Counting(name, counter)
+    }
+
+    /// 并发路径不得绕过可用性检查：未加载分组的只读工具即使出现在并发
+    /// 批次里（它们在注册表层面「可并发」）也不能执行——回执指明分组、
+    /// 计数器不动；同批里已加载的工具照常执行。加载后同一批次才放行。
+    #[test]
+    fn parallel_batch_respects_tool_exposure() {
+        static LAZY_A: AtomicUsize = AtomicUsize::new(0);
+        static LAZY_B: AtomicUsize = AtomicUsize::new(0);
+        static CORE: AtomicUsize = AtomicUsize::new(0);
+
+        let mut registry = ToolRegistry::new();
+        registry.register_readonly(Box::new(counting_read_tool("core_read", &CORE)));
+        registry.register_readonly_with_groups(
+            Box::new(counting_read_tool("lazy_a", &LAZY_A)),
+            &[ToolGroup::Entity],
+        );
+        registry.register_readonly_with_groups(
+            Box::new(counting_read_tool("lazy_b", &LAZY_B)),
+            &[ToolGroup::Entity],
+        );
+
+        let responses = vec![
+            // 混合批次：已加载的读 + 两个未加载的读，都是只读工具
+            calls_response(vec![
+                tool_call("c0", "core_read", serde_json::json!({})),
+                tool_call("c1", "lazy_a", serde_json::json!({})),
+                tool_call("c2", "lazy_b", serde_json::json!({})),
+            ]),
+            // 纯未加载批次（两个都是只读：正是会进并发路径的形态）
+            calls_response(vec![
+                tool_call("c3", "lazy_a", serde_json::json!({})),
+                tool_call("c4", "lazy_b", serde_json::json!({})),
+            ]),
+            // 加载 entity 分组
+            calls_response(vec![tool_call(
+                "c5",
+                LOAD_TOOLS_TOOL_NAME,
+                serde_json::json!({ "groups": ["entity"] }),
+            )]),
+            // 加载后：同一批次放行
+            calls_response(vec![
+                tool_call("c6", "lazy_a", serde_json::json!({})),
+                tool_call("c7", "lazy_b", serde_json::json!({})),
+                tool_call("c8", "core_read", serde_json::json!({})),
+            ]),
+            text_response("完成"),
+        ];
+        let provider = Arc::new(CaptureProvider::new(responses));
+        let mut agent = make_agent(provider.clone(), Arc::new(registry));
+        agent.chat("批次", None, None).unwrap();
+
+        let results: Vec<String> = agent
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.content.clone())
+            .collect();
+        assert_eq!(results.len(), 9, "九次工具调用各有一条结果");
+
+        // 未加载时：回执指明分组，且工具没有被执行
+        for blocked in &results[1..5] {
+            assert!(blocked.contains("「entity」分组"), "{blocked}");
+            assert!(blocked.contains("尚未加载"), "{blocked}");
+        }
+        assert_eq!(
+            LAZY_A.load(Ordering::SeqCst),
+            1,
+            "未加载时 lazy_a 不应执行，加载后执行一次"
+        );
+        assert_eq!(
+            LAZY_B.load(Ordering::SeqCst),
+            1,
+            "未加载时 lazy_b 不应执行，加载后执行一次"
+        );
+        // 已加载的常驻工具两批都执行
+        assert_eq!(CORE.load(Ordering::SeqCst), 2);
+        assert_eq!(results[0], "core_read 完成");
+        assert!(results[5].contains("已加载工具组"), "{}", results[5]);
+        assert_eq!(results[6], "lazy_a 完成");
+        assert_eq!(results[7], "lazy_b 完成");
+        assert_eq!(results[8], "core_read 完成");
+    }
+
+    /// 工具步骤带调用 ID：调用 / 结果 / 失败据此精确配对
+    #[test]
+    fn tool_steps_carry_call_ids() {
+        struct FailTool;
+        impl Tool for FailTool {
+            fn definition(&self) -> ToolDef {
+                ToolDef {
+                    name: "fail_tool".into(),
+                    description: "测试桩".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            fn execute(&self, _: &serde_json::Value) -> Result<String, String> {
+                Err("出错了".into())
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(EchoTool));
+        registry.register(Box::new(FailTool));
+
+        let responses = vec![
+            calls_response(vec![
+                tool_call("call_echo", "echo", serde_json::json!({"message": "a"})),
+                tool_call("call_fail", "fail_tool", serde_json::json!({})),
+                tool_call("call_ghost", "ghost_tool", serde_json::json!({})),
+            ]),
+            text_response("完成"),
+        ];
+        let provider = Arc::new(CaptureProvider::new(responses));
+        let steps: Arc<std::sync::Mutex<Vec<AgentStep>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&steps);
+        let on_step: StepCallback = Arc::new(move |step| sink.lock().unwrap().push(step));
+        let mut agent = make_agent(provider, Arc::new(registry));
+        agent.chat("x", Some(on_step), None).unwrap();
+
+        let steps = steps.lock().unwrap();
+        let ids_of = |want: &dyn Fn(&AgentStep) -> bool| -> Vec<Option<String>> {
+            steps
+                .iter()
+                .filter(|s| want(s))
+                .map(|s| match s {
+                    AgentStep::ToolCall { tool_call_id, .. }
+                    | AgentStep::ToolResult { tool_call_id, .. }
+                    | AgentStep::Error { tool_call_id, .. } => tool_call_id.clone(),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        assert_eq!(
+            ids_of(&|s| matches!(s, AgentStep::ToolCall { .. })),
+            vec![
+                Some("call_echo".into()),
+                Some("call_fail".into()),
+                Some("call_ghost".into())
+            ]
+        );
+        assert_eq!(
+            ids_of(&|s| matches!(s, AgentStep::ToolResult { .. })),
+            vec![Some("call_echo".into())]
+        );
+        // 两次失败各自带自己的调用 ID
+        let failed: Vec<(Option<String>, String)> = steps
+            .iter()
+            .filter_map(|s| match s {
+                AgentStep::Error {
+                    message,
+                    tool_call_id,
+                } => Some((tool_call_id.clone(), message.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert_eq!(failed[0].0.as_deref(), Some("call_fail"));
+        assert!(failed[0].1.contains("执行失败"), "{:?}", failed[0]);
+        assert_eq!(failed[1].0.as_deref(), Some("call_ghost"));
+        assert!(failed[1].1.contains("未知工具"), "{:?}", failed[1]);
+    }
+
+    /// 调用 ID 字段向后兼容：没有该字段的旧记录可反序列化，为空时不出现在
+    /// 序列化结果里
+    #[test]
+    fn tool_call_id_is_backward_compatible_in_serde() {
+        let legacy: AgentStep =
+            serde_json::from_str(r#"{"ToolResult":{"tool_name":"echo","content":"ok"}}"#).unwrap();
+        assert!(matches!(
+            legacy,
+            AgentStep::ToolResult {
+                tool_call_id: None,
+                ..
+            }
+        ));
+        let session_error: AgentStep =
+            serde_json::from_str(r#"{"Error":{"message":"用户取消了执行"}}"#).unwrap();
+        let json = serde_json::to_string(&session_error).unwrap();
+        assert!(!json.contains("tool_call_id"), "{json}");
+    }
+
+    // —— 上下文压缩的净节省 ——
+
+    /// tokens_saved 是压缩前后完整请求估算之差：在全部状态变更完成后实测，
+    /// 自动扣掉摘要本身（及其分隔标记）占用的 token
+    #[test]
+    fn compaction_tokens_saved_is_measured_after_all_changes() {
+        let big = "字".repeat(6000);
+        let responses = vec![
+            calls_response(vec![tool_call(
+                "t1",
+                "echo",
+                serde_json::json!({"message": "一"}),
+            )]),
+            calls_response(vec![tool_call(
+                "t2",
+                "echo",
+                serde_json::json!({"message": big}),
+            )]),
+            // 第 3 次 generate 是压缩请求（summarize_transcript）
+            text_response("做了两件事"),
+            text_response("完成"),
+        ];
+        let provider = Arc::new(CaptureProvider::new(responses)) as Arc<dyn AiProvider>;
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(EchoTool));
+        let mut agent = Agent::new(
+            "系统提示".to_string(),
+            AgentConfig {
+                keep_recent_turns: 0,
+                max_context_tokens: 3000,
+                ..AgentConfig::default()
+            },
+            provider,
+            Arc::new(registry),
+        );
+
+        // 预演一遍拿到被压缩消息的 token：同样的响应序列再跑一个 Agent，
+        // 在压缩发生前记下两条消息（assistant(tool_calls) + tool）的估算
+        let removed_tokens = {
+            let provider = Arc::new(CaptureProvider::new(vec![
+                calls_response(vec![tool_call(
+                    "t1",
+                    "echo",
+                    serde_json::json!({"message": "一"}),
+                )]),
+                text_response("停"),
+            ])) as Arc<dyn AiProvider>;
+            let mut registry = ToolRegistry::new();
+            registry.register(Box::new(EchoTool));
+            let mut probe = Agent::new(
+                "系统提示".to_string(),
+                AgentConfig::default(),
+                provider,
+                Arc::new(registry),
+            );
+            probe.chat("开始", None, None).unwrap();
+            // [user, assistant(tool_calls), tool, assistant]
+            message_tokens(&probe.messages()[1]) + message_tokens(&probe.messages()[2])
+        };
+
+        let steps: Arc<std::sync::Mutex<Vec<AgentStep>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&steps);
+        let on_step: StepCallback = Arc::new(move |step| sink.lock().unwrap().push(step));
+        agent.chat("开始", Some(on_step), None).unwrap();
+
+        let steps = steps.lock().unwrap();
+        let (summary, tokens_saved) = steps
+            .iter()
+            .find_map(|s| match s {
+                AgentStep::ContextCompacted {
+                    summary,
+                    tokens_saved,
+                } => Some((summary.clone(), *tokens_saved)),
+                _ => None,
+            })
+            .expect("应发生一次压缩");
+        assert_eq!(summary, "做了两件事");
+        let scratchpad_text = format!("已完成的事项：\n- {summary}");
+        let expected = removed_tokens
+            - (estimate_text_tokens(&scratchpad_text) + estimate_text_tokens(MEMORY_SEPARATOR));
+        assert_eq!(tokens_saved, expected, "净节省应扣除摘要及其分隔标记的占用");
+        assert!(
+            tokens_saved < removed_tokens,
+            "摘要本身有占用，净节省必须小于被移除的消息"
+        );
+        // 压缩后只剩：首条用户消息 + 最近一轮（assistant(tool_calls) + tool）+ 最终回复
+        assert_eq!(agent.messages().len(), 4);
+    }
+
+    /// 兼容工具：保留独立执行体、按旧名照常调用，但不进任何列表；
+    /// 分组与暴露跟随正式工具，不参与并发
+    #[test]
+    fn legacy_tool_is_callable_but_hidden_and_follows_canonical() {
+        static LEGACY_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+        struct Legacy;
+        impl Tool for Legacy {
+            fn definition(&self) -> ToolDef {
+                ToolDef {
+                    name: "old_save".into(),
+                    description: "旧入口".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            fn execute(&self, _: &serde_json::Value) -> Result<String, String> {
+                LEGACY_RUNS.fetch_add(1, Ordering::SeqCst);
+                Ok("旧入口自己的校验与执行".into())
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry
+            .register_readonly_with_groups(Box::new(echo_tool("core_tool")), &[ToolGroup::Core]);
+        registry.register_with_groups(Box::new(echo_tool("new_update")), &[ToolGroup::Structure]);
+        let before = registry.len();
+
+        registry.register_legacy(Box::new(Legacy), false, "new_update");
+
+        // 不进任何列表，不计入正式工具数量
+        assert_eq!(registry.len(), before);
+        assert_eq!(
+            tool_names(&registry.definitions()),
+            vec!["core_tool", "new_update"]
+        );
+        assert_eq!(
+            registry.definition_chars(),
+            registry.listed().map(|t| t.def_chars).sum::<usize>()
+        );
+        assert!(!registry
+            .group_catalog()
+            .iter()
+            .any(|(_, n)| n.contains(&"old_save")));
+        assert!(!registry.read_only_names().contains(&"old_save"));
+        assert!(
+            !registry.has_undeclared_groups(),
+            "兼容工具跟随正式工具的分组，不算未声明"
+        );
+        assert_eq!(registry.alias_names(), vec!["old_save"]);
+        assert_eq!(registry.alias_target("old_save"), Some("new_update"));
+        assert_eq!(
+            registry.alias_target("new_update"),
+            None,
+            "正式工具不是兼容入口"
+        );
+
+        // 分组与暴露跟随正式工具；读写分类用注册点的声明；不参与并发
+        assert_eq!(registry.groups_of("old_save"), &[ToolGroup::Structure]);
+        assert!(!registry.is_exposed("old_save", &[ToolGroup::Core]));
+        assert!(registry.is_exposed("old_save", &[ToolGroup::Core, ToolGroup::Structure]));
+        assert!(!registry.is_read_only("old_save"));
+        assert!(!registry.is_parallel_safe("old_save"));
+
+        // 按旧名照常调用，走的是它自己的执行体
+        assert_eq!(
+            registry
+                .execute("old_save", &serde_json::json!({}))
+                .unwrap()
+                .unwrap(),
+            "旧入口自己的校验与执行"
+        );
+        assert_eq!(LEGACY_RUNS.load(Ordering::SeqCst), 1);
+
+        // 包装（项目闸门）同样覆盖兼容工具
+        let wrapped = registry.map_tools(|t, read_only| {
+            struct Gated(Box<dyn Tool>, bool);
+            impl Tool for Gated {
+                fn definition(&self) -> ToolDef {
+                    self.0.definition()
+                }
+                fn execute(&self, args: &serde_json::Value) -> Result<String, String> {
+                    self.0
+                        .execute(args)
+                        .map(|out| format!("[gated read={}] {out}", self.1))
+                }
+            }
+            Box::new(Gated(t, read_only))
+        });
+        assert!(wrapped
+            .execute("old_save", &serde_json::json!({}))
+            .unwrap()
+            .unwrap()
+            .starts_with("[gated read=false] "));
+        assert_eq!(wrapped.groups_of("old_save"), &[ToolGroup::Structure]);
     }
 }

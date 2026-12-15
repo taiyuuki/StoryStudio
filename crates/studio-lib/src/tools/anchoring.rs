@@ -17,7 +17,7 @@ use story_ai_runtime::provider::{AiProvider, GenerateRequest, Message};
 use story_ai_runtime::{Tool, ToolDef};
 use story_project_format::{EntityFile, FragmentFile, ProjectPaths, StructureFile};
 
-use super::{get_str, get_str_opt, get_u32_opt, object_schema, ToolContext};
+use super::{get_str, get_str_opt, get_u32_opt, object_schema, Prop, ToolContext};
 
 /// 名册上限：超出的实体不参与本次锚定
 const ROSTER_CAP: usize = 40;
@@ -762,12 +762,9 @@ pub fn anchor_fragment_merge(
 
 /// 未锚定指代的处置引导（写入回执与后台送达回执共用；一次回执只出现一遍）
 const UNRESOLVED_GUIDANCE: &str =
-    "处置方式：resolve_unresolved_ref 建档（匿名指代可用占位名如「九一真凶」）、\
-     归拢到已有实体或忽略；已处置的后续不再提示。\
-     多条指代若指向同一实体，可在一次调用中用 refs 批量处置。\n\
-     💡 若是已稳定出场、真名未揭的代称角色（如「刻印匠」），更优路径是\
-     create_entity(kind=character) 传 placeholder 建档（正文继续用代称），\
-     真名揭露当章调 reveal_character_name 切换。";
+    "处置：resolve_unresolved_ref（create 建档 / merge 归拢 / ignore 忽略，同实体的多条指代用 refs 批量），\
+     已处置的后续不再提示。真名未揭的稳定代称角色用 create_entity 传 placeholder 建档，\
+     揭露当章调 reveal_character_name。";
 
 /// 把锚定结果格式化为回执片段（无内容返回空串）
 /// 待审指代积压预警阈值：全书 pending 条数达到该值时，回执升级为指令式提醒。
@@ -1075,32 +1072,14 @@ impl Tool for ListUnresolvedRefsTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "list_unresolved_refs".into(),
-            description: "列出未锚定指代台账：待处置的名册外指代（如\"摆的人\"\"写的人\"），\
-            以及已忽略/已归拢的处置记录。回执尾部附**建议分组**：按 hint 线索把疑似\
-            同一对象的多种称呼聚类（点名已有实体的归拢组 / 共享名册外线索的建档组 /\
-            仅对话提及的忽略组 / 同称呼跨片段组），同组可用 resolve_unresolved_ref \
-            的 refs 一次批量处置。台账随篇幅累积，中后期建议用 chapter_id /\
-            volume 过滤只看相关范围；一次性龙套（背景人物泛指）可批量 ignore。"
+            description: "列出未锚定指代台账：待处置的名册外指代，以及已忽略/已归拢的处置记录。\
+            回执尾部附建议分组（按线索把疑似同一对象的多种称呼聚类），同组可用 resolve_unresolved_ref\
+            的 refs 一次批量处置。台账随篇幅累积，中后期用 chapter_id / volume 过滤只看相关范围。"
                 .into(),
             parameters: object_schema(vec![
-                (
-                    "fragment_id",
-                    "string",
-                    "片段 ID（只看该片段的指代）",
-                    false,
-                ),
-                (
-                    "chapter_id",
-                    "string",
-                    "只看该章节的指代（结构树章节 ID，如 ch_01）",
-                    false,
-                ),
-                (
-                    "volume",
-                    "integer",
-                    "只看该卷的指代（卷号，对应 get_chapter_outline 的 volume_order）",
-                    false,
-                ),
+                ("fragment_id", "string", "只看该片段的指代", false),
+                ("chapter_id", "string", "只看该章节的指代（章节 ID，如 ch_01）", false),
+                ("volume", "integer", "只看该卷的指代（卷号，对应 get_chapter_outline 的 volume_order）", false),
             ]),
         }
     }
@@ -1327,47 +1306,36 @@ impl Tool for ResolveUnresolvedRefTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "resolve_unresolved_ref".into(),
-            description: "处置未锚定指代（先可用 list_unresolved_refs 查看待处置清单）：\
-            action=create 为其新建档案（匿名指代用占位名，如悬疑里的凶手指代\
-            \"摆的人/写的人\"可建档为「九一真凶」，真名揭晓后 merge_entities 合并）；\
-            action=merge 归拢到已有实体（需 target_entity_id）；\
-            action=ignore 忽略，后续锚定不再提示；\
-            action=delete 从台账删除记录——仅清台账（不撤销已补的锚点），\
-            正文仍含该 quote 时下次锚定会重新出现，适合清理误报/垃圾记录。\
-            建档/归拢会自动为所在片段补锚点。\
-            create 角色时可同时传入 gender/occupation/appearance/background/personality/habits\
-            一步建全档案，无需再 update_entity。\
-            多条指代指向同一实体时（如同一凶手的多个代称），用 refs 一次批量处置，\
-            create 只建一个档案。".into(),
+            description: "处置未锚定指代（先 list_unresolved_refs 看清单与建议分组）。create 新建档案（匿名指代用占位名，\
+            如「九一真凶」，真名揭晓后 merge_entities 合并）；merge 归拢到已有实体（需 target_entity_id）；\
+            ignore 忽略，后续不再提示；delete 仅删台账记录（不撤销已补锚点，正文仍含该指代时会重新出现，\
+            用于清理误报）。建档/归拢会自动为所在片段补锚点。多条指代指向同一实体时用 refs 一次批量处置，\
+            create 只建一个档案。"
+                .into(),
             parameters: object_schema(vec![
-                ("fragment_id", "string", "指代所在片段 ID（单条处置时必填）", false),
-                ("quote", "string", "指代原文（台账中的 quote，需完全一致；单条处置时必填）", false),
-                (
+                ("fragment_id", "string", "指代所在片段 ID（单条处置时必填）", false).into(),
+                ("quote", "string", "指代原文（台账中的 quote；单条处置时必填）", false).into(),
+                Prop::object_array(
                     "refs",
-                    "object-array",
-                    "批量处置：数组，每项为原生 JSON 对象 {\"fragment_id\": \"...\", \"quote\": \"...\"}（可跨片段）。与 fragment_id/quote 二选一",
+                    "批量处置（与 fragment_id/quote 二选一）：对象数组，每项含 fragment_id / quote（可跨片段）",
                     false,
+                    &[("fragment_id", "string", "", true), ("quote", "string", "", true)],
                 ),
-                ("action", "string", "处置动作：create | merge | ignore | delete", true),
-                (
-                    "target_entity_id",
-                    "string",
-                    "merge 时归拢到的实体 ID",
-                    false,
-                ),
-                ("name", "string", "create 时新档案的名称（可用占位名）", false),
-                (
+                Prop::enumerated("action", &["create", "merge", "ignore", "delete"], "处置动作", true),
+                ("target_entity_id", "string", "merge 时归拢到的实体 ID", false).into(),
+                ("name", "string", "create 时新档案的名称（可用占位名）", false).into(),
+                Prop::enumerated(
                     "kind",
-                    "string",
-                    "create 时的实体类型：characters（默认）/ locations / items / organizations",
+                    &["characters", "locations", "items", "organizations"],
+                    "create 时的实体类型（默认 characters）",
                     false,
                 ),
-                ("gender", "string", "create 角色时的性别", false),
-                ("occupation", "string", "create 角色时的职业", false),
-                ("appearance", "string", "create 角色时的外貌（多行自由文本）", false),
-                ("background", "string", "create 角色时的背景（多行自由文本）", false),
-                ("personality", "string", "create 角色时的性格（多行自由文本）", false),
-                ("habits", "string", "create 角色时的习性：口头禅、小动作等（多行自由文本）", false),
+                ("gender", "string", "（create 角色）性别", false).into(),
+                ("occupation", "string", "（create 角色）职业", false).into(),
+                ("appearance", "string", "（create 角色）外貌", false).into(),
+                ("background", "string", "（create 角色）背景", false).into(),
+                ("personality", "string", "（create 角色）性格", false).into(),
+                ("habits", "string", "（create 角色）习性：口头禅、小动作等", false).into(),
             ]),
         }
     }
@@ -2456,7 +2424,7 @@ status = "ignored"
         assert!(note.contains(&fid), "{note}");
         assert!(note.contains("c_0001"), "{note}");
         assert!(note.contains("灰袍女人"), "{note}");
-        assert!(note.contains("处置方式"), "{note}");
+        assert!(note.contains("处置："), "{note}");
 
         // 送达一次即清空
         let drained = take_anchor_delivery_note(ctx.anchor_delivery());

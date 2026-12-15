@@ -1394,6 +1394,9 @@ pub struct AgentEventDto {
     /// 主文本（AI 增量 / 问题 / 思考 / 错误 / 摘要）
     pub text: String,
     pub tool: Option<String>,
+    /// 工具调用的 ID：toolCall / toolResult / 工具失败的 error 事件都带同一个值，
+    /// 前端据此把调用与结果精确配对（同一轮可能有多个同名工具并发执行）
+    pub tool_call_id: Option<String>,
     /// 工具参数 / 工具结果 / 计划明细
     pub detail: Option<String>,
     /// ask 的预设选项
@@ -1409,6 +1412,7 @@ impl From<&story_ai_runtime::AgentStep> for AgentEventDto {
             kind: String::new(),
             text: String::new(),
             tool: None,
+            tool_call_id: None,
             detail: None,
             options: vec![],
             prompt_id: None,
@@ -1428,21 +1432,32 @@ impl From<&story_ai_runtime::AgentStep> for AgentEventDto {
             S::ToolCall {
                 tool_name,
                 arguments,
+                tool_call_id,
             } => AgentEventDto {
                 kind: "toolCall".into(),
                 tool: Some(tool_name.clone()),
+                tool_call_id: tool_call_id.clone(),
                 detail: Some(arguments.to_string()),
                 ..base()
             },
-            S::ToolResult { tool_name, content } => AgentEventDto {
+            S::ToolResult {
+                tool_name,
+                content,
+                tool_call_id,
+            } => AgentEventDto {
                 kind: "toolResult".into(),
                 tool: Some(tool_name.clone()),
+                tool_call_id: tool_call_id.clone(),
                 detail: Some(content.clone()),
                 ..base()
             },
-            S::Error { message } => AgentEventDto {
+            S::Error {
+                message,
+                tool_call_id,
+            } => AgentEventDto {
                 kind: "error".into(),
                 text: message.clone(),
+                tool_call_id: tool_call_id.clone(),
                 ..base()
             },
             S::Planning { plan } => AgentEventDto {

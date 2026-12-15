@@ -4,15 +4,22 @@
 //! （脉络/前情/角色状态/线索认知/场景上下文），多轮往返既慢又容易漏。
 //! 本工具一次调用聚齐这些维度：所有数据源共享 ToolContext 的增量解析
 //! 缓存，底层读取近乎零成本；各 section 均有限量，输出保持"一屏可读"。
+//!
+//! 两种粒度：`mode=full` 完整动笔准备（按场景或章节）；`mode=brief` 只取
+//! 目标场景的核心上下文（承接原 get_scene_context 的职责）。
 
 use story_ai_runtime::{Tool, ToolDef};
 use story_ir::StableId;
 use story_project_format::chapters_file::ChapterOutlineDef;
 use story_project_format::{AssertionsFile, ChaptersFile};
 
-use super::entities::{render_outline_entry, render_thread_briefs};
+use super::entities::{
+    collect_chapter_characters, collect_chapter_outline_brief, collect_chapter_threads_brief,
+    render_outline_entry, render_thread_briefs,
+};
+use super::knowledge::scene_full_text;
 use super::query::frontier_scene_with_pov;
-use super::{format_brief, get_str_opt, object_schema, ToolContext};
+use super::{format_brief, get_str_opt, object_schema, Prop, ToolContext};
 
 /// 角色状态断言：每人最多带几条（全量可调 get_character_state）
 const ASSERTION_CAP_PER_CHAR: usize = 6;
@@ -20,6 +27,11 @@ const ASSERTION_CAP_PER_CHAR: usize = 6;
 const ASSERTION_CHAR_CAP: usize = 6;
 /// 前情回顾：目标之前最近几个已写场景
 const RECAP_SCENE_COUNT: usize = 3;
+/// include_text 的回执体积上限：上下文 + 正文超过它就不附带正文。
+///
+/// 工具回执在 Agent 层还有一道长度闸（截断尾部）：真把闸触发，被截掉的是
+/// 排在最后的正文乃至更后面的内容——不如在这里就改判为「不附带 + 指路」。
+const INCLUDE_TEXT_BUDGET: usize = 18_000;
 
 pub struct PrepareWritingTool {
     ctx: ToolContext,
@@ -97,19 +109,13 @@ impl Tool for PrepareWritingTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "prepare_writing".into(),
-            description: "动笔前的一站式上下文聚合：一次调用返回本章脉络（目标/节拍/钩子/状态）、\
-            上章钩子承接提示（本章开头未落笔时带出上一章的章末钩子，防连载遗忘伏笔张力）、\
-            前情回顾（目标之前最近几个已写场景）、本章线索认知快照（各观察者最新认知）、\
-            伏笔沉寂预警（主线已埋未收且超过阈值章数无动静的线索）、\
-            涉及角色速查（场景级聚焦：本幕在场上/本章待命两档，含外貌/习惯/个性与真名遮蔽）、\
-            角色当前状态断言、题材提示与写作要点。\
-            续写已有场景传 scene_id；写新章节传 chapter（脉络序号，1-based）；\
-            两者都省略时默认取写作最前沿场景。\
-            chapter/scene 的选择与量级以用户本次指令为准（说写一章就只准备该章），\
-            勿自行扩大写作范围。\
-            替代动笔前依次调用 get_chapter_outline / get_story_recap / get_character_state /\
-            get_scene_context 的多次往返；需要更深的单一维度（完整前情、完整时间线、\
-            题材专项指导）再补对应查询。"
+            description: "动笔前的一站式上下文聚合。mode=full（默认）：本章脉络（目标/节拍/钩子/状态）、\
+            上章钩子承接、前情回顾（目标之前最近几个已写场景）、本章线索认知快照、伏笔沉寂预警、\
+            涉及角色速查（含外貌/习惯/个性，真名未揭露的角色只给代称）、角色状态断言、故事时间与全书设定基准。\
+            mode=brief：只取目标场景的核心上下文（POV、氛围、故事时间、本章脉络与线索、涉及角色、片段预览）。\
+            续写已有场景传 scene_id；写新章节传 chapter（脉络序号）；都省略时取写作最前沿场景。\
+            include_text=true 附带目标场景全文（续写或修改已有场景时用，省一次 read_text；仅 scene_id 有效）。\
+            chapter/scene 的选择与量级以用户本次指令为准（说写一章就只准备该章），勿自行扩大写作范围。"
                 .into(),
             parameters: object_schema(vec![
                 (
@@ -117,13 +123,25 @@ impl Tool for PrepareWritingTool {
                     "string",
                     "要续写的场景 ID（如 sc_0003）；与 chapter 二选一",
                     false,
-                ),
+                ).into(),
                 (
                     "chapter",
                     "integer",
                     "要动笔的章节脉络序号（1-based，与 get_chapter_outline 展示一致）；与 scene_id 二选一",
                     false,
+                ).into(),
+                Prop::enumerated(
+                    "mode",
+                    &["full", "brief"],
+                    "full=完整动笔准备（默认）；brief=场景核心上下文（需 scene_id）",
+                    false,
                 ),
+                (
+                    "include_text",
+                    "boolean",
+                    "是否附带目标场景全文。默认 false；仅 scene_id 目标有效",
+                    false,
+                ).into(),
             ]),
         }
     }
@@ -166,6 +184,23 @@ impl Tool for PrepareWritingTool {
                 })?;
                 (Some(scene.id.as_str().to_string()), None)
             };
+
+        // —— brief 模式：只取目标场景的核心上下文 ——
+        let brief = match get_str_opt(arguments, "mode").as_deref() {
+            None | Some("full") => false,
+            Some("brief") => true,
+            Some(other) => return Err(format!("mode 需为 full / brief，收到: {other}")),
+        };
+        if brief {
+            let sid_str = scene_id.as_deref().ok_or_else(|| {
+                "mode=brief 需要指定 scene_id（按章节准备请用 mode=full）".to_string()
+            })?;
+            return render_scene_brief(&self.ctx, sid_str);
+        }
+        let include_text = arguments
+            .get("include_text")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         // —— 脉络条目定位：场景 → 绑定章节 ID → 脉络；或直接按序号 ——
         let chapters_file: ChaptersFile =
@@ -229,6 +264,14 @@ impl Tool for PrepareWritingTool {
                 scene.title.as_deref().unwrap_or("无标题"),
                 pov_label.unwrap_or_default()
             ));
+            // 场景自带的氛围与故事时间（brief 模式同样给出）
+            if let Some(mood) = scene.mood.as_deref().filter(|m| !m.trim().is_empty()) {
+                out.push_str(&format!("  氛围: {mood}\n"));
+            }
+            let time_label = story_time_label(scene);
+            if !time_label.is_empty() {
+                out.push_str(&format!("  故事时间: {time_label}\n"));
+            }
         }
 
         // —— 0. 待处置指代清账提示 ——
@@ -558,16 +601,209 @@ impl Tool for PrepareWritingTool {
             }
         }
 
-        // —— 尾注：与 get_scene_context 相同的动笔前文风提醒 ——
+        // —— 场景已有正文：默认列片段预览，include_text 时附全文 ——
+        if let Some(sid_str) = &scene_id {
+            push_scene_text(&self.ctx, &mut out, document, sid_str, include_text);
+        }
+
+        // —— 尾注：只留与本回执直接相关的流程提醒（通用文风准则在系统提示词里，
+        //      不在工具回执中重复）——
         out.push_str(
-            "\n[写作要点] 白描为主，少修辞，少破折号/省略号；情绪靠动作对话暗示，\
-不滥写生理反应；在场角色都要按各自性格行事，台词对照上方速查的\
-习惯/个性（句长、语气、口癖因人而异，遮住名字能认出谁在说话）；\
-对话要承载功能；留一个未完成的张力；锁定 POV 视角，只写其五感所及；\
-章末设翻页钩子。写完正文后状态会自动推进（planned→writing），\
-整章场景齐稿后再用 update_chapter_outline 标记 completed。",
+            "\n[流程提示] 写入正文后本章脉络状态自动推进（planned→writing）；\
+            整章场景齐稿后用 update_chapter_outline 标记 completed。",
         );
         Ok(out)
+    }
+}
+
+/// mode=brief：目标场景的核心上下文（承接原 get_scene_context）。
+///
+/// 与 full 模式的区别：不聚合前情回顾 / 伏笔预警 / 角色状态断言 / 全书设定，
+/// 只给「这一场戏」的设计意图——一屏对齐后即可动笔或改稿。
+pub(super) fn render_scene_brief(ctx: &ToolContext, scene_id: &str) -> Result<String, String> {
+    let parse_output = ctx.parse()?;
+    let sid = StableId::new_unchecked(scene_id);
+    let scene = parse_output
+        .ir
+        .document
+        .get_scene(&sid)
+        .ok_or_else(|| format!("场景 '{scene_id}' 不存在"))?;
+
+    // 所属章节：同时拿到 title 与 chapter_id（后者用于匹配章节脉络）
+    let chapter_info = parse_output
+        .ir
+        .document
+        .chapter_of_scene(&sid)
+        .and_then(|ch_id| {
+            parse_output
+                .ir
+                .document
+                .get_chapter(ch_id)
+                .map(|ch| (ch_id.as_str().to_string(), ch.title.clone()))
+        });
+
+    let mut fragments = Vec::new();
+    for fid in parse_output.ir.document.fragments_of_scene(&sid) {
+        if let Some(frag) = parse_output.ir.document.get_fragment(fid) {
+            fragments.push(format!("  {}: \"{}\"", fid, format_brief(&frag.text, 100)));
+        }
+    }
+
+    let pov_id = scene.pov.as_ref();
+    let pov_name = pov_id.and_then(|id| {
+        parse_output
+            .ir
+            .semantic
+            .get(id)
+            .map(|n| n.display_name().to_string())
+    });
+
+    let pov_id_str = pov_id.map(|s| s.as_str());
+    // 本场景片段的锚点实体：在场角色并入速查清单（预设名单之外的也带上）
+    let scene_anchor_ids: Vec<String> = parse_output
+        .ir
+        .document
+        .fragments_of_scene(&sid)
+        .iter()
+        .filter_map(|fid| parse_output.ir.document.get_fragment(fid))
+        .flat_map(|frag| frag.anchors.iter().map(|a| a.entity.as_str().to_string()))
+        .collect();
+    let characters_block = chapter_info.as_ref().and_then(|(ch_id_str, _)| {
+        collect_chapter_characters(
+            ctx,
+            ch_id_str,
+            pov_id_str,
+            &scene_anchor_ids,
+            &parse_output.ir.semantic,
+        )
+    });
+
+    let pov_display = match (pov_name.as_deref(), pov_id_str) {
+        (Some(name), Some(id)) => format!("{name}（{id}）"),
+        (Some(name), None) => name.to_string(),
+        (None, Some(id)) => format!("（{id} 未在档案中）"),
+        (None, None) => "未设置".to_string(),
+    };
+
+    let mut result = format!(
+        "场景 {scene_id}:\n  标题: {}\n  所属章节: {}\n  POV: {}\n  氛围: {}\n  片段数: {}\n",
+        scene.title.as_deref().unwrap_or("无"),
+        chapter_info
+            .as_ref()
+            .map(|(_, t)| t.as_str())
+            .unwrap_or("未知"),
+        pov_display,
+        scene.mood.as_deref().unwrap_or("未设置"),
+        fragments.len(),
+    );
+    let time_label = story_time_label(scene);
+    if !time_label.is_empty() {
+        result.push_str(&format!("  故事时间: {time_label}\n"));
+    }
+    // 本章脉络（goal/beats/hook）：动笔时刻直接对照，无需切回脉络面板
+    let outline_brief = chapter_info
+        .as_ref()
+        .and_then(|(ch_id_str, _)| collect_chapter_outline_brief(ctx, ch_id_str));
+    if let Some(brief) = &outline_brief {
+        result.push_str("  本章脉络:\n");
+        result.push_str(brief);
+    }
+    // 本章线索认知快照：各观察者最新认知，动笔时直接拿捏该透露多少
+    let threads_brief = chapter_info
+        .as_ref()
+        .and_then(|(ch_id_str, _)| collect_chapter_threads_brief(ctx, ch_id_str));
+    if let Some(brief) = &threads_brief {
+        result.push_str("  本章线索:\n");
+        result.push_str(brief);
+    }
+    if let Some(block) = characters_block {
+        result.push_str("  本章涉及角色:\n");
+        result.push_str(&block);
+    }
+    if !fragments.is_empty() {
+        result.push_str("\n片段:\n");
+        result.push_str(&fragments.join("\n"));
+    }
+    Ok(result)
+}
+
+/// 场景的故事时间标签：数值锚（年-月-日）/ 历法标签，加上与上一场景的间隔。
+/// 未设置时返回空串。
+fn story_time_label(scene: &story_ir::SceneNode) -> String {
+    let mut label = String::new();
+    if let Some(cal) = &scene.story_time {
+        label = cal.year.to_string();
+        if let Some(m) = cal.month {
+            label.push_str(&format!("-{m:02}"));
+            if let Some(d) = cal.day {
+                label.push_str(&format!("-{d:02}"));
+            }
+        }
+    }
+    if let Some(anchor) = &scene.story_time_anchor {
+        if !label.is_empty() {
+            label.push('，');
+        }
+        label.push_str(anchor);
+    }
+    if let Some(gap) = &scene.story_time_gap {
+        if !label.is_empty() {
+            label.push('，');
+        }
+        label.push_str(&format!("距上一场景 {gap}"));
+    }
+    label
+}
+
+/// full 模式的「已有正文」区块：默认列片段预览，`include_text` 时附全文。
+///
+/// 全文与前面的上下文合计超过 [`INCLUDE_TEXT_BUDGET`] 时不附全文，退回预览
+/// 并指路 read_text。
+fn push_scene_text(
+    ctx: &ToolContext,
+    out: &mut String,
+    document: &story_ir::DocumentGraph,
+    scene_id: &str,
+    include_text: bool,
+) {
+    let sid = StableId::new_unchecked(scene_id);
+    let fragment_ids = document.fragments_of_scene(&sid);
+    if fragment_ids.is_empty() {
+        return;
+    }
+
+    let mut full_text_included = false;
+    if include_text {
+        match scene_full_text(ctx, scene_id) {
+            Ok(text) => {
+                if out.chars().count() + text.chars().count() <= INCLUDE_TEXT_BUDGET {
+                    out.push_str("\n场景正文:\n");
+                    out.push_str(&text);
+                    out.push('\n');
+                    full_text_included = true;
+                } else {
+                    out.push_str(&format!(
+                        "\n⚠️ 场景正文约 {} 字，连同上下文超出单次回执上限，未附带全文：\
+                         请用 read_text(scope=scene) 阅读。\n",
+                        text.chars().count()
+                    ));
+                }
+            }
+            Err(e) => out.push_str(&format!("\n（场景正文读取失败：{e}）\n")),
+        }
+    }
+    if full_text_included {
+        return;
+    }
+
+    out.push_str(&format!(
+        "\n已有片段（{} 个，开头预览）:\n",
+        fragment_ids.len()
+    ));
+    for fid in fragment_ids {
+        if let Some(frag) = document.get_fragment(fid) {
+            out.push_str(&format!("  {fid}: \"{}\"\n", format_brief(&frag.text, 100)));
+        }
     }
 }
 
@@ -892,8 +1128,10 @@ object = "临安城码头"
         assert!(out.contains("[POV]"), "{out}");
         // 角色当前状态断言
         assert!(out.contains("位置=临安城码头"), "{out}");
-        // 尾注写作要点
-        assert!(out.contains("[写作要点]"), "{out}");
+        // 尾注流程提醒
+        assert!(out.contains("[流程提示]"), "{out}");
+        // 通用文风准则只在系统提示词里，工具回执不再重复
+        assert!(!out.contains("写作要点"), "{out}");
     }
 
     #[test]
@@ -1212,5 +1450,81 @@ planted_at = "sc_01_1"
         assert!(out.contains("已沉寂 11 章"), "{out}");
         assert!(!out.contains("已沉寂 33 章"), "{out}");
         assert!(!out.contains("第 34 章"), "{out}");
+    }
+
+    /// brief 模式只针对场景：按章节准备时没有「这一场戏」的核心上下文
+    #[test]
+    fn prepare_brief_mode_requires_scene() {
+        let tmp = setup();
+        write_fixture(tmp.path());
+        let tool = PrepareWritingTool::new(ToolContext::new(tmp.path().to_path_buf()));
+
+        let err = tool
+            .execute(&serde_json::json!({ "chapter": 2, "mode": "brief" }))
+            .unwrap_err();
+        assert!(err.contains("mode=brief"), "{err}");
+        let err = tool
+            .execute(&serde_json::json!({ "scene_id": "sc_02_01", "mode": "outline" }))
+            .unwrap_err();
+        assert!(err.contains("mode"), "{err}");
+    }
+
+    /// full 模式：场景已有片段时默认只列开头预览，不带全文
+    #[test]
+    fn prepare_full_mode_lists_fragment_previews() {
+        let tmp = setup();
+        write_fixture(tmp.path());
+        let tool = PrepareWritingTool::new(ToolContext::new(tmp.path().to_path_buf()));
+        let out = tool
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+            .unwrap();
+        assert!(out.contains("已有片段（1 个，开头预览）"), "{out}");
+        assert!(out.contains("f_0001"), "{out}");
+        assert!(!out.contains("场景正文:"), "默认不附带全文: {out}");
+        // 场景自带的氛围/故事时间行（brief 模式同样给出）在未设置时不出现
+        assert!(!out.contains("  氛围: "), "{out}");
+    }
+
+    /// include_text=true：附带场景全文（省一次 read_text），不再列预览
+    #[test]
+    fn prepare_full_mode_with_include_text() {
+        let tmp = setup();
+        write_fixture(tmp.path());
+        let tool = PrepareWritingTool::new(ToolContext::new(tmp.path().to_path_buf()));
+        let out = tool
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "include_text": true }))
+            .unwrap();
+        assert!(out.contains("场景正文:"), "{out}");
+        assert!(out.contains("雨夜，林风推开客栈的门。"), "{out}");
+        assert!(!out.contains("开头预览"), "附带全文时不再列预览: {out}");
+        // 上下文在前、正文在后
+        let ctx_pos = out.find("涉及角色").unwrap();
+        let text_pos = out.find("场景正文:").unwrap();
+        assert!(ctx_pos < text_pos, "{out}");
+    }
+
+    /// 正文过长时不附带全文：回执有长度闸，真触发闸被截掉的是排在最后的
+    /// 正文连同其后的内容——不如退回预览并指路 read_text
+    #[test]
+    fn prepare_include_text_skipped_when_too_long() {
+        let tmp = setup();
+        write_fixture(tmp.path());
+        let big = "雨".repeat(INCLUDE_TEXT_BUDGET);
+        std::fs::write(
+            tmp.path().join("fragments/f_0001.md"),
+            format!("---\nid: f_0001\n---\n{big}"),
+        )
+        .unwrap();
+        let tool = PrepareWritingTool::new(ToolContext::new(tmp.path().to_path_buf()));
+        let out = tool
+            .execute(&serde_json::json!({ "scene_id": "sc_01_01", "include_text": true }))
+            .unwrap();
+        assert!(out.contains("未附带全文"), "{out}");
+        assert!(out.contains("read_text(scope=scene)"), "{out}");
+        assert!(
+            out.contains("已有片段（1 个，开头预览）"),
+            "退回预览: {out}"
+        );
+        assert!(out.chars().count() < INCLUDE_TEXT_BUDGET);
     }
 }

@@ -7,7 +7,7 @@ use story_project_format::FragmentFile;
 
 use super::{
     get_json_array_opt, get_str, get_str_array_opt, get_str_opt, get_u32_opt,
-    normalize_object_items, object_schema, ToolContext,
+    normalize_object_items, object_schema, Page, Prop, ToolContext,
 };
 
 // ============================================================================
@@ -27,60 +27,54 @@ impl Tool for AddAssertionTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "add_assertion".into(),
-            description: "添加知识库断言，写入 knowledge/assertions.toml。\
-            ⚠️ 断言记录的是上帝视角的事实真相（作者已确定的世界现实），\
-            不是正文当前呈现的表象，也不是未决悬案：正文写了角色死亡但实为假死时，\
-            应按真相断言（假死即 alive=true），\"读者/角色以为他死了\"用线索可见性\
-            （advance_thread / set_thread_knowledge）体现；身份、位置等表象与真相\
-            不符时同理——真相入断言，认知差走线索。\
-            object 值会根据 predicate 自动转换类型：alive 用 true/false，age 用整数，其他用字符串。\
-            时变谓词（located_at/status/alive/age）会自动将同主体同谓词的旧断言置为 superseded，\
-            所以\"角色当前位置/状态/生死/年龄\"直接添加新值即可，无需先删旧值；\
-            需要显式时间边界的事实（如\"拜师之前身份是学徒\"）用 valid_from_scene/valid_until_scene \
-            声明场景锚生效区间（与关系边的时变声明同构）。\
-            可多值谓词（occupation/holds 等）允许并存（一人可有多重职业），\
-            但并存时回执会提示旧值——同一职位的演进（如拟聘→正式）请用 delete_assertion(mode=retire) 废弃旧值。\
-            完全相同的断言不会重复创建。一次沉淀多条事实（如章节回顾）用 assertions 批量传入。"
+            description: "添加知识库断言（上帝视角的事实真相，不记表象）：正文写角色死亡但实为假死，按真相断言（alive=true），\
+            「读者以为他死了」用线索可见性体现。object 按 predicate 自动转类型（alive 布尔、age 整数、其余字符串）。\
+            时变谓词（located_at/status/alive/age）的新值自动取代同主体同谓词的旧断言；\
+            可多值谓词（occupation/holds）并存，同一职位的演进用 delete_assertion(mode=retire) 废弃旧值。\
+            完全相同的断言不重复创建；一次多条用 assertions 批量传入。"
                 .into(),
             parameters: object_schema(vec![
-                ("subject", "string", "断言主体（角色 ID），单条添加时必填", false),
+                ("subject", "string", "断言主体（角色 ID）；单条添加时必填", false).into(),
                 (
                     "predicate",
                     "string",
-                    "谓词：alive/age/holds/located_at/member_of/identity/status，\
-                    也可用自定义谓词记录事件型事实（如 death_cause=\"非病亡\"）；单条添加时必填",
+                    "谓词：alive/age/holds/located_at/member_of/identity/status，或自定义谓词（记录事件型事实）；单条添加时必填",
                     false,
-                ),
+                ).into(),
                 (
                     "object",
                     "string",
-                    "断言值：alive 用 \"true\"/\"false\"；age 用数字；\
-                    holds/located_at/member_of 用实体 ID；identity 及自定义谓词用文本。系统会按 predicate 自动转换类型。",
+                    "断言值：alive 用 \"true\"/\"false\"；age 用数字；holds/located_at/member_of 用实体 ID；其余用文本",
                     false,
-                ),
+                ).into(),
                 (
                     "evidence_fragment",
                     "string",
-                    "证据片段 ID（须为已存在的片段；系统自动登记证据条目并摘录正文开头快照）",
+                    "证据片段 ID（须已存在；自动登记证据并摘录正文开头）",
                     false,
-                ),
+                ).into(),
                 (
                     "valid_from_scene",
                     "string",
-                    "断言生效的场景/片段 ID（叙事锚）：该场景起成立；省略 = 自故事开始。单条添加时可用（批量暂不支持）",
+                    "生效的场景/片段 ID：该场景起成立；省略 = 自故事开始。仅单条添加可用",
                     false,
-                ),
+                ).into(),
                 (
                     "valid_until_scene",
                     "string",
-                    "断言失效的场景/片段 ID（不含该场景）：到该场景前已不成立；省略 = 直到故事结束",
+                    "失效的场景/片段 ID（不含该场景）；省略 = 直到故事结束",
                     false,
-                ),
-                (
+                ).into(),
+                Prop::object_array(
                     "assertions",
-                    "object-array",
-                    "批量添加：数组，每项为原生 JSON 对象 {\"subject\": \"...\", \"predicate\": \"...\", \"object\": \"...\", \"evidence_fragment\": \"...\"(可选)}。与 subject/predicate/object 二选一",
+                    "批量添加（与单条参数二选一）：对象数组，每项含 subject / predicate / object，可选 evidence_fragment",
                     false,
+                    &[
+                        ("subject", "string", "", true),
+                        ("predicate", "string", "", true),
+                        ("object", "string", "", true),
+                        ("evidence_fragment", "string", "", false),
+                    ],
                 ),
             ]),
         }
@@ -205,9 +199,8 @@ impl Tool for RetireAssertionTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "delete_assertion".into(),
-            description: "删除断言，两种程度由 mode 区分:\
-            retire=废弃（默认，status 置 superseded，保留历史记录）——剧情推翻旧设定时用；\
-            hard=彻底删除（从 assertions.toml 移除，含历史记录，不再被引用的证据条目一并清理）——误建的断言用这个清理。\
+            description: "删除断言。mode=retire（默认）废弃并保留历史，用于剧情推翻旧设定；\
+            mode=hard 彻底删除（含历史，不再被引用的证据一并清理），用于清理误建的断言。\
             located_at/status/alive/age 类新值会自动取代旧值，无需手动废弃。"
                 .into(),
             parameters: object_schema(vec![
@@ -216,10 +209,11 @@ impl Tool for RetireAssertionTool {
                     "string",
                     "断言 ID（a_XXXX，可从 query_assertions 获取）",
                     true,
-                ),
-                (
+                )
+                    .into(),
+                Prop::enumerated(
                     "mode",
-                    "string",
+                    &["retire", "hard"],
                     "retire=废弃保留历史（默认）/ hard=彻底删除",
                     false,
                 ),
@@ -272,10 +266,9 @@ impl Tool for RefreshEvidenceTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "refresh_evidence".into(),
-            description: "重锚证据摘录：重读片段正文，刷新 evidence.toml 里的登记基线。\
-            正文被合理编辑、evidence_mismatch 报\"内容已偏离登记时的摘录\"且核实事实\
-            仍成立后使用，告警即消。按 fragment_id 刷新该片段的全部证据条目，\
-            或按 evidence_id 刷新单条。"
+            description: "重锚证据摘录：重读片段正文，刷新证据的登记基线。\
+            evidence_mismatch 告警（正文改动偏离登记时的摘录）且事实仍成立时使用，告警即消。\
+            按 fragment_id 刷新该片段的全部证据，或按 evidence_id 刷新单条（至少提供其一）。"
                 .into(),
             parameters: object_schema(vec![
                 (
@@ -335,47 +328,51 @@ impl Tool for AddRelationTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "add_relation".into(),
-            description: "添加角色之间的关系，写入 relations.toml。关系是单向的（from → to）；\
-            对称关系（rival_of/family_of 等）传 symmetric=true 会自动创建反向边（成对，删除时也成对删）。\
-            关系随剧情演变（相识→反目→和解）时用 valid_from_scene/valid_until_scene 声明生效区间\
-            （场景锚，按阅读序比较），过期关系不用删除、保留演变轨迹。\
-            一次添加多条（如建档后补全人物关系网）用 relations 批量传入。"
+            description: "添加角色之间的关系（单向 from → to）。对称关系（rival_of/family_of 等）\
+            传 symmetric=true 自动创建反向边（成对，删除时也成对删）。关系随剧情演变时用 \
+            valid_from_scene/valid_until_scene 声明生效区间，过期关系不必删除、保留演变轨迹。\
+            一次添加多条用 relations 批量传入。"
                 .into(),
             parameters: object_schema(vec![
-                ("from", "string", "主体角色 ID（如 c_8A91D4），单条添加时必填", false),
-                ("to", "string", "目标角色 ID（如 c_A1B2C3），单条添加时必填", false),
+                ("from", "string", "主体角色 ID；单条添加时必填", false).into(),
+                ("to", "string", "目标角色 ID；单条添加时必填", false).into(),
                 (
                     "relation",
                     "string",
-                    "关系类型，常用：mentor_of/family_of/lover_of/enemy_of/rival_of/\
-                    subordinate_of/superior_of/knows/friend_of/apprentice_of/\
-                    employed_by(受雇于)/employer_of(雇佣)/owner_of(拥有)/guardian_of(监护)。\
-                    也可用其他自定义类型（如 business_with），语义自行保持一致",
+                    "关系类型，常用：mentor_of/apprentice_of/family_of/lover_of/enemy_of/rival_of/friend_of/knows/\
+                    subordinate_of/superior_of/employed_by/employer_of/owner_of；也可自定义（语义保持一致）",
                     false,
-                ),
+                ).into(),
                 (
                     "valid_from_scene",
                     "string",
-                    "关系生效的场景/片段 ID（叙事锚）：该场景起关系成立；省略 = 自故事开始",
+                    "关系生效的场景/片段 ID；省略 = 自故事开始",
                     false,
-                ),
+                ).into(),
                 (
                     "valid_until_scene",
                     "string",
-                    "关系失效的场景/片段 ID（不含该场景）：到该场景前关系已不成立；省略 = 直到故事结束",
+                    "关系失效的场景/片段 ID（不含）；省略 = 直到故事结束",
                     false,
-                ),
+                ).into(),
                 (
                     "symmetric",
                     "boolean",
-                    "对称关系声明：自动同时创建 to→from 的反向边（同一关系类型）。适用于 rival_of/family_of/lover_of 等；有向关系（mentor_of 等）保持 false",
+                    "自动创建 to→from 的反向边（有向关系保持 false）",
                     false,
-                ),
-                (
+                ).into(),
+                Prop::object_array(
                     "relations",
-                    "object-array",
-                    "批量添加：数组，每项为原生 JSON 对象 {\"from\",\"to\",\"relation\",\"valid_from_scene?\",\"valid_until_scene?\",\"symmetric?\"}。与单条参数二选一",
+                    "批量添加（与单条参数二选一）：对象数组，每项含 from / to / relation 与可选的生效区间、symmetric",
                     false,
+                    &[
+                        ("from", "string", "", true),
+                        ("to", "string", "", true),
+                        ("relation", "string", "", true),
+                        ("valid_from_scene", "string", "", false),
+                        ("valid_until_scene", "string", "", false),
+                        ("symmetric", "boolean", "", false),
+                    ],
                 ),
             ]),
         }
@@ -537,11 +534,9 @@ impl Tool for UpdateRelationTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "update_relation".into(),
-            description: "更新关系边的生效区间（时变关系）。\
-            用场景/片段 ID 声明边界：valid_from_scene = 关系成立的起点，\
-            valid_until_scene = 关系失效的位置（不含该场景）。\
-            传空字符串清除对应边界（改为无界），省略 = 不修改。\
-            例：师徒决裂 → update_relation(se_0001, valid_until_scene=\"sc_05_02\")。"
+            description: "更新关系边的生效区间（时变关系）：valid_from_scene 为成立起点，\
+            valid_until_scene 为失效位置（不含该场景）；传空字符串清除对应边界，省略 = 不修改。\
+            对称声明的成对边会同步修改。"
                 .into(),
             parameters: object_schema(vec![
                 ("relation_id", "string", "关系边 ID（se_ 前缀）", true),
@@ -634,31 +629,30 @@ impl Tool for CreateThreadTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "create_thread".into(),
-            description: "创建叙事线索（伏笔/信息流），写入 threads.toml。".into(),
+            description: "创建叙事线索（伏笔/信息流）。"
+                .into(),
             parameters: object_schema(vec![
-                ("title", "string", "线索标题", true),
-                ("description", "string", "线索描述", true),
-                ("priority", "string", "优先级（main/minor）", false),
-                (
+                ("title", "string", "线索标题", true).into(),
+                ("description", "string", "线索描述", true).into(),
+                Prop::enumerated("priority", &["main", "minor"], "优先级（默认 minor）", false),
+                Prop::enumerated(
                     "scope",
-                    "string",
-                    "可见性范围：reader（默认，面向读者的明线，须先揭示后回收）/ \
-                    pov（暗线：POV 角色私人闭环，允许直接回收，不要求先揭示）",
+                    &["reader", "pov"],
+                    "可见性范围：reader=面向读者的明线（默认，须先揭示后回收）；pov=暗线（POV 角色私人闭环，可直接回收）",
                     false,
                 ),
                 (
                     "planted_at",
                     "string",
-                    "埋设位置（场景 ID 或片段 ID，如 sc_01_01 / f_0003）",
+                    "埋设位置（场景 ID 或片段 ID）",
                     false,
-                ),
+                ).into(),
                 (
                     "due_volume",
                     "integer",
-                    "计划埋设卷号（如 1 = 第一卷内应埋设）。到卷仍未埋会报「本卷该埋未埋」；\
-                    不设则视为全书长线，仅在低级别提示",
+                    "计划埋设卷号：到卷仍未埋会报「本卷该埋未埋」；不设则视为全书长线",
                     false,
-                ),
+                ).into(),
             ]),
         }
     }
@@ -728,6 +722,7 @@ pub(super) fn derive_thread_status(
     }
 }
 
+/// get_threads — 线索列表（过滤 / 分页）与单条详情的统一入口
 pub struct GetThreadsTool {
     ctx: ToolContext,
 }
@@ -741,29 +736,41 @@ impl Tool for GetThreadsTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "get_threads".into(),
-            description: "查看叙事线索列表（伏笔/信息流）。可选按状态或优先级过滤，\
-            不传过滤参数则返回全部。线索状态：planned(计划)/planted(已埋)/revealed(已揭示)/resolved(已回收)/abandoned(已放弃)。"
+            description: "查看叙事线索（伏笔/信息流）。传 thread_id 返回该线索的完整详情\
+            （叙事锚点、各观察者的认知时间线、关联关系）；不传则返回线索列表，\
+            可按状态/优先级过滤并分页。状态：planned(计划)/planted(已埋)/revealed(已揭示)/\
+            resolved(已回收)/abandoned(已放弃)。"
                 .into(),
             parameters: object_schema(vec![
                 (
+                    "thread_id",
+                    "string",
+                    "线索 ID（如 t_001）。传则返回单条详情",
+                    false,
+                )
+                    .into(),
+                Prop::enumerated(
                     "status",
-                    "string",
-                    "按状态过滤: planned / planted / revealed / resolved / abandoned",
+                    &["planned", "planted", "revealed", "resolved", "abandoned"],
+                    "按状态过滤",
                     false,
                 ),
-                (
-                    "priority",
-                    "string",
-                    "按优先级过滤: main / minor",
-                    false,
-                ),
+                Prop::enumerated("priority", &["main", "minor"], "按优先级过滤", false),
+                ("limit", "integer", "列表最多返回条数（默认 50）", false).into(),
+                ("offset", "integer", "跳过前多少条（分页，默认 0）", false).into(),
             ]),
         }
     }
 
     fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
+        // 单条详情
+        if let Some(thread_id) = get_str_opt(arguments, "thread_id") {
+            return self.detail(&thread_id);
+        }
+
         let status_filter = get_str_opt(arguments, "status");
         let priority_filter = get_str_opt(arguments, "priority");
+        let paging = Page::from_args(arguments, 50, 200);
 
         let threads_path = self.ctx.paths().threads_toml();
 
@@ -785,7 +792,7 @@ impl Tool for GetThreadsTool {
             return Ok("尚无线索。使用 create_thread 创建。".to_string());
         }
 
-        let lines: Vec<String> = file
+        let filtered: Vec<&story_project_format::threads_file::ThreadDef> = file
             .threads
             .iter()
             .filter(|t| {
@@ -801,6 +808,17 @@ impl Tool for GetThreadsTool {
                 }
                 true
             })
+            .collect();
+        let total = filtered.len();
+
+        if paging.is_beyond(total) {
+            return Ok(paging.beyond_message(total, "条线索"));
+        }
+        let window = paging.window(total);
+        let lines: Vec<String> = filtered
+            .iter()
+            .skip(window.start)
+            .take(window.len())
             .map(|t| {
                 let status = derive_thread_status(t);
                 let scope = if t.scope.as_deref() == Some("pov") {
@@ -820,15 +838,98 @@ impl Tool for GetThreadsTool {
             })
             .collect();
 
-        if lines.is_empty() {
+        if total == 0 {
             Ok("没有匹配的线索。".to_string())
         } else {
             Ok(format!(
-                "找到 {} 条线索:\n{}",
-                lines.len(),
+                "找到 {total} 条线索{}:\n{}",
+                paging.note(total),
                 lines.join("\n")
             ))
         }
+    }
+}
+
+impl GetThreadsTool {
+    /// 单条线索详情：字段、叙事锚点、各观察者认知时间线、关联关系
+    fn detail(&self, thread_id: &str) -> Result<String, String> {
+        let threads_path = self.ctx.paths().threads_toml();
+
+        // 尚无线索文件（新项目 / 从未建线索）与「ID 不存在」是同一类回答
+        let content = std::fs::read_to_string(&threads_path).unwrap_or_default();
+        let file: story_project_format::ThreadsFile =
+            story_project_format::ThreadsFile::from_toml_str(&content)
+                .map_err(|e| format!("解析失败: {e}"))?;
+
+        let t = file
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .ok_or_else(|| format!("线索 '{thread_id}' 不存在"))?;
+
+        let status = derive_thread_status(t);
+        let mut out = String::new();
+        out.push_str("线索详情:\n");
+        out.push_str(&format!("  ID: {}\n", t.id));
+        out.push_str(&format!("  标题: {}\n", t.title));
+        if let Some(ref d) = t.description {
+            out.push_str(&format!("  描述: {d}\n"));
+        }
+        if let Some(ref g) = t.goal {
+            out.push_str(&format!("  目标: {g}\n"));
+        }
+        out.push_str(&format!("  优先级: {}\n", t.priority));
+        out.push_str(&format!("  状态: {status}\n"));
+        if !t.tags.is_empty() {
+            out.push_str(&format!("  标签: {}\n", t.tags.join(", ")));
+        }
+        if let Some(ref s) = t.planted_at {
+            out.push_str(&format!("  埋设: {s}\n"));
+        }
+        if let Some(ref s) = t.revealed_at {
+            out.push_str(&format!("  揭示: {s}\n"));
+        }
+        if let Some(ref s) = t.resolved_at {
+            out.push_str(&format!("  回收: {s}\n"));
+        }
+        if t.abandoned {
+            out.push_str("  ⚠ 已放弃\n");
+        }
+
+        // 可见性
+        if !t.knowledge.is_empty() {
+            out.push_str("\n  可见性:\n");
+            for k in &t.knowledge {
+                let observer = format_observer(&k.observer);
+                let timeline: Vec<String> = k
+                    .state_timeline
+                    .iter()
+                    .map(|e| format!("{}({})", format_knowledge_state(&e.state), e.scene))
+                    .collect();
+                out.push_str(&format!("    {observer}: {}\n", timeline.join(" → ")));
+            }
+        }
+
+        // 关联关系（只读展示）
+        if !t.relationships.is_empty() {
+            out.push_str("\n  关联关系:\n");
+            for r in &t.relationships {
+                let entities = r.entities.join(", ");
+                let rel = r
+                    .relation
+                    .as_deref()
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default();
+                let desc = r
+                    .description
+                    .as_deref()
+                    .map(|s| format!(" — {s}"))
+                    .unwrap_or_default();
+                out.push_str(&format!("    {entities}{rel}{desc}\n"));
+            }
+        }
+
+        Ok(out)
     }
 }
 
@@ -854,15 +955,15 @@ impl Tool for UpdateThreadTool {
             只更新提供的字段。tags 以逗号分隔，整体覆盖。操作前先 get_threads 确认 ID。"
                     .into(),
             parameters: object_schema(vec![
-                ("thread_id", "string", "线索 ID（如 t_001）", true),
-                ("title", "string", "线索标题", false),
-                ("description", "string", "线索描述", false),
-                ("goal", "string", "叙事目标（给 AI 的上下文）", false),
-                ("priority", "string", "优先级: main / minor", false),
-                (
+                ("thread_id", "string", "线索 ID（如 t_001）", true).into(),
+                ("title", "string", "线索标题", false).into(),
+                ("description", "string", "线索描述", false).into(),
+                ("goal", "string", "叙事目标（给 AI 的上下文）", false).into(),
+                Prop::enumerated("priority", &["main", "minor"], "优先级", false),
+                Prop::enumerated(
                     "scope",
-                    "string",
-                    "可见性范围: reader（明线，默认）/ pov（暗线，回收不要求先揭示）",
+                    &["reader", "pov"],
+                    "可见性范围：reader=明线（默认）/ pov=暗线（回收不要求先揭示）",
                     false,
                 ),
                 (
@@ -870,13 +971,15 @@ impl Tool for UpdateThreadTool {
                     "array",
                     "标签列表（原生数组或逗号分隔字符串，整体覆盖）",
                     false,
-                ),
+                )
+                    .into(),
                 (
                     "due_volume",
                     "integer",
-                    "计划埋设卷号（如 1 = 第一卷内应埋设）；传 0 表示清除、恢复全书长线",
+                    "计划埋设卷号；传 0 表示清除、恢复全书长线",
                     false,
-                ),
+                )
+                    .into(),
             ]),
         }
     }
@@ -933,33 +1036,33 @@ impl Tool for AdvanceThreadTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "advance_thread".into(),
-            description: "推进线索的叙事状态。伏笔最核心的工具——用于标记线索的进展。\
-            status 取值：planted(埋下)/revealed(揭示给读者)/resolved(回收闭环)/abandoned(放弃)。\
-            planted/revealed/resolved 需要提供 scene_id 锚点；abandoned 不需要。\
-            前向推进，不可回退。操作前先 get_threads 确认当前状态。\
-            章节回顾等场景一次推进多条线索时，用 advances 批量传入。"
+            description: "推进线索的叙事状态，只能前向、不可回退；planted/revealed/resolved 需提供 scene_id 锚点，abandoned 不需要。\
+            揭示/收束时读者视角自动记为 known，角色知情仍需逐个 set_thread_knowledge。\
+            一次推进多条用 advances 批量传入。"
                 .into(),
             parameters: object_schema(vec![
-                ("thread_id", "string", "线索 ID（如 t_001）；单条推进时必填", false),
-                (
+                ("thread_id", "string", "线索 ID（如 t_001）；单条推进时必填", false).into(),
+                Prop::enumerated(
                     "status",
-                    "string",
-                    "目标状态: planted / revealed / resolved / abandoned；单条推进时必填",
+                    &["planted", "revealed", "resolved", "abandoned"],
+                    "目标状态；单条推进时必填",
                     false,
                 ),
                 (
                     "scene_id",
                     "string",
-                    "叙事锚点（场景 ID 或片段 ID，如 sc_01_01 / f_0003；planted/revealed/resolved 必填，abandoned 忽略）。\
-                    揭示/收束时 reader（读者视角）会自动记为 known，无需手工补 set_thread_knowledge；\
-                    角色层知情仍需按人物逐个设置",
+                    "叙事锚点（场景 ID 或片段 ID）；planted/revealed/resolved 必填，abandoned 忽略",
                     false,
-                ),
-                (
+                ).into(),
+                Prop::object_array(
                     "advances",
-                    "object-array",
-                    "批量推进：数组，每项为原生 JSON 对象 {\"thread_id\": \"...\", \"status\": \"...\", \"scene_id\": \"...\"(abandoned 可省)}。与 thread_id/status 二选一",
+                    "批量推进（与单条参数二选一）：对象数组，每项含 thread_id / status，可选 scene_id",
                     false,
+                    &[
+                        ("thread_id", "string", "", true),
+                        ("status", "string", "", true),
+                        ("scene_id", "string", "", false),
+                    ],
                 ),
             ]),
         }
@@ -1044,7 +1147,7 @@ impl Tool for DeleteThreadTool {
 }
 
 // ============================================================================
-// get_thread_detail
+// 线索渲染辅助
 // ============================================================================
 
 /// 将 ObserverDef 渲染为可读文本
@@ -1072,108 +1175,6 @@ pub(super) fn format_knowledge_state(s: &str) -> &str {
     }
 }
 
-pub struct GetThreadDetailTool {
-    ctx: ToolContext,
-}
-impl GetThreadDetailTool {
-    pub fn new(ctx: ToolContext) -> Self {
-        Self { ctx }
-    }
-}
-
-impl Tool for GetThreadDetailTool {
-    fn definition(&self) -> ToolDef {
-        ToolDef {
-            name: "get_thread_detail".into(),
-            description: "查看单条线索的完整信息：标题、描述、目标、状态、叙事锚点、\
-            可见性时间线（哪些角色/读者在哪个场景知道或不知道）、关联关系。"
-                .into(),
-            parameters: object_schema(vec![("thread_id", "string", "线索 ID（如 t_001）", true)]),
-        }
-    }
-
-    fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
-        let thread_id = get_str(arguments, "thread_id")?;
-        let threads_path = self.ctx.paths().threads_toml();
-
-        let content = std::fs::read_to_string(&threads_path)
-            .map_err(|e| format!("读取 threads.toml 失败: {e}"))?;
-        let file: story_project_format::ThreadsFile =
-            story_project_format::ThreadsFile::from_toml_str(&content)
-                .map_err(|e| format!("解析失败: {e}"))?;
-
-        let t = file
-            .threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .ok_or_else(|| format!("线索 '{thread_id}' 不存在"))?;
-
-        let status = derive_thread_status(t);
-        let mut out = String::new();
-        out.push_str("线索详情:\n");
-        out.push_str(&format!("  ID: {}\n", t.id));
-        out.push_str(&format!("  标题: {}\n", t.title));
-        if let Some(ref d) = t.description {
-            out.push_str(&format!("  描述: {d}\n"));
-        }
-        if let Some(ref g) = t.goal {
-            out.push_str(&format!("  目标: {g}\n"));
-        }
-        out.push_str(&format!("  优先级: {}\n", t.priority));
-        out.push_str(&format!("  状态: {status}\n"));
-        if !t.tags.is_empty() {
-            out.push_str(&format!("  标签: {}\n", t.tags.join(", ")));
-        }
-        if let Some(ref s) = t.planted_at {
-            out.push_str(&format!("  埋设: {s}\n"));
-        }
-        if let Some(ref s) = t.revealed_at {
-            out.push_str(&format!("  揭示: {s}\n"));
-        }
-        if let Some(ref s) = t.resolved_at {
-            out.push_str(&format!("  回收: {s}\n"));
-        }
-        if t.abandoned {
-            out.push_str("  ⚠ 已放弃\n");
-        }
-
-        // 可见性
-        if !t.knowledge.is_empty() {
-            out.push_str("\n  可见性:\n");
-            for k in &t.knowledge {
-                let observer = format_observer(&k.observer);
-                let timeline: Vec<String> = k
-                    .state_timeline
-                    .iter()
-                    .map(|e| format!("{}({})", format_knowledge_state(&e.state), e.scene))
-                    .collect();
-                out.push_str(&format!("    {observer}: {}\n", timeline.join(" → ")));
-            }
-        }
-
-        // 关联关系（只读展示）
-        if !t.relationships.is_empty() {
-            out.push_str("\n  关联关系:\n");
-            for r in &t.relationships {
-                let entities = r.entities.join(", ");
-                let rel = r
-                    .relation
-                    .as_deref()
-                    .map(|s| format!(" [{s}]"))
-                    .unwrap_or_default();
-                let desc = r
-                    .description
-                    .as_deref()
-                    .map(|s| format!(" — {s}"))
-                    .unwrap_or_default();
-                out.push_str(&format!("    {entities}{rel}{desc}\n"));
-            }
-        }
-
-        Ok(out)
-    }
-}
-
 // ============================================================================
 // set_thread_knowledge
 // ============================================================================
@@ -1191,49 +1192,52 @@ impl Tool for SetThreadKnowledgeTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "set_thread_knowledge".into(),
-            description: "记录线索的可见性变化——某观察者在某场景的知晓程度。\
-            这是管理信息流的核心工具：跟踪谁（读者/角色/组织）在什么时候知道了什么。\
-            同一观察者的记录会累积为时间线；记录只追加不覆盖，录错时用 op=remove 撤销。\
-            一场戏后多名角色同时获知用 observers 数组（同一线索/场景/状态批量应用）；\
-            不同线索或不同状态的组合用 records 批量传入。"
+            description: "记录线索的可见性变化：某观察者在某场景的知晓程度（跟踪谁在什么时候知道了什么）。\
+            同一观察者的记录累积为时间线，只追加不覆盖，录错用 op=remove 撤销。\
+            一场戏后多名角色同时获知用 observers；不同线索或状态的组合用 records 批量传入。"
                 .into(),
             parameters: object_schema(vec![
-                (
+                Prop::enumerated(
                     "op",
-                    "string",
-                    "操作：set=记录（默认）/ remove=删除录错的记录。remove 时只需 thread_id + observer，scene_id 可选（省略则删该观察者对这条线索的全部认知记录）",
+                    &["set", "remove"],
+                    "set=记录（默认）/ remove=删录错的记录（scene_id 可选，省略则删该观察者的全部记录）",
                     false,
                 ),
-                ("thread_id", "string", "线索 ID（如 t_001）；单条操作时必填", false),
+                ("thread_id", "string", "线索 ID（如 t_001）；单条操作时必填", false).into(),
                 (
                     "observer",
                     "string",
-                    "观察者：reader(读者) / author(作者) / omniscient(全知) / 角色ID(如c_001) / 组织ID(如o_001)；单条操作时必填",
+                    "观察者：reader / author / omniscient / 角色或组织 ID；单条操作时必填",
                     false,
-                ),
-                (
+                ).into(),
+                Prop::enumerated(
                     "state",
-                    "string",
-                    "知晓程度：unknown(不知道) / suspected(怀疑) / known(知道)；op=set 单条时必填",
+                    &["unknown", "suspected", "known"],
+                    "知晓程度：unknown / suspected / known；op=set 单条时必填",
                     false,
                 ),
                 (
                     "scene_id",
                     "string",
-                    "发生变化的场景 ID（如 sc_01_02）；op=set 单条时必填，op=remove 可选（只删该场景的时间线条目）",
+                    "发生变化的场景 ID；op=set 单条时必填",
                     false,
-                ),
+                ).into(),
                 (
                     "observers",
                     "array",
-                    "（op=set）多名观察者便捷形态：观察者 ID 数组（如 [\"c_0001\",\"c_0002\"]），同一线索/场景/状态批量应用——一场戏后多人同时获知时用它，免去逐条拼 records",
+                    "（op=set）观察者 ID 数组：同一线索/场景/状态批量应用到多名观察者",
                     false,
-                ),
-                (
+                ).into(),
+                Prop::object_array(
                     "records",
-                    "object-array",
-                    "（op=set）批量记录：数组，每项为原生 JSON 对象 {\"thread_id\": \"...\", \"observer\": \"...\", \"state\": \"...\", \"scene_id\": \"...\"}。与单条参数二选一",
+                    "（op=set）批量记录（与单条参数二选一）：对象数组，每项含 thread_id / observer / state / scene_id",
                     false,
+                    &[
+                        ("thread_id", "string", "", true),
+                        ("observer", "string", "", true),
+                        ("state", "string", "", true),
+                        ("scene_id", "string", "", true),
+                    ],
                 ),
             ]),
         }
@@ -1372,27 +1376,24 @@ impl Tool for WriteFragmentTextTool {
         ToolDef {
             name: "write_fragment_text".into(),
             description:
-                "写入或覆盖场景的正文片段。创建新片段时省略 fragment_id（自动生成新 ID）。\
-            传入已有 fragment_id 则覆盖该片段的全部内容。\
-            ⚠️ 要追加内容到已有片段请用 append_fragment_text，不要用此工具。\
-            正文一般应达 800 字以上、包含完整叙事；字数为全工作区统一口径：\
-            中文按字、英文按词计，不含标点与空白（网文平台计数含标点，会比此处高两三成）；\
-            刻意的短片段（收尾/过渡/暗线视角）传 short=true 声明，跳过字数下限警示。注意：正文不要以 --- 分隔线起笔。\
-            顺手机制：scene_summary / scene_time 同步写场景元数据，advance_threads\
-            同步推进线索状态（当前场景自动作叙事锚点），均省一次单独调用。"
+                "写入或覆盖场景的正文片段：省略 fragment_id 在场景下新建片段；传已有 fragment_id 则覆盖其全部内容\
+            （要追加内容请用 append_fragment_text）。正文一般应达 800 字以上、包含完整叙事；\
+            刻意的短片段（收尾/过渡/暗线视角）传 short=true 跳过字数警示。正文不要以 --- 分隔线起笔。\
+            顺手机制：scene_summary / scene_time 同步写场景元数据，advance_threads 同步推进线索\
+            （当前场景自动作叙事锚点）。"
                     .into(),
             parameters: object_schema(vec![
                 ("scene_id", "string", "目标场景 ID（如 sc_01_01）", true),
                 (
                     "text",
                     "string",
-                    "完整的故事正文内容（至少 800 字（不含标点与空白），包含对话、动作、环境、心理描写）",
+                    "完整的故事正文（建议 800 字以上，不含标点与空白；含对话、动作、环境、心理描写）",
                     true,
                 ),
                 (
                     "fragment_id",
                     "string",
-                    "已有片段 ID（仅覆盖已有片段时传入；创建新片段时省略）",
+                    "已有片段 ID（仅覆盖已有片段时传入；新建片段时省略）",
                     false,
                 ),
                 (
@@ -1404,19 +1405,20 @@ impl Tool for WriteFragmentTextTool {
                 (
                     "scene_summary",
                     "string",
-                    "顺手附带场景摘要（一两句话）：正文落盘的同时写入 scene.summary，省一次 update_scene 往返。摘要就在你刚写的正文里，提炼即可",
+                    "顺手附带场景摘要（一两句话，从刚写的正文提炼），写入 scene.summary",
                     false,
                 ),
                 (
                     "scene_time",
                     "string",
-                    "顺手附带故事时间：数字（1023-9-15 / 1023）、历法/相对标签（灵历3217年、翌日清晨、同日正午——非数字一律按标签原样保存），或「同上」沿用阅读序上一场景的时间锚，写入 scene.story_time",
+                    "顺手附带故事时间：数字（1023-9-15）、历法或相对标签（灵历3217年、翌日清晨），\
+                    或「同上」沿用上一场景的时间锚；传空字符串清除时间锚。只给时间锚时保留本场景已有的间隔",
                     false,
                 ),
                 (
                     "advance_threads",
                     "string-array",
-                    "顺手推进的线索状态列表，如 [\"t_001:planted\", \"t_002:revealed\"]。当前 scene_id 会自动作为叙事锚点（abandoned 无需锚点）。写入成功后同步推进，省一次 advance_thread 往返",
+                    "顺手推进的线索状态列表，如 [\"t_001:planted\", \"t_002:revealed\"]（当前 scene_id 自动作叙事锚点）",
                     false,
                 ),
             ]),
@@ -1428,7 +1430,11 @@ impl Tool for WriteFragmentTextTool {
         let text = get_str(arguments, "text")?;
         let fragment_id_opt = get_str_opt(arguments, "fragment_id");
         let scene_summary = get_str_opt(arguments, "scene_summary");
-        let scene_time_raw = get_str_opt(arguments, "scene_time");
+        // 空串是合法输入（清除时间锚），不能用会过滤空串的 get_str_opt 读
+        let scene_time_raw = arguments
+            .get("scene_time")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         let advance_threads_raw = get_str_array_opt(arguments, "advance_threads")?;
 
         let paths = self.ctx.paths();
@@ -1524,13 +1530,16 @@ impl Tool for WriteFragmentTextTool {
             msg.push_str(&note);
         }
         // 顺手附带的场景元数据：同一次调用落盘，省一次 update_scene 往返。
-        // 「同上」哨兵 = 继承阅读序上一场景的时间锚（连续场景免重打标签）
-        let mut story_time_inherited = false;
+        // 时间合并与 update_scene 走同一入口（mutations::resolve_story_time）：
+        // 只给时间锚时保留本场景的间隔；「同上」只继承阅读序上一场景的时间锚，
+        // 不带来源场景的间隔
+        let story_time_inherited = scene_time_raw
+            .as_deref()
+            .is_some_and(crate::mutations::is_inherit_sentinel);
         let story_time = match &scene_time_raw {
-            Some(raw) if crate::mutations::is_inherit_sentinel(raw) => {
-                story_time_inherited = true;
-                match crate::mutations::inherited_story_time(&paths, &scene_id) {
-                    Ok(def) => def,
+            Some(raw) => {
+                match crate::mutations::resolve_story_time(&paths, &scene_id, Some(raw), None) {
+                    Ok(def) => Some(def),
                     Err(e) => {
                         return Err(format!(
                             "scene_time 解析失败: {e}（正文已写入，仅元数据未落）"
@@ -1538,14 +1547,6 @@ impl Tool for WriteFragmentTextTool {
                     }
                 }
             }
-            Some(raw) => match super::structure::parse_story_time(raw) {
-                Ok(def) => def,
-                Err(e) => {
-                    return Err(format!(
-                        "scene_time 解析失败: {e}（正文已写入，仅元数据未落）"
-                    ))
-                }
-            },
             None => None,
         };
         if scene_summary.is_some() || story_time.is_some() {
@@ -1555,14 +1556,14 @@ impl Tool for WriteFragmentTextTool {
                 mood: None,
                 function: None,
                 summary: scene_summary.as_deref().map(Some),
-                story_time: story_time.clone().map(Some),
+                story_time,
             };
             match crate::mutations::update_scene(&paths, &scene_id, &update) {
                 Ok(fields) => {
                     let fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
                     msg.push_str(&format!("\n✅ 已同步场景元数据: {}", fields.join(", ")));
                     if story_time_inherited {
-                        msg.push_str("（story_time 继承上一场景现值）");
+                        msg.push_str("（时间锚继承上一场景，本场景的间隔保留）");
                     }
                 }
                 Err(e) => msg.push_str(&format!("\n⚠️ 场景元数据落盘失败: {e}（正文已写入）")),
@@ -1686,15 +1687,13 @@ impl Tool for EditFragmentTextTool {
         ToolDef {
             name: "edit_fragment_text".into(),
             description:
-                "精准修改片段正文的局部内容：在指定片段中搜索 old_text，替换为 new_text。\
-            适用于只改几句话或一个段落的场景（比 rewrite_fragment 更精确可控，不依赖 LLM 改写）。\
-            ⚠️ 参数顺序勿颠倒：old_text 是正文里【已有】的文字，new_text 是【要改成】的文字。\
-            ⚠️ old_text 应从正文中原样复制（先 read_scene_full_text / read_fragment_text 取原文）。\
-            匹配为三级兜底：精确 → 归一化（容忍空白/换行/全角空格差异与中英文引号互换）\
-            → 近似（与正文有 60% 以上文字重合的连续段落，适合引文被轻微转写的场景，\
-            命中时回执会提示相似度，建议核对）。\
-            默认要求 old_text 在正文中唯一出现；若多次出现需加 replace_all=true（否则报错并列出所有位置）。\
-            要覆盖整篇正文请用 write_fragment_text，要续写请用 append_fragment_text。"
+                "精准修改片段正文的局部内容：搜索 old_text 并替换为 new_text，适合只改几句话或一个段落\
+            （整体改写用 rewrite_fragment）。\
+            ⚠️ old_text 是正文里【已有】的文字，new_text 是【要改成】的文字，勿颠倒；\
+            old_text 须从 read_text 的原文中原样复制。\
+            匹配三级兜底：精确 → 归一化（容忍空白与引号差异）→ 近似\
+            （60% 以上重合的段落，回执提示相似度，建议核对）。\
+            默认要求 old_text 在正文中唯一；多次出现需加 replace_all=true。"
                     .into(),
             parameters: object_schema(vec![
                 (
@@ -1706,7 +1705,7 @@ impl Tool for EditFragmentTextTool {
                 (
                     "old_text",
                     "string",
-                    "要被替换的原文片段，从正文中原样复制。匹配三级兜底：精确 → 归一化（容忍空白/换行/引号差异）→ 近似（60% 文字重合）",
+                    "要被替换的原文，从正文中原样复制",
                     true,
                 ),
                 (
@@ -1718,7 +1717,7 @@ impl Tool for EditFragmentTextTool {
                 (
                     "replace_all",
                     "boolean",
-                    "old_text 多次出现时是否全部替换。默认 false（要求唯一匹配，多次出现会报错）",
+                    "old_text 多次出现时是否全部替换。默认 false（要求唯一匹配，多次出现会报错并列出位置）",
                     false,
                 ),
             ]),
@@ -1777,7 +1776,7 @@ impl Tool for EditFragmentTextTool {
                             归一化已容忍空白/换行差异及常见中英文标点互换，\
                             近似要求与正文有 60% 以上文字重合且为连续段落）。\n\
                             可能原因：文字与原文出入过大，或引文拼接了正文里不相邻的内容。\n\
-                            建议：用 read_scene_full_text / read_fragment_text 重新读取，复制精确文本。\n"
+                            建议：用 read_text 重新读取，复制精确文本。\n"
                             .to_string();
                         // 填反检测：old_text 找不到而 new_text 能在正文中精确找到，
                         // 十有八九是两个参数互换了（反向替换的前兆）
@@ -1847,7 +1846,7 @@ impl Tool for EditFragmentTextTool {
             let pct = (sim * 100.0).round() as u8;
             msg.push_str(&format!(
                 "\n⚠️ 本次通过 LCS 近似匹配定位（相似度 {pct}%），替换的是与 old_text 最接近的段落而非逐字原文；\
-                建议 read_fragment_text 核对替换结果是否符合预期"
+                建议 read_text(scope=fragment) 核对替换结果是否符合预期"
             ));
         }
         // 断言证据片段被局部修改：事实依据可能漂移（best-effort）
@@ -2127,34 +2126,61 @@ fn find_closest_excerpt(haystack: &str, needle: &str) -> Option<String> {
 }
 
 // ============================================================================
-// read_fragment_text
+// read_text — 读取正文（scope=fragment 单片段 / scene 整场景）
 // ============================================================================
 
-pub struct ReadFragmentTextTool {
+/// 读取正文：单片段或整个场景。
+///
+/// 场景全文按片段顺序拼合，每个片段标注 ID、字数与锚点——此前同步一个场景
+/// 要靠「片段列表只有 100 字预览」的上下文查询 + N 次单片段读取往返。
+pub struct ReadTextTool {
     ctx: ToolContext,
 }
-impl ReadFragmentTextTool {
+impl ReadTextTool {
     pub fn new(ctx: ToolContext) -> Self {
         Self { ctx }
     }
 }
 
-impl Tool for ReadFragmentTextTool {
+impl Tool for ReadTextTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
-            name: "read_fragment_text".into(),
-            description: "读取指定片段的正文内容（含元数据：片段 ID、锚点实体列表）。".into(),
-            parameters: object_schema(vec![(
-                "fragment_id",
-                "string",
-                "片段 ID（如 f_0001）",
-                true,
-            )]),
+            name: "read_text".into(),
+            description: "读取正文：scope=fragment 读单个片段（含锚点实体）；\
+            scope=scene 按片段顺序读整个场景全文，每个片段标注 ID、字数与锚点。\
+            修改正文前先读原文（edit_fragment_text 的 old_text 须原样复制）；\
+            需要 POV、脉络、出场角色等设计信息用 prepare_writing。"
+                .into(),
+            parameters: object_schema(vec![
+                Prop::enumerated(
+                    "scope",
+                    &["fragment", "scene"],
+                    "读取粒度：fragment=单个片段；scene=整个场景全文",
+                    true,
+                ),
+                (
+                    "id",
+                    "string",
+                    "目标 ID（与 scope 对应）：片段如 f_0001，场景如 sc_01_01",
+                    true,
+                )
+                    .into(),
+            ]),
         }
     }
 
     fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
-        let fragment_id = get_str(arguments, "fragment_id")?;
+        match get_str(arguments, "scope")?.as_str() {
+            "fragment" => self.read_fragment(&get_str(arguments, "id")?),
+            "scene" => scene_full_text(&self.ctx, &get_str(arguments, "id")?),
+            other => Err(format!("scope 需为 fragment / scene，收到: {other}")),
+        }
+    }
+}
+
+impl ReadTextTool {
+    /// 单片段：直接读片段文件，剥 frontmatter 后给出正文与锚点实体行
+    fn read_fragment(&self, fragment_id: &str) -> Result<String, String> {
         let frag_path = self
             .ctx
             .paths()
@@ -2196,95 +2222,66 @@ impl Tool for ReadFragmentTextTool {
     }
 }
 
-// ============================================================================
-// read_scene_full_text
-// ============================================================================
-
-/// 一次性读取整个场景的全部正文（按片段顺序拼合）。
+/// 场景全文：按片段顺序拼合，每个片段标注 ID、字数与锚点实体。
 ///
-/// 此前 Agent 同步一个场景需 get_scene_context（片段列表只有 100 字预览）
-/// + N 次 read_fragment_text 往返；本工具把往返压到一次。
-pub struct ReadSceneFullTextTool {
-    ctx: ToolContext,
-}
-impl ReadSceneFullTextTool {
-    pub fn new(ctx: ToolContext) -> Self {
-        Self { ctx }
+/// `read_text(scope=scene)` 与 `prepare_writing(include_text=true)` 共用。
+pub(super) fn scene_full_text(ctx: &ToolContext, scene_id: &str) -> Result<String, String> {
+    let parse_output = ctx.parse()?;
+    let sid = StableId::new_unchecked(scene_id);
+    let scene = parse_output
+        .ir
+        .document
+        .get_scene(&sid)
+        .ok_or_else(|| format!("场景 '{scene_id}' 不存在"))?;
+
+    let chapter_title = parse_output
+        .ir
+        .document
+        .chapter_of_scene(&sid)
+        .and_then(|ch_id| parse_output.ir.document.get_chapter(ch_id))
+        .map(|ch| ch.title.clone());
+
+    let mut blocks = Vec::new();
+    let mut total_words = 0usize;
+    for fid in parse_output.ir.document.fragments_of_scene(&sid) {
+        let Some(frag) = parse_output.ir.document.get_fragment(fid) else {
+            continue;
+        };
+        let words = crate::workflow::count_words(&frag.text);
+        total_words += words as usize;
+        // 锚点渲染为 id(名称)，名称不可解析时只留 id
+        let anchors: Vec<String> = frag
+            .anchors
+            .iter()
+            .map(|a| match parse_output.ir.semantic.get(&a.entity) {
+                Some(node) => format!("{}({})", a.entity.as_str(), node.display_name()),
+                None => a.entity.as_str().to_string(),
+            })
+            .collect();
+        let anchor_part = if anchors.is_empty() {
+            String::new()
+        } else {
+            format!(" · 锚点: {}", anchors.join(", "))
+        };
+        blocks.push(format!(
+            "── {fid}（{words} 字{anchor_part}）──\n{}",
+            frag.text.trim()
+        ));
     }
-}
 
-impl Tool for ReadSceneFullTextTool {
-    fn definition(&self) -> ToolDef {
-        ToolDef {
-            name: "read_scene_full_text".into(),
-            description: "一次性读取整个场景的全部正文：按片段顺序拼合，\
-            每个片段标注 ID、字数与锚点实体。同步或修改场景前先调本工具通读全文；\
-            需要 POV、章节脉络、出场角色等元数据时另调 get_scene_context。\
-            避免逐片段调 read_fragment_text 的多次往返。"
-                .into(),
-            parameters: object_schema(vec![("scene_id", "string", "场景 ID（如 sc_01_01）", true)]),
-        }
+    let title = scene.title.as_deref().unwrap_or("无标题");
+    if blocks.is_empty() {
+        return Ok(format!("场景 {scene_id}《{title}》暂无片段。"));
     }
-
-    fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
-        let scene_id = get_str(arguments, "scene_id")?;
-        let parse_output = self.ctx.parse()?;
-        let sid = StableId::new_unchecked(&scene_id);
-        let scene = parse_output
-            .ir
-            .document
-            .get_scene(&sid)
-            .ok_or_else(|| format!("场景 '{scene_id}' 不存在"))?;
-
-        let chapter_title = parse_output
-            .ir
-            .document
-            .chapter_of_scene(&sid)
-            .and_then(|ch_id| parse_output.ir.document.get_chapter(ch_id))
-            .map(|ch| ch.title.clone());
-
-        let mut blocks = Vec::new();
-        let mut total_words = 0usize;
-        for fid in parse_output.ir.document.fragments_of_scene(&sid) {
-            let Some(frag) = parse_output.ir.document.get_fragment(fid) else {
-                continue;
-            };
-            let words = crate::workflow::count_words(&frag.text);
-            total_words += words as usize;
-            // 锚点渲染为 id(名称)，名称不可解析时只留 id
-            let anchors: Vec<String> = frag
-                .anchors
-                .iter()
-                .map(|a| match parse_output.ir.semantic.get(&a.entity) {
-                    Some(node) => format!("{}({})", a.entity.as_str(), node.display_name()),
-                    None => a.entity.as_str().to_string(),
-                })
-                .collect();
-            let anchor_part = if anchors.is_empty() {
-                String::new()
-            } else {
-                format!(" · 锚点: {}", anchors.join(", "))
-            };
-            blocks.push(format!(
-                "── {fid}（{words} 字{anchor_part}）──\n{}",
-                frag.text.trim()
-            ));
-        }
-
-        let title = scene.title.as_deref().unwrap_or("无标题");
-        if blocks.is_empty() {
-            return Ok(format!("场景 {scene_id}《{title}》暂无片段。"));
-        }
-        let chapter_part = chapter_title
-            .as_deref()
-            .map(|t| format!("（{t}）"))
-            .unwrap_or_default();
-        Ok(format!(
-            "场景 {scene_id}《{title}》{chapter_part}:\n片段 {} 个 · 共 {total_words} 字\n\n{}",
-            blocks.len(),
-            blocks.join("\n\n"),
-        ))
-    }
+    let chapter_part = chapter_title
+        .as_deref()
+        .map(|t| format!("（{t}）"))
+        .unwrap_or_default();
+    Ok(format!(
+        "场景 {scene_id}《{title}》{chapter_part}:\n片段 {} 个 · 共 {total_words} 字\n\n{}",
+        blocks.len(),
+        blocks.join("\n\n"),
+    ))
 }
 
 // ============================================================================
@@ -2304,12 +2301,10 @@ impl Tool for AppendFragmentTextTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "append_fragment_text".into(),
-            description: "向已有片段追加续写内容（不覆盖原有正文）。\
-            用于扩写、继续创作、加长篇幅。追加内容一般应达 500 字以上（口径：中文按字、英文按词计，\
-            不含标点与空白），过短会收到警示提示；局部修改请改用 edit_fragment_text。\
-            建议先 read_fragment_text 了解当前内容，再决定续写方向。\
-            顺手机制：advance_threads 同步推进线索状态（当前片段自动作叙事锚点），\
-            省一次 advance_thread 往返。"
+            description: "向已有片段追加续写内容（不覆盖原有正文），用于扩写、继续创作。\
+            追加内容一般应达 500 字以上（不含标点与空白），过短会收到警示；\
+            局部修改请用 edit_fragment_text。建议先 read_text 了解当前内容再决定续写方向。\
+            顺手机制：advance_threads 同步推进线索状态（当前片段自动作叙事锚点）。"
                 .into(),
             parameters: object_schema(vec![
                 (
@@ -2321,13 +2316,13 @@ impl Tool for AppendFragmentTextTool {
                 (
                     "text",
                     "string",
-                    "要追加的故事正文（至少 500 字（不含标点与空白），自然衔接已有内容）",
+                    "要追加的故事正文（建议 500 字以上，不含标点与空白，自然衔接已有内容）",
                     true,
                 ),
                 (
                     "advance_threads",
                     "string-array",
-                    "顺手推进的线索状态列表，如 [\"t_001:planted\", \"t_002:revealed\"]。当前片段 ID 会自动作为叙事锚点（abandoned 无需锚点）。追加成功后同步推进，省一次 advance_thread 往返",
+                    "顺手推进的线索状态列表，如 [\"t_001:planted\", \"t_002:revealed\"]（当前片段自动作叙事锚点）",
                     false,
                 ),
             ]),
@@ -2425,8 +2420,7 @@ impl Tool for ListFragmentVersionsTool {
         ToolDef {
             name: "list_fragment_versions".into(),
             description: "列出片段的版本历史（时间戳、字数、开头摘录），新→旧。\
-            覆盖/改写/删除前系统会自动留版本快照（节流：间隔 5 分钟内且字数变化\
-            不足 200 不留版），每片段最多保留 20 版。\
+            覆盖/改写/删除前系统会自动留版本快照，每片段最多保留 20 版。\
             配合 restore_fragment_version 用时间戳回滚。"
                 .into(),
             parameters: object_schema(vec![(
@@ -2536,7 +2530,7 @@ impl Tool for RestoreFragmentVersionTool {
                 msg.push_str(&format!(
                     "\n⚠️ 该片段此前已被删除且无法自动挂回（{reason}）：\
                      文件已恢复，但不在任何场景的阅读序中——\
-                     请用 read_fragment_text 取回内容，write_fragment_text 写入目标场景后\
+                     请用 read_text(scope=fragment) 取回内容，write_fragment_text 写入目标场景后\
                      再删除此孤儿文件"
                 ));
             }
@@ -2566,10 +2560,9 @@ impl Tool for DeleteFragmentTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "delete_fragment".into(),
-            description: "删除正文片段（.md 文件），并从所属场景的 fragments 列表移除。\
+            description: "删除正文片段，并从所属场景的 fragments 列表移除。\
             片段上若有线索叙事锚点（埋设/揭示/回收）会一并清除，回执会列出受影响线索。\
-            删除前请先 read_fragment_text 确认内容。\
-            删除前会自动把该片段内容存进版本历史（片段菜单 → 版本历史 可找回）。"
+            删除前请先 read_text 确认内容；删除前会自动把该片段内容存进版本历史，可找回。"
                 .into(),
             parameters: object_schema(vec![(
                 "fragment_id",
@@ -2619,9 +2612,9 @@ impl Tool for RewriteFragmentTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "rewrite_fragment".into(),
-            description: "用 LLM 改写指定片段的正文。传入改写指令（如\"增加环境描写\"、\
-            \"把对话改得更简洁\"、\"切换为第一人称\"），工具会读取原文、调用 LLM 按指令改写、\
-            然后覆盖写入（保留原有的锚点 frontmatter）。改写前请先 read_fragment_text 了解原文。"
+            description: "用 LLM 按指令改写指定片段的正文：读取原文、按指令改写、覆盖写入\
+            （保留锚点）。指令如\"增加环境描写\"、\"把对话改得更简洁\"、\"切换为第一人称\"。\
+            改写前请先 read_text 了解原文；只改几句话用 edit_fragment_text 更精确。"
                 .into(),
             parameters: object_schema(vec![
                 (
@@ -2701,7 +2694,7 @@ impl Tool for RewriteFragmentTool {
             return Err(format!(
                 "改写内容被截断（达到 max_tokens={max_tokens} 上限）。\
                 原文 {original_len} 字过长，建议：\
-                (1) 用 split_fragment 拆分后再改写；\
+                (1) 用 split_content(scope=fragment) 拆分后再改写；\
                 (2) 缩小改写范围（只改写部分段落）；\
                 (3) 换用支持更长输出的模型。"
             ));
@@ -2741,208 +2734,146 @@ impl Tool for RewriteFragmentTool {
 }
 
 // ============================================================================
-// split_fragment
+// split_fragment — 片段级拆分（split_content(scope=fragment) 的执行体）
 // ============================================================================
 
-pub struct SplitFragmentTool {
-    ctx: ToolContext,
-}
-impl SplitFragmentTool {
-    pub fn new(ctx: ToolContext) -> Self {
-        Self { ctx }
+/// 在标记处把一个片段拆成两个。
+///
+/// 原片段保留标记及其之前的内容，标记之后的内容成为新片段（自动插入到原片段
+/// 后面，保持叙事顺序）。原片段的锚点全部保留在前半部分；后半段会自动重跑
+/// 理解锚定（文本匹配的名字出场由解析层自动识别，指代出场由锚定补齐）。
+pub(super) fn split_fragment(
+    ctx: &ToolContext,
+    fragment_id: &str,
+    split_at: &str,
+) -> Result<String, String> {
+    let paths = ctx.paths();
+    let frag_path = paths
+        .file_for_id(fragment_id)
+        .ok_or_else(|| format!("无效的 fragment ID: {fragment_id}"))?;
+    if !frag_path.exists() {
+        return Err(format!("片段 '{fragment_id}' 不存在"));
     }
-}
+    let content = std::fs::read_to_string(&frag_path).map_err(|e| format!("读取片段失败: {e}"))?;
+    let frag = FragmentFile::parse(&content).map_err(|e| format!("解析片段失败: {e}"))?;
 
-impl Tool for SplitFragmentTool {
-    fn definition(&self) -> ToolDef {
-        ToolDef {
-            name: "split_fragment".into(),
-            description: "在指定标记处把一个片段拆成两个。原片段保留标记及其之前的内容，\
-            标记之后的内容成为新片段（自动插入到原片段后面，保持叙事顺序）。\
-            原片段的锚点全部保留在前半部分；后半段会自动重跑理解锚定\
-            （文本匹配的名字出场由解析层自动识别，指代出场由锚定补齐）。\
-            拆分前请先 read_fragment_text 确认标记位置。"
-                .into(),
-            parameters: object_schema(vec![
-                (
-                    "fragment_id",
-                    "string",
-                    "要拆分的片段 ID（如 f_0001）",
-                    true,
-                ),
-                (
-                    "split_at",
-                    "string",
-                    "拆分标记：正文中的某段文本（如\"林风转身离开。\"），在该文本之后拆分",
-                    true,
-                ),
-            ]),
-        }
-    }
-
-    fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
-        let fragment_id = get_str(arguments, "fragment_id")?;
-        let split_at = get_str(arguments, "split_at")?;
-
-        let paths = self.ctx.paths();
-        let frag_path = paths
-            .file_for_id(&fragment_id)
-            .ok_or_else(|| format!("无效的 fragment ID: {fragment_id}"))?;
-        if !frag_path.exists() {
-            return Err(format!("片段 '{fragment_id}' 不存在"));
-        }
-        let content =
-            std::fs::read_to_string(&frag_path).map_err(|e| format!("读取片段失败: {e}"))?;
-        let frag = FragmentFile::parse(&content).map_err(|e| format!("解析片段失败: {e}"))?;
-
-        // 在正文中查找标记
-        let split_byte_idx = frag
-            .text
-            .find(&split_at)
-            .ok_or_else(|| format!("拆分标记未在正文中找到: '{split_at}'"))?;
-        // before 包含标记及其之前的全部内容；切点落在引号内时后移到
-        // 最近的闭合引号，避免拆出"前半缺右引号、后半孤立右引号"的残缺对白
-        let mut end = split_byte_idx + split_at.len();
-        let raw_before = &frag.text[..end];
-        for (open_q, close_q) in [('“', '”'), ('「', '」'), ('『', '』')] {
-            if raw_before.matches(open_q).count() > raw_before.matches(close_q).count() {
-                if let Some(rel) = frag.text[end..].find(close_q) {
-                    end += rel + close_q.len_utf8();
-                }
+    // 在正文中查找标记
+    let split_byte_idx = frag
+        .text
+        .find(split_at)
+        .ok_or_else(|| format!("拆分标记未在正文中找到: '{split_at}'"))?;
+    // before 包含标记及其之前的全部内容；切点落在引号内时后移到
+    // 最近的闭合引号，避免拆出"前半缺右引号、后半孤立右引号"的残缺对白
+    let mut end = split_byte_idx + split_at.len();
+    let raw_before = &frag.text[..end];
+    for (open_q, close_q) in [('“', '”'), ('「', '」'), ('『', '』')] {
+        if raw_before.matches(open_q).count() > raw_before.matches(close_q).count() {
+            if let Some(rel) = frag.text[end..].find(close_q) {
+                end += rel + close_q.len_utf8();
             }
         }
-        // ASCII 双引号按奇偶配对
-        if frag.text[..end].matches('"').count() % 2 == 1 {
-            if let Some(rel) = frag.text[end..].find('"') {
-                end += rel + 1;
-            }
+    }
+    // ASCII 双引号按奇偶配对
+    if frag.text[..end].matches('"').count() % 2 == 1 {
+        if let Some(rel) = frag.text[end..].find('"') {
+            end += rel + 1;
         }
-        let before = frag.text[..end].to_string();
-        // after 是切点之后的内容
-        let after = frag.text[end..].trim_start_matches('\n').to_string();
+    }
+    let before = frag.text[..end].to_string();
+    // after 是切点之后的内容
+    let after = frag.text[end..].trim_start_matches('\n').to_string();
 
-        if after.trim().is_empty() {
-            return Err("拆分标记之后无内容，无法拆分（标记可能已在正文末尾）".to_string());
-        }
+    if after.trim().is_empty() {
+        return Err("拆分标记之后无内容，无法拆分（标记可能已在正文末尾）".to_string());
+    }
 
-        // 从 IR 反查 scene_id
-        let parse_output = self.ctx.parse()?;
-        let sid = StableId::new_unchecked(&fragment_id);
-        let scene_id = parse_output
-            .ir
-            .document
-            .scene_of_fragment(&sid)
-            .ok_or_else(|| format!("片段 '{fragment_id}' 未归属任何场景"))?;
+    // 从 IR 反查 scene_id
+    let parse_output = ctx.parse()?;
+    let sid = StableId::new_unchecked(fragment_id);
+    let scene_id = parse_output
+        .ir
+        .document
+        .scene_of_fragment(&sid)
+        .ok_or_else(|| format!("片段 '{fragment_id}' 未归属任何场景"))?;
 
-        let scene_id_str = scene_id.as_str();
+    let scene_id_str = scene_id.as_str();
 
-        // 原片段写前半
-        let stored = crate::mutations::write_fragment_text_source(
-            &paths,
-            &fragment_id,
-            &before,
-            crate::stats::WriteSource::Ai,
-        )
+    // 原片段写前半
+    let stored = crate::mutations::write_fragment_text_source(
+        &paths,
+        fragment_id,
+        &before,
+        crate::stats::WriteSource::Ai,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 创建新片段（含后半内容）—— create_fragment 会 push 到末尾
+    let new_id = crate::mutations::create_fragment(&paths, scene_id_str, &after)
         .map_err(|e| e.to_string())?;
 
-        // 创建新片段（含后半内容）—— create_fragment 会 push 到末尾
-        let new_id = crate::mutations::create_fragment(&paths, scene_id_str, &after)
-            .map_err(|e| e.to_string())?;
+    // 把新片段移到原片段后面（保持顺序）
+    crate::mutations::insert_fragment_after(&paths, scene_id_str, fragment_id, &new_id)
+        .map_err(|e| e.to_string())?;
 
-        // 把新片段移到原片段后面（保持顺序）
-        crate::mutations::insert_fragment_after(&paths, scene_id_str, &fragment_id, &new_id)
-            .map_err(|e| e.to_string())?;
-
-        let mut msg = format!(
-            "片段已拆分：{fragment_id} 保留前半（{} 字），{new_id} 为后半（{} 字）",
-            crate::workflow::count_words(&before),
-            crate::workflow::count_words(&after)
-        );
-        if let Some(note) = crate::history::fresh_snapshot_note(&paths, &fragment_id, stored) {
-            msg.push_str(&note);
-        }
-        // 原片段只剩前半：若它是断言证据，事实依据可能已随后半移走（best-effort）
-        if let Some(note) = crate::mutations::evidence_usage_note(&paths, &fragment_id, false) {
-            msg.push_str(&note);
-        }
-        // 后半段重跑理解锚定（best-effort，不影响拆分结果）：显式锚点全留在
-        // 前半，后半的指代出场（代词/称谓）与 appears/mentioned 角色需要重新
-        // 识别——确定性文本匹配在解析层自动完成，这里补 LLM 理解层（带时限：
-        // 慢则转后台，回执先行返回，防 MCP 客户端超时误判失败）
-        match super::anchoring::anchor_and_apply_bounded(&self.ctx, &new_id) {
-            Ok(super::anchoring::AnchorRun::Done(o)) => {
-                msg.push_str(&super::format_anchor_note(&o, &paths))
-            }
-            Ok(super::anchoring::AnchorRun::Deferred) => {
-                msg.push_str(&format!(
-                    "\n⏳ 后半段指代锚定超过 {} 秒时限，已转入后台继续（锚点落盘后自动生效）。\
-                     拆分已完成——请勿因本提示重试。\
-                     结果将随你下一次工具调用的回执自动送达，无需主动查询",
-                    super::anchoring::ANCHOR_BUDGET.as_secs()
-                ));
-                msg.push_str(&super::anchoring::backlog_note(&paths));
-            }
-            Err(e) => msg.push_str(&format!("\n（后半段指代锚定跳过：{e}）")),
-        }
-        Ok(msg)
+    let mut msg = format!(
+        "片段已拆分：{fragment_id} 保留前半（{} 字），{new_id} 为后半（{} 字）",
+        crate::workflow::count_words(&before),
+        crate::workflow::count_words(&after)
+    );
+    if let Some(note) = crate::history::fresh_snapshot_note(&paths, fragment_id, stored) {
+        msg.push_str(&note);
     }
+    // 原片段只剩前半：若它是断言证据，事实依据可能已随后半移走（best-effort）
+    if let Some(note) = crate::mutations::evidence_usage_note(&paths, fragment_id, false) {
+        msg.push_str(&note);
+    }
+    // 后半段重跑理解锚定（best-effort，不影响拆分结果）：显式锚点全留在
+    // 前半，后半的指代出场（代词/称谓）与 appears/mentioned 角色需要重新
+    // 识别——确定性文本匹配在解析层自动完成，这里补 LLM 理解层（带时限：
+    // 慢则转后台，回执先行返回，防 MCP 客户端超时误判失败）
+    match super::anchoring::anchor_and_apply_bounded(ctx, &new_id) {
+        Ok(super::anchoring::AnchorRun::Done(o)) => {
+            msg.push_str(&super::format_anchor_note(&o, &paths))
+        }
+        Ok(super::anchoring::AnchorRun::Deferred) => {
+            msg.push_str(&format!(
+                "\n⏳ 后半段指代锚定超过 {} 秒时限，已转入后台继续（锚点落盘后自动生效）。\
+                 拆分已完成——请勿因本提示重试。\
+                 结果将随你下一次工具调用的回执自动送达，无需主动查询",
+                super::anchoring::ANCHOR_BUDGET.as_secs()
+            ));
+            msg.push_str(&super::anchoring::backlog_note(&paths));
+        }
+        Err(e) => msg.push_str(&format!("\n（后半段指代锚定跳过：{e}）")),
+    }
+    Ok(msg)
 }
 
 // ============================================================================
-// merge_fragments
+// merge_fragments — 片段级合并（merge_content(scope=fragment) 的执行体）
 // ============================================================================
 
-pub struct MergeFragmentsTool {
-    ctx: ToolContext,
-}
-impl MergeFragmentsTool {
-    pub fn new(ctx: ToolContext) -> Self {
-        Self { ctx }
+/// 合并两个片段：把第二个片段的正文与锚点合并到第一个，然后删除第二个
+/// （`split_content` 的对偶，`merge_content(scope=fragment)` 的执行体）。
+///
+/// 锚点去重保留；非相邻片段合并可能影响叙事顺序，调用方应优先合并相邻片段。
+pub(super) fn merge_fragments(
+    ctx: &ToolContext,
+    primary_id: &str,
+    secondary_id: &str,
+) -> Result<String, String> {
+    let paths = ctx.paths();
+    crate::mutations::merge_fragments(&paths, primary_id, secondary_id)
+        .map_err(|e| e.to_string())?;
+
+    let mut msg = format!(
+        "片段 {secondary_id} 已合并到 {primary_id}（正文与锚点已合并，{secondary_id} 已删除）"
+    );
+    // 被合并的片段已删除：若它是断言证据，证据随片段悬空（best-effort）
+    if let Some(note) = crate::mutations::evidence_usage_note(&paths, secondary_id, true) {
+        msg.push_str(&note);
     }
-}
-
-impl Tool for MergeFragmentsTool {
-    fn definition(&self) -> ToolDef {
-        ToolDef {
-            name: "merge_fragments".into(),
-            description: "合并两个片段：把第二个片段的正文与锚点合并到第一个，然后删除第二个。\
-            锚点会去重保留。建议合并相邻片段（非相邻片段合并可能影响叙事顺序）。\
-            合并前请先 read_fragment_text 确认两者内容。"
-                .into(),
-            parameters: object_schema(vec![
-                (
-                    "primary_id",
-                    "string",
-                    "合并目标片段 ID（保留此片段，内容追加到其后）",
-                    true,
-                ),
-                (
-                    "secondary_id",
-                    "string",
-                    "被合并的片段 ID（内容合并到 primary 后删除）",
-                    true,
-                ),
-            ]),
-        }
-    }
-
-    fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
-        let primary_id = get_str(arguments, "primary_id")?;
-        let secondary_id = get_str(arguments, "secondary_id")?;
-
-        let paths = self.ctx.paths();
-        crate::mutations::merge_fragments(&paths, &primary_id, &secondary_id)
-            .map_err(|e| e.to_string())?;
-
-        let mut msg = format!(
-            "片段 {secondary_id} 已合并到 {primary_id}（正文与锚点已合并，{secondary_id} 已删除）"
-        );
-        // 被合并的片段已删除：若它是断言证据，证据随片段悬空（best-effort）
-        if let Some(note) = crate::mutations::evidence_usage_note(&paths, &secondary_id, true) {
-            msg.push_str(&note);
-        }
-        Ok(msg)
-    }
+    Ok(msg)
 }
 
 // ============================================================================
@@ -2962,25 +2893,24 @@ impl Tool for MoveFragmentTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "move_fragment".into(),
-            description: "调整片段在场景内的顺序。direction：up（前移一位）/ down（后移一位）/ \
-            to_first（移到最前）/ to_last（移到最后）；跨多位移动用 position 直接指定\
-            目标位置（1-based，提供时忽略 direction）。用于重排叙事节奏。"
+            description: "调整片段在场景内的顺序，用于重排叙事节奏：direction 移动一位或到首尾；\
+            跨多位移动用 position 直接指定目标位置（1-based，提供时忽略 direction）。"
                 .into(),
             parameters: object_schema(vec![
-                ("fragment_id", "string", "要移动的片段 ID", true),
-                (
+                ("fragment_id", "string", "要移动的片段 ID", true).into(),
+                Prop::enumerated(
                     "direction",
-                    "string",
-                    "移动方向：up / down / to_first / to_last（与 position 二选一）",
+                    &["up", "down", "to_first", "to_last"],
+                    "移动方向（与 position 二选一）",
                     false,
                 ),
                 (
                     "position",
                     "string",
-                    "目标位置（1-based，1=最前；场景内有几个片段就有效到几）。\
-                    跨多位移动时直接指定，提供时忽略 direction",
+                    "目标位置（1-based，1=最前；场景内有几个片段就有效到几）",
                     false,
-                ),
+                )
+                    .into(),
             ]),
         }
     }
@@ -3293,6 +3223,7 @@ pub fn knowledge_matrix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::{MergeContentTool, SplitContentTool};
     use std::sync::Arc;
     use story_ai_runtime::provider::{
         AiError, GenerateRequest, GenerateResponse, StopReason, TokenUsage,
@@ -3623,6 +3554,162 @@ fragments = []
             .unwrap_err();
         assert!(err.contains("无可继承"), "{err}");
         assert!(err.contains("正文已写入"), "{err}");
+    }
+
+    /// 写入正文时顺带写 scene_time：与 update_scene 同一口径——只给时间锚时
+    /// 保留本场景已有的间隔；「同上」继承时间锚但保留本场景自己的间隔，
+    /// 不带来源场景的间隔
+    #[test]
+    fn write_fragment_scene_time_merges_with_existing_gap() {
+        let tmp = setup_test_project();
+        let dir = tmp.path();
+        let structure = r#"[book]
+id = "b_root"
+title = "测试"
+chapters = ["ch_01"]
+
+[chapter.ch_01]
+title = "第一章"
+scenes = ["sc_01_01", "sc_01_02"]
+
+[scene.sc_01_01]
+title = "开场"
+fragments = []
+
+[scene.sc_01_01.story_time]
+anchor = "翌日清晨"
+gap = "半月"
+
+[scene.sc_01_02]
+title = "后续"
+fragments = []
+
+[scene.sc_01_02.story_time]
+gap = "一个月"
+"#;
+        std::fs::write(dir.join("structure.toml"), structure).unwrap();
+        let paths = story_project_format::ProjectPaths::new(dir);
+        let tool = WriteFragmentTextTool::new(ToolContext::new(dir.to_path_buf()));
+        let time_of = |scene: &str| {
+            crate::mutations::load_structure(&paths).unwrap().scene[scene]
+                .story_time
+                .clone()
+                .unwrap_or_default()
+        };
+
+        // 只给时间锚：本场景已有的间隔保留
+        let res = tool
+            .execute(&serde_json::json!({
+                "scene_id": "sc_01_02",
+                "text": "只改时间锚的正文。",
+                "scene_time": "1023-9-15"
+            }))
+            .unwrap();
+        assert!(res.contains("已同步场景元数据"), "{res}");
+        let st = time_of("sc_01_02");
+        assert_eq!((st.year, st.month, st.day), (Some(1023), Some(9), Some(15)));
+        assert_eq!(
+            st.gap.as_deref(),
+            Some("一个月"),
+            "只给时间锚不得清掉本场景的间隔"
+        );
+
+        // 「同上」：继承来源场景的时间锚，间隔仍是本场景自己的（不是来源场景的「半月」）
+        let res = tool
+            .execute(&serde_json::json!({
+                "scene_id": "sc_01_02",
+                "text": "时间与前一场相同的正文。",
+                "scene_time": "同上"
+            }))
+            .unwrap();
+        assert!(res.contains("继承上一场景"), "{res}");
+        let st = time_of("sc_01_02");
+        assert_eq!(st.anchor.as_deref(), Some("翌日清晨"));
+        assert!(st.year.is_none());
+        assert_eq!(
+            st.gap.as_deref(),
+            Some("一个月"),
+            "「同上」不得继承来源场景的间隔"
+        );
+
+        // 显式清除：只清时间锚，间隔留着（表还在）
+        tool.execute(&serde_json::json!({
+            "scene_id": "sc_01_02",
+            "text": "清掉时间锚的正文。",
+            "scene_time": ""
+        }))
+        .unwrap();
+        let st = time_of("sc_01_02");
+        assert!(
+            st.anchor.is_none() && st.year.is_none(),
+            "scene_time=\"\" 只清时间锚"
+        );
+        assert_eq!(st.gap.as_deref(), Some("一个月"));
+
+        // 来源场景不受影响
+        let st = time_of("sc_01_01");
+        assert_eq!(
+            (st.anchor.as_deref(), st.gap.as_deref()),
+            (Some("翌日清晨"), Some("半月"))
+        );
+    }
+
+    /// 「同上」只认带时间锚的场景：前面只有间隔的表不算，找不到时明确报错
+    /// （正文已写入）；清空后不留下空的 story_time 表
+    #[test]
+    fn write_fragment_scene_time_inherit_skips_gap_only_source() {
+        let tmp = setup_test_project();
+        let dir = tmp.path();
+        let structure = r#"[book]
+id = "b_root"
+title = "测试"
+chapters = ["ch_01"]
+
+[chapter.ch_01]
+title = "第一章"
+scenes = ["sc_01_01", "sc_01_02", "sc_01_03"]
+
+[scene.sc_01_01]
+title = "只有间隔"
+fragments = []
+
+[scene.sc_01_01.story_time]
+gap = "三天"
+
+[scene.sc_01_02]
+title = "没有时间"
+fragments = []
+
+[scene.sc_01_03]
+title = "目标"
+fragments = []
+"#;
+        std::fs::write(dir.join("structure.toml"), structure).unwrap();
+        let paths = story_project_format::ProjectPaths::new(dir);
+        let tool = WriteFragmentTextTool::new(ToolContext::new(dir.to_path_buf()));
+
+        // 前面只有一个「只设了间隔」的场景：不是可继承的时间锚
+        let err = tool
+            .execute(&serde_json::json!({
+                "scene_id": "sc_01_03",
+                "text": "前面没有任何带时间锚的场景。",
+                "scene_time": "同上"
+            }))
+            .unwrap_err();
+        assert!(err.contains("无可继承"), "{err}");
+        assert!(err.contains("时间锚"), "{err}");
+        assert!(err.contains("正文已写入"), "{err}");
+
+        // 清除一个本来就没有时间的场景：不留下空表
+        tool.execute(&serde_json::json!({
+            "scene_id": "sc_01_02",
+            "text": "本来就没有时间的场景。",
+            "scene_time": ""
+        }))
+        .unwrap();
+        let structure = crate::mutations::load_structure(&paths).unwrap();
+        assert!(structure.scene["sc_01_02"].story_time.is_none());
+        assert!(!structure.scene["sc_01_03"].story_time.is_some());
     }
 
     #[test]
@@ -3969,7 +4056,10 @@ fragments = []
         assert!(result.is_err(), "截断时应返回错误");
         let err = result.unwrap_err();
         assert!(err.contains("截断"), "错误信息应说明被截断: {err}");
-        assert!(err.contains("split_fragment"), "应建议拆分片段: {err}");
+        assert!(
+            err.contains("split_content(scope=fragment)"),
+            "应建议拆分片段: {err}"
+        );
 
         // 原文不应被覆盖（残缺内容不写盘）
         let content = std::fs::read_to_string(tmp.path().join("fragments/f_0001.md")).unwrap();
@@ -3979,7 +4069,7 @@ fragments = []
         );
     }
 
-    // —— split_fragment ——
+    // —— split_content(scope=fragment) ——
 
     #[test]
     fn split_fragment_at_marker() {
@@ -3995,11 +4085,11 @@ fragments = []
             }))
             .unwrap();
 
-        let tool = SplitFragmentTool::new(ctx);
+        let tool = SplitContentTool::new(ctx);
         let result = tool
             .execute(&serde_json::json!({
-                "fragment_id": "f_0001",
-                "split_at": "雨声骤响。"
+                "scope": "fragment", "id": "f_0001",
+                "at": "雨声骤响。"
             }))
             .unwrap();
         assert!(result.contains("已拆分"));
@@ -4036,11 +4126,11 @@ fragments = []
             .unwrap();
 
         // 拆分第一个片段：后半（f_0003）应紧跟 f_0001，排在 f_0002（天快亮）之前
-        let tool = SplitFragmentTool::new(ctx);
+        let tool = SplitContentTool::new(ctx);
         let result = tool
             .execute(&serde_json::json!({
-                "fragment_id": "f_0001",
-                "split_at": "雨声骤响。"
+                "scope": "fragment", "id": "f_0001",
+                "at": "雨声骤响。"
             }))
             .unwrap();
         assert!(result.contains("已拆分"), "{result}");
@@ -4072,16 +4162,16 @@ fragments = []
             }))
             .unwrap();
 
-        let tool = SplitFragmentTool::new(ctx);
+        let tool = SplitContentTool::new(ctx);
         let result = tool.execute(&serde_json::json!({
-            "fragment_id": "f_0001",
-            "split_at": "不存在的标记"
+            "scope": "fragment", "id": "f_0001",
+                "at": "不存在的标记"
         }));
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("未在正文中找到"));
     }
 
-    // —— merge_fragments ——
+    // —— merge_content(scope=fragment) ——
 
     #[test]
     fn merge_fragments_combines() {
@@ -4104,10 +4194,10 @@ fragments = []
             }))
             .unwrap();
 
-        let tool = MergeFragmentsTool::new(ctx);
+        let tool = MergeContentTool::new(ctx);
         let result = tool
             .execute(&serde_json::json!({
-                "primary_id": "f_0001",
+                "scope": "fragment", "primary_id": "f_0001",
                 "secondary_id": "f_0002"
             }))
             .unwrap();
@@ -4127,9 +4217,9 @@ fragments = []
     fn merge_fragments_same_id_errors() {
         let tmp = setup_test_project();
         let ctx = ToolContext::new(tmp.path().to_path_buf());
-        let tool = MergeFragmentsTool::new(ctx);
+        let tool = MergeContentTool::new(ctx);
         let result = tool.execute(&serde_json::json!({
-            "primary_id": "f_0001",
+            "scope": "fragment", "primary_id": "f_0001",
             "secondary_id": "f_0001"
         }));
         assert!(result.is_err());
@@ -4337,11 +4427,11 @@ fragments = []
             }))
             .unwrap();
 
-        let tool = SplitFragmentTool::new(ctx);
+        let tool = SplitContentTool::new(ctx);
         let result = tool
             .execute(&serde_json::json!({
-                "fragment_id": "f_0001",
-                "split_at": "雨声骤响。"
+                "scope": "fragment", "id": "f_0001",
+                "at": "雨声骤响。"
             }))
             .unwrap();
         assert!(result.contains("已拆分"), "{result}");
@@ -4389,9 +4479,9 @@ fragments = []
         assert!(msg.contains("替换 1 处"), "返回信息: {msg}");
 
         // 验证内容确实改了
-        let read = ReadFragmentTextTool::new(ctx);
+        let read = ReadTextTool::new(ctx);
         let out = read
-            .execute(&serde_json::json!({ "fragment_id": "f_0001" }))
+            .execute(&serde_json::json!({ "scope": "fragment", "id": "f_0001" }))
             .unwrap();
         assert!(out.contains("冰雨如鞭般抽打在脸上"));
         assert!(!out.contains("雨水顺着发梢滴落"));
@@ -4468,9 +4558,9 @@ fragments = []
         let msg = result.unwrap();
         assert!(msg.contains("替换 3 处"), "应替换 3 处: {msg}");
 
-        let read = ReadFragmentTextTool::new(ctx);
+        let read = ReadTextTool::new(ctx);
         let out = read
-            .execute(&serde_json::json!({ "fragment_id": "f_0001" }))
+            .execute(&serde_json::json!({ "scope": "fragment", "id": "f_0001" }))
             .unwrap();
         assert_eq!(out.matches("她").count(), 3);
         assert!(!out.contains("他抬头") && !out.contains("他叹") && !out.contains("他转"));
@@ -4504,9 +4594,9 @@ fragments = []
 
         assert!(result.is_ok(), "空 new_text 应删除片段: {:?}", result);
 
-        let read = ReadFragmentTextTool::new(ctx);
+        let read = ReadTextTool::new(ctx);
         let out = read
-            .execute(&serde_json::json!({ "fragment_id": "f_0001" }))
+            .execute(&serde_json::json!({ "scope": "fragment", "id": "f_0001" }))
             .unwrap();
         assert!(out.contains("走了出去。"));
         assert!(!out.contains("没有回头"));
@@ -4537,11 +4627,11 @@ fragments = []
     }
 
     // ------------------------------------------------------------------------
-    // read_scene_full_text
+    // read_text(scope=scene)
     // ------------------------------------------------------------------------
 
     #[test]
-    fn read_scene_full_text_joins_fragments_in_order() {
+    fn read_text_scene_joins_fragments_in_order() {
         let (tmp, ctx, _fid) = setup_fragment("第一段正文。");
         // 再写一个片段，验证顺序拼合与汇总
         let create = WriteFragmentTextTool::new(ctx.clone());
@@ -4552,9 +4642,9 @@ fragments = []
             }))
             .unwrap();
 
-        let tool = ReadSceneFullTextTool::new(ctx);
+        let tool = ReadTextTool::new(ctx);
         let out = tool
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+            .execute(&serde_json::json!({ "scope": "scene", "id": "sc_01_01" }))
             .unwrap();
         assert!(out.contains("第一段正文。"), "{out}");
         assert!(out.contains("第二段正文。"), "{out}");
@@ -4569,18 +4659,18 @@ fragments = []
     }
 
     #[test]
-    fn read_scene_full_text_empty_scene_and_missing_scene() {
+    fn read_text_scene_empty_scene_and_missing_scene() {
         let tmp = setup_test_project();
         write_structure_with_scene(tmp.path()); // 场景无片段
         let ctx = ToolContext::new(tmp.path().to_path_buf());
 
-        let tool = ReadSceneFullTextTool::new(ctx);
+        let tool = ReadTextTool::new(ctx);
         let empty = tool
-            .execute(&serde_json::json!({ "scene_id": "sc_01_01" }))
+            .execute(&serde_json::json!({ "scope": "scene", "id": "sc_01_01" }))
             .unwrap();
         assert!(empty.contains("暂无片段"), "{empty}");
 
-        let missing = tool.execute(&serde_json::json!({ "scene_id": "sc_99_99" }));
+        let missing = tool.execute(&serde_json::json!({ "scope": "scene", "id": "sc_99_99" }));
         assert!(missing.is_err());
     }
 
@@ -4784,9 +4874,9 @@ fragments = []
         assert!(msg.contains("核对"), "回执应建议核对: {msg}");
 
         // 正文应是新文本，且被替换的正是原句而非邻句
-        let read = ReadFragmentTextTool::new(ctx);
+        let read = ReadTextTool::new(ctx);
         let out = read
-            .execute(&serde_json::json!({ "fragment_id": "f_0001" }))
+            .execute(&serde_json::json!({ "scope": "fragment", "id": "f_0001" }))
             .unwrap();
         assert!(out.contains("冰雨如鞭般抽打在脸上"), "{out}");
         assert!(out.contains("林风推开门"), "邻句不应被波及: {out}");
@@ -4842,8 +4932,8 @@ fragments = []
             .expect("不应 panic，近似匹配应成功");
         assert!(msg.contains("近似匹配"), "{msg}");
 
-        let out = ReadFragmentTextTool::new(ctx)
-            .execute(&serde_json::json!({ "fragment_id": fid }))
+        let out = ReadTextTool::new(ctx)
+            .execute(&serde_json::json!({ "scope": "fragment", "id": fid }))
             .unwrap();
         assert!(out.contains("檐角的雨滴落了三声。"), "替换应生效: {out}");
         assert!(out.contains("他摆了摆手"), "邻句不应被波及: {out}");
@@ -4912,11 +5002,11 @@ race = "星辰精灵"
         }))
         .unwrap();
 
-        let split = SplitFragmentTool::new(ctx);
+        let split = SplitContentTool::new(ctx);
         let res = split
             .execute(&serde_json::json!({
-                "fragment_id": "f_0001",
-                "split_at": "我去讨个人情。"
+                "scope": "fragment", "id": "f_0001",
+                "at": "我去讨个人情。"
             }))
             .unwrap();
         assert!(res.contains("片段已拆分"), "{res}");
@@ -4965,10 +5055,12 @@ race = "星辰精灵"
         assert!(content.contains("entity: c_0001"), "{content}");
         assert!(content.contains("role: appears"), "{content}");
 
-        let rm = crate::tools::structure::RemoveFragmentAnchorTool::new(ctx);
+        // op=remove：移除锚点（合并前是独立的 remove_fragment_anchor）
+        let rm = crate::tools::SetFragmentAnchorTool::new(ctx);
         rm.execute(&serde_json::json!({
             "fragment_id": "f_0001",
-            "entity_id": "c_0001"
+            "entity_id": "c_0001",
+            "op": "remove"
         }))
         .unwrap();
         let content = std::fs::read_to_string(dir.join("fragments/f_0001.md")).unwrap();
@@ -5253,5 +5345,93 @@ race = "星辰精灵"
         assert!(parse_thread_advance(":planted").is_err());
         let err = parse_thread_advance("t_001:bogus").unwrap_err();
         assert!(err.contains("非法"), "{err}");
+    }
+
+    /// read_text：scope 决定粒度，未知 scope 报错
+    #[test]
+    fn read_text_scope_selects_fragment_or_scene() {
+        let tmp = setup_test_project();
+        let dir = tmp.path();
+        let paths = story_project_format::ProjectPaths::new(dir);
+        let ch = crate::mutations::create_chapter(&paths, "第一章").unwrap();
+        let sc = crate::mutations::create_scene(&paths, &ch, "场景", None).unwrap();
+        let fid = crate::mutations::create_fragment(&paths, &sc, "他推门进来。").unwrap();
+        let tool = ReadTextTool::new(ToolContext::new(dir.to_path_buf()));
+
+        let fragment = tool
+            .execute(&serde_json::json!({ "scope": "fragment", "id": fid }))
+            .unwrap();
+        assert!(fragment.starts_with(&format!("片段 {fid}:")), "{fragment}");
+        let scene = tool
+            .execute(&serde_json::json!({ "scope": "scene", "id": sc }))
+            .unwrap();
+        assert!(scene.contains(&format!("场景 {sc}《")), "{scene}");
+        assert!(scene.contains("他推门进来。"), "{scene}");
+
+        let err = tool
+            .execute(&serde_json::json!({ "scope": "chapter", "id": ch }))
+            .unwrap_err();
+        assert!(err.contains("scope 需为 fragment / scene"), "{err}");
+    }
+
+    /// get_threads(thread_id) 返回单条详情；列表按 limit/offset 分页并说明范围
+    #[test]
+    fn get_threads_detail_and_paging() {
+        let tmp = setup_test_project();
+        let paths = story_project_format::ProjectPaths::new(tmp.path());
+        let mut ids = Vec::new();
+        for i in 1..=3 {
+            ids.push(
+                crate::mutations::create_thread(
+                    &paths,
+                    &format!("线索{i}"),
+                    "描述",
+                    "minor",
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        let tool = GetThreadsTool::new(ToolContext::new(tmp.path().to_path_buf()));
+
+        // 单条详情
+        let detail = tool
+            .execute(&serde_json::json!({ "thread_id": ids[0] }))
+            .unwrap();
+        assert!(detail.contains("线索详情:"), "{detail}");
+        assert!(detail.contains("线索1"), "{detail}");
+        let err = tool
+            .execute(&serde_json::json!({ "thread_id": "t_none" }))
+            .unwrap_err();
+        assert!(err.contains("不存在"), "{err}");
+
+        // 列表分页：首页 2 条，尾注说明范围与下一页
+        let page1 = tool.execute(&serde_json::json!({ "limit": 2 })).unwrap();
+        assert!(
+            page1.contains("找到 3 条线索（共 3 条，显示第 1–2 条；还有 1 条未列出，传 offset=2"),
+            "{page1}"
+        );
+        assert!(!page1.contains("线索3"), "{page1}");
+        let page2 = tool
+            .execute(&serde_json::json!({ "limit": 2, "offset": 2 }))
+            .unwrap();
+        assert!(page2.contains("线索3"), "{page2}");
+        assert!(page2.contains("显示第 3–3 条"), "{page2}");
+        assert!(!page2.contains("还有"), "{page2}");
+        // 一页列全：与未分页时的输出完全一致（无尾注）
+        let all = tool.execute(&serde_json::json!({})).unwrap();
+        assert!(all.contains("找到 3 条线索:"), "{all}");
+        // offset 恰好等于 / 超出总量：明确回报，不再出现「第 4–3 条」
+        for offset in [3usize, 50] {
+            let out = tool
+                .execute(&serde_json::json!({ "offset": offset }))
+                .unwrap();
+            assert!(
+                out.contains(&format!("共 3 条线索；offset={offset} 已超出范围")),
+                "{out}"
+            );
+        }
     }
 }

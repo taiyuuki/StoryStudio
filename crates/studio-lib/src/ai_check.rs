@@ -737,7 +737,7 @@ fn check_text_inner(
     if matches!(response.stop_reason, StopReason::MaxTokens) {
         return Err(StudioError::Ai(format!(
             "检测结果被截断（达到 max_tokens={max_tokens} 上限）。\
-            原文 {char_count} 字过长，建议用 split_fragment 拆分后再检测。"
+            原文 {char_count} 字过长，建议用 split_content(scope=fragment) 拆分后再检测。"
         )));
     }
 

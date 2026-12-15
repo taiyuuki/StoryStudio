@@ -716,14 +716,18 @@ export interface WriteStreamMsg {
 export type AgentEventKind
     = 'ai' | 'ask' | 'compacted' | 'error' | 'plan' | 'planProgress' | 'reasoning' | 'retrying' | 'toolCall' | 'toolResult' | 'user'
 
+/** Agent 流式事件。
+ *  toolCallId 是工具调用 ID：toolCall / toolResult / 工具失败的 error 事件带同一个值，
+ *  据此把调用与结果精确配对（同一轮可能有多个同名工具并发执行） */
 export interface AgentEventDto {
-    kind:     AgentEventKind | string
-    text:     string
-    tool:     string | null
-    detail:   string | null
-    options:  string[]
-    promptId: string | null
-    extra:    Record<string, unknown> | null
+    kind:       AgentEventKind | string
+    text:       string
+    tool:       string | null
+    toolCallId: string | null
+    detail:     string | null
+    options:    string[]
+    promptId:   string | null
+    extra:      Record<string, unknown> | null
 }
 
 export interface AgentTraceDto {

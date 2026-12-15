@@ -15,7 +15,7 @@ use story_project_format::EntityFile;
 
 use super::{
     check_index, get_index, get_json_array_opt, get_str, get_str_opt, normalize_object_items,
-    object_schema, ToolContext,
+    object_schema, Prop, ToolContext,
 };
 
 // ============================================================================
@@ -35,12 +35,10 @@ impl Tool for GetWorldviewTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "get_worldview".into(),
-            description: "读取世界观设定，可用 section 过滤：concepts=基础概念（worldview/concepts.toml）、\
-            systems=体系设定（worldview/systems.toml）、timeline=纪元历法（worldview/timeline.toml，\
-            填写场景 story_time 历法标签前先看这一节）、locations=地理（entities/locations/）、\
-            organizations=势力（entities/organizations/）。\
-            长篇后期地点/势力较多时建议按需过滤（单个地点/势力也可用 search_entities 检索、\
-            get_entity_detail 查详情），避免全量输出过长被截断。"
+            description: "读取世界观设定，可用 section 过滤（逗号分隔多选）：\
+            concepts=基础概念、systems=体系设定、timeline=纪元历法（填场景 story_time 历法标签前先看这一节）、\
+            locations=地理、organizations=势力。地点/势力较多时建议按需过滤；\
+            查单个条目用 search_entities / get_entity_detail。"
                 .into(),
             parameters: object_schema(vec![(
                 "section",
@@ -279,25 +277,30 @@ impl Tool for SetWorldviewItemTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "set_worldview_item".into(),
-            description: "添加世界观条目（设计层文档）。section 指定类型：concept=基础概念, system=体系设定。\
+            description: "添加世界观条目，由 section 指定类型：concept=基础概念，system=体系设定。\
             永远是追加新条目。地理与势力不是世界观条目——用 create_entity(kind=location/organization)。\
             生成整套世界观时用 items 批量传入，一次写完。"
                 .into(),
             parameters: object_schema(vec![
-                ("section", "string", "条目类型: concept / system（单条添加时必填）", false),
-                ("name", "string", "名称（全部类型通用）", false),
-                ("category", "string", "概念分类（section=concept）", false),
-                ("summary", "string", "摘要（全部类型通用）", false),
-                ("details", "string", "详细说明（section=concept）", false),
-                ("kind", "string", "体系类型: cultivation/magic/technology/power（section=system）", false),
-                ("levels", "string", "等级划分，如「炼气→筑基→金丹」（section=system）", false),
-                ("rules", "string", "规则与代价（section=system）", false),
+                Prop::enumerated(
+                    "section",
+                    &["concept", "system"],
+                    "条目类型（单条添加时必填）",
+                    false,
+                ),
+                ("name", "string", "名称", false).into(),
+                ("category", "string", "概念分类（concept）", false).into(),
+                ("summary", "string", "摘要", false).into(),
+                ("details", "string", "详细说明（concept）", false).into(),
+                ("kind", "string", "体系类型，常用：cultivation / magic / technology / power（system）", false).into(),
+                ("levels", "string", "等级划分，如「炼气→筑基→金丹」（system）", false).into(),
+                ("rules", "string", "规则与代价（system）", false).into(),
                 (
                     "items",
                     "object-array",
-                    "批量添加：数组，每项为原生 JSON 对象 {\"section\": \"concept|system\", \"name\": \"...\", ...各类型字段}。与 section+单条字段二选一",
+                    "批量添加（与 section + 单条字段二选一）：对象数组，每项含 section 及该类型对应字段（同上）",
                     false,
-                ),
+                ).into(),
             ]),
         }
     }
@@ -404,24 +407,25 @@ impl Tool for UpdateWorldviewItemTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "update_worldview_item".into(),
-            description: "修改世界观中已有的条目（基础概念/体系设定）。先 get_worldview 获取序号，\
+            description: "修改世界观中已有的条目（基础概念/体系设定）：先 get_worldview 获取序号，\
             再用 index 指定要修改的条目，只更新提供的字段。地理与势力的修改走实体工具。"
                 .into(),
             parameters: object_schema(vec![
-                ("section", "string", "条目类型: concept / system", true),
+                Prop::enumerated("section", &["concept", "system"], "条目类型", true),
                 (
                     "index",
                     "integer",
                     "条目序号（1-based，对应 get_worldview 显示的编号）",
                     true,
-                ),
-                ("name", "string", "名称（全部类型通用）", false),
-                ("category", "string", "概念分类（concept）", false),
-                ("summary", "string", "摘要（全部类型通用）", false),
-                ("details", "string", "详细说明（concept）", false),
-                ("kind", "string", "体系类型（system）", false),
-                ("levels", "string", "等级划分（system）", false),
-                ("rules", "string", "规则与代价（system）", false),
+                )
+                    .into(),
+                ("name", "string", "名称", false).into(),
+                ("category", "string", "概念分类（concept）", false).into(),
+                ("summary", "string", "摘要", false).into(),
+                ("details", "string", "详细说明（concept）", false).into(),
+                ("kind", "string", "体系类型（system）", false).into(),
+                ("levels", "string", "等级划分（system）", false).into(),
+                ("rules", "string", "规则与代价（system）", false).into(),
             ]),
         }
     }
@@ -525,13 +529,14 @@ impl Tool for DeleteWorldviewItemTool {
             再用 index 指定要删除的条目。地理与势力的删除走 delete_entity。"
                 .into(),
             parameters: object_schema(vec![
-                ("section", "string", "条目类型: concept / system", true),
+                Prop::enumerated("section", &["concept", "system"], "条目类型", true),
                 (
                     "index",
                     "integer",
                     "条目序号（1-based，对应 get_worldview 显示的编号）",
                     true,
-                ),
+                )
+                    .into(),
             ]),
         }
     }
@@ -643,7 +648,8 @@ impl Tool for SetTimelineErasTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "set_timeline_eras".into(),
-            description: "设置项目的纪元历法（worldview/timeline.toml 的 eras，早→晚有序数组，整体替换）。历法标签锚只有命中纪元名才可被时间线倒流校验比较——奇幻/仙侠项目先建历法再填 story_time 标签。            用纯数字年锚的项目无需设置。"
+            description: "设置项目的纪元历法（早→晚有序数组，整体替换）。历法标签锚只有命中纪元名才可被\
+            时间线倒流校验比较——奇幻/仙侠项目先建历法再填 story_time 标签。用纯数字年锚的项目无需设置。"
                 .into(),
             parameters: object_schema(vec![(
                 "eras",

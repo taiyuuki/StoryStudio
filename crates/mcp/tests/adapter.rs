@@ -49,6 +49,11 @@ const MUTATING_TOOLS: &[&str] = &[
     "set_outline_item",
     "merge_entities",
     "split_scene",
+    "split_content",
+    "merge_content",
+    "set_fragment_anchor",
+    // 兼容工具：保留独立执行体，写分类在注册点声明
+    "save_scene_summaries",
     // 回归：现场生成的场景摘要会写回 structure.toml —— 只读模式下暴露它，
     // 等于让 --read-only 服务改稿件，同时闸门还会按读锁放行（读写并发）
     "get_story_recap",

@@ -7,8 +7,8 @@ use story_project_format::outline_file::{ArcDef, ConflictDef, StorylineDef, Volu
 use story_project_format::{EntityFile, OutlineFile};
 
 use super::{
-    check_index, get_index, get_json_array_opt, get_str, get_str_array_opt, get_str_opt,
-    normalize_object_items, object_schema, ToolContext,
+    check_index, get_index, get_json_array_opt, get_str, get_str_array_opt, get_str_opt, no_args,
+    normalize_object_items, object_schema, Prop, ToolContext,
 };
 
 // ============================================================================
@@ -28,27 +28,49 @@ impl Tool for UpdateEntityTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "update_entity".into(),
-            description: "更新已有实体的属性。根据实体 ID 前缀自动识别类型（c_=角色 / l_=地点 / i_=道具 / o_=组织），只更新提供的字段。".into(),
+            description:
+                "更新已有实体的属性，按 ID 前缀识别类型，只更新提供的字段；改名用 display_name。"
+                    .into(),
             parameters: object_schema(vec![
                 ("entity_id", "string", "实体 ID", true),
                 ("display_name", "string", "新显示名称", false),
-                ("aliases", "array", "别名列表（原生数组或逗号分隔字符串）", false),
+                (
+                    "aliases",
+                    "array",
+                    "别名列表（原生数组或逗号分隔字符串）",
+                    false,
+                ),
                 ("gender", "string", "性别（角色）", false),
                 ("occupation", "string", "职业（角色）", false),
                 ("birth_year", "string", "出生年份（角色，整数）", false),
-                ("appearance", "string", "外貌描述（角色）", false),
+                ("appearance", "string", "外貌（角色）", false),
                 ("background", "string", "背景故事（角色）", false),
-                ("personality", "string", "性格描述（角色，多行自由文本）", false),
-                ("habits", "string", "习性：口头禅、惯用手、小动作等（角色，多行自由文本）", false),
+                ("personality", "string", "性格（角色）", false),
+                ("habits", "string", "习性：口头禅、小动作等（角色）", false),
                 ("race", "string", "种族（角色）", false),
                 ("parent", "string", "父地点 ID（地点）", false),
-                ("geo_kind", "string", "地理类型（地点，常见值 city/town/village/mountain/forest/ruins/realm 等，可自定）", false),
+                (
+                    "geo_kind",
+                    "string",
+                    "地理类型（地点，如 city/town/mountain/forest/ruins，可自定）",
+                    false,
+                ),
                 ("position", "string", "地理位置描述（地点）", false),
-                ("item_kind", "string", "道具类型（道具，如 weapon/potion）", false),
-                ("grade", "string", "品级（道具，如 legendary/common）", false),
+                (
+                    "item_kind",
+                    "string",
+                    "类型（道具，如 weapon/potion）",
+                    false,
+                ),
+                (
+                    "grade",
+                    "string",
+                    "品级（道具，如 legendary/common）",
+                    false,
+                ),
                 ("item_description", "string", "道具描述", false),
                 ("abilities", "string", "能力/效果描述（道具）", false),
-                ("unique", "boolean", "是否为唯一道具/神器（传 true/false）", false),
+                ("unique", "boolean", "是否为唯一道具/神器", false),
             ]),
         }
     }
@@ -193,9 +215,9 @@ impl Tool for GetOutlineTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "get_outline".into(),
-            description: "读取故事大纲（outline.toml）：故事梗概、卷结构、角色弧线、故事线。"
+            description: "读取故事大纲：故事概要（标题/类型/前提/背景等）、卷结构、角色弧线、故事线、冲突关系。"
                 .into(),
-            parameters: object_schema(vec![]),
+            parameters: no_args(),
         }
     }
 
@@ -350,36 +372,41 @@ impl Tool for SetOutlineItemTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "set_outline_item".into(),
-            description: "设置/添加大纲内容。通过 section 参数指定操作类型：story=故事元信息, volume=添加卷, arc=添加角色弧线, storyline=添加故事线, conflict=添加冲突关系。\
-            生成整套大纲（多卷/多弧线/多冲突）时用 items 批量传入，一次写完。"
+            description: "设置/添加大纲内容，由 section 指定：story=故事元信息，volume=卷，arc=角色弧线，storyline=故事线，\
+            conflict=冲突关系（后四类为追加）。生成整套大纲时用 items 批量传入。"
                 .into(),
             parameters: object_schema(vec![
-                ("section", "string", "操作类型: story / volume / arc / storyline / conflict（单条时必填）", false),
-                ("title", "string", "故事标题（section=story）", false),
-                ("genre", "string", "类型（section=story）", false),
-                ("premise", "string", "前提设定（section=story）", false),
-                ("theme", "string", "主题（section=story 或 volume）", false),
-                ("setting", "string", "背景设定（section=story）", false),
-                ("time_span", "string", "时间跨度（section=story）", false),
-                ("audience", "string", "目标读者（section=story）", false),
-                ("pov", "string", "叙事视角，如：第三人称限知（section=story）", false),
-                ("style", "string", "文风基调，如：热血 / 轻松（section=story）", false),
-                ("target_words", "string", "目标字数（section=story，如 800000 表示约 80 万字）", false),
-                ("chapter_words", "string", "单章字数（section=story，1000-10000，超出会收敛到边界）", false),
-                ("name", "string", "名称（section=volume/arc/storyline/conflict）", false),
-                ("summary", "string", "摘要（section=volume/arc/storyline/conflict）", false),
-                ("character", "string", "角色 ID（section=arc）", false),
-                ("stages", "string", "弧线阶段描述（section=arc）", false),
-                ("thread", "string", "关联的线索 ID（section=storyline，可选——故事线不强制绑定线索）", false),
-                ("kind", "string", "冲突类型: character/faction/internal/cosmic（section=conflict）", false),
-                ("parties", "string", "冲突双方描述（section=conflict）", false),
-                ("climax", "string", "冲突高潮所在的卷（section=conflict）", false),
+                Prop::enumerated(
+                    "section",
+                    &["story", "volume", "arc", "storyline", "conflict"],
+                    "操作类型（单条时必填）",
+                    false,
+                ),
+                ("title", "string", "故事标题（story）", false).into(),
+                ("genre", "string", "类型（story）", false).into(),
+                ("premise", "string", "前提设定（story）", false).into(),
+                ("theme", "string", "主题（story / volume）", false).into(),
+                ("setting", "string", "背景设定（story）", false).into(),
+                ("time_span", "string", "时间跨度（story）", false).into(),
+                ("audience", "string", "目标读者（story）", false).into(),
+                ("pov", "string", "叙事视角（story）", false).into(),
+                ("style", "string", "文风基调（story）", false).into(),
+                ("target_words", "string", "目标字数（story）", false).into(),
+                ("chapter_words", "string", "单章字数，1000-10000（story）", false).into(),
+                ("name", "string", "名称（volume / arc / storyline / conflict）", false).into(),
+                ("summary", "string", "摘要（volume / arc / storyline / conflict）", false).into(),
+                ("character", "string", "角色 ID（arc）", false).into(),
+                ("stages", "string", "弧线阶段描述（arc）", false).into(),
+                ("thread", "string", "关联的线索 ID（storyline，可选）", false).into(),
+                ("kind", "string", "冲突类型：character / faction / internal / cosmic（conflict）", false).into(),
+                ("parties", "string", "冲突双方（conflict）", false).into(),
+                ("climax", "string", "冲突高潮所在的卷（conflict）", false).into(),
                 (
                     "items",
                     "object-array",
-                    "批量添加：数组，每项为原生 JSON 对象 {\"section\": \"...\", ...该类型对应字段}。与 section+单条字段二选一",
+                    "批量添加（与 section + 单条字段二选一）：对象数组，每项含 section 及该类型对应字段（同上）",
                     false,
-                ),
+                ).into(),
             ]),
         }
     }
@@ -566,19 +593,38 @@ impl Tool for UpdateOutlineItemTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "update_outline_item".into(),
-            description: "修改大纲中已有的条目（卷/弧线/故事线/冲突）。先 get_outline 获取序号，再用 index 指定要修改的条目，只更新提供的字段。".into(),
+            description: "修改大纲中已有的条目（卷/弧线/故事线/冲突）：先 get_outline 获取序号，\
+            再用 index 指定要修改的条目，只更新提供的字段。"
+                .into(),
             parameters: object_schema(vec![
-                ("section", "string", "条目类型: volume / arc / storyline / conflict（不支持 story）", true),
-                ("index", "integer", "条目序号（1-based，对应 get_outline 显示的编号）", true),
-                ("name", "string", "名称（全部类型通用）", false),
-                ("summary", "string", "摘要（volume/arc/storyline/conflict）", false),
-                ("theme", "string", "主题（volume）", false),
-                ("character", "string", "角色 ID（arc）", false),
-                ("stages", "string", "弧线阶段描述（arc）", false),
-                ("thread", "string", "线索 ID（storyline）", false),
-                ("kind", "string", "冲突类型: character/faction/internal/cosmic（conflict）", false),
-                ("parties", "string", "冲突双方描述（conflict）", false),
-                ("climax", "string", "冲突高潮所在的卷（conflict）", false),
+                Prop::enumerated(
+                    "section",
+                    &["volume", "arc", "storyline", "conflict"],
+                    "条目类型（不支持 story，故事元信息用 set_outline_item）",
+                    true,
+                ),
+                (
+                    "index",
+                    "integer",
+                    "条目序号（1-based，对应 get_outline 显示的编号）",
+                    true,
+                )
+                    .into(),
+                ("name", "string", "名称（全部类型通用）", false).into(),
+                ("summary", "string", "摘要（全部类型通用）", false).into(),
+                ("theme", "string", "主题（volume）", false).into(),
+                ("character", "string", "角色 ID（arc）", false).into(),
+                ("stages", "string", "弧线阶段描述（arc）", false).into(),
+                ("thread", "string", "线索 ID（storyline）", false).into(),
+                (
+                    "kind",
+                    "string",
+                    "冲突类型：character / faction / internal / cosmic（conflict）",
+                    false,
+                )
+                    .into(),
+                ("parties", "string", "冲突双方（conflict）", false).into(),
+                ("climax", "string", "冲突高潮所在的卷（conflict）", false).into(),
             ]),
         }
     }
@@ -710,10 +756,23 @@ impl Tool for DeleteOutlineItemTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "delete_outline_item".into(),
-            description: "删除大纲中已有的条目（卷/弧线/故事线/冲突）。先 get_outline 获取序号，再用 index 指定要删除的条目。".into(),
+            description: "删除大纲中已有的条目（卷/弧线/故事线/冲突）。先 get_outline 获取序号，\
+            再用 index 指定要删除的条目。"
+                .into(),
             parameters: object_schema(vec![
-                ("section", "string", "条目类型: volume / arc / storyline / conflict", true),
-                ("index", "integer", "条目序号（1-based，对应 get_outline 显示的编号）", true),
+                Prop::enumerated(
+                    "section",
+                    &["volume", "arc", "storyline", "conflict"],
+                    "条目类型",
+                    true,
+                ),
+                (
+                    "index",
+                    "integer",
+                    "条目序号（1-based，对应 get_outline 显示的编号）",
+                    true,
+                )
+                    .into(),
             ]),
         }
     }

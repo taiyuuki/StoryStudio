@@ -255,12 +255,10 @@ impl Tool for GetWritingGuideTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "get_writing_guide".into(),
-            description: "获取指定作品类型的专项创作指导，作为通用创作心法的补充。\
-                内置类型：武侠/悬疑推理/言情/奇幻玄幻/都市异能/科幻/历史/游戏电竞/军事/仙侠修真/\
-                灵异惊悚/轻小说/现实题材。动笔前、遇到类型相关的叙事决策（如武侠的打斗写法、\
-                悬疑的线索铺排、都市文的打脸节奏）时调用。支持多标签聚合：\
-                如 [\"武侠\",\"悬疑\"] 会返回两份指导。省略 genres 时自动使用 outline.toml \
-                的题材（story.genre）。项目 guides/ 目录可放置同名 .md 覆盖内置内容。"
+            description: "获取作品类型的专项创作指导（通用文风准则之外的心法，如武侠的打斗写法、\
+                悬疑的线索铺排、都市文的节奏）。内置：武侠/悬疑/言情/奇幻玄幻/都市异能/科幻/历史/\
+                游戏电竞/军事/仙侠修真/灵异惊悚/轻小说/现实题材，支持多标签聚合。\
+                省略 genres 时自动使用大纲里的题材（story.genre）。"
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -268,9 +266,7 @@ impl Tool for GetWritingGuideTool {
                     "genres": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "作品类型标签。常用值：武侠、悬疑、言情、奇幻、玄幻、仙侠、\
-                            都市、异能、科幻、历史、游戏、电竞、军事、灵异、轻小说、现实。\
-                            混合类型传多个标签；省略时使用 outline.story.genre。"
+                        "description": "作品类型标签，如 [\"武侠\", \"悬疑\"]；混合类型传多个；省略时使用大纲里的题材"
                     }
                 }
             }),
