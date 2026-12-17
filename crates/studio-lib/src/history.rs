@@ -94,6 +94,73 @@ pub fn list_versions(
     Ok(versions)
 }
 
+/// 已删除片段条目（找回入口用）：tombstone 给出归属，版本目录保证可恢复
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedFragment {
+    pub fragment_id: String,
+    /// 删除时所在场景（恢复时挂回的目标）
+    pub scene_id: String,
+    /// 恢复时插入的位置（0-based，已按当前场景长度收敛，与挂回逻辑同口径）
+    pub position: usize,
+    /// 最新一版快照（列表预览与恢复入口用）
+    pub latest: FragmentVersion,
+}
+
+/// 列出可找回的已删片段：有可读 tombstone、版本目录非空、且未挂回
+/// 阅读序。tombstone 在挂回成功时清除，恢复后条目自然消失；没有版本
+/// 的 tombstone 恢复不出正文，不列出。position 与
+/// [`ensure_structure_registration`] 同口径收敛（tombstone 里可能是
+/// `usize::MAX` 这类「未知」，恢复时 clamp 到场景末尾）。
+pub fn list_deleted(paths: &ProjectPaths) -> Vec<DeletedFragment> {
+    let Ok(entries) = std::fs::read_dir(paths.root().join(".novelstudio").join("history")) else {
+        return Vec::new();
+    };
+    let structure = crate::mutations::load_structure(paths).ok();
+    let registered = |id: &str| {
+        structure.as_ref().map(|s| {
+            s.scene
+                .values()
+                .any(|sc| sc.fragments.iter().any(|f| f == id))
+        })
+        .unwrap_or(false)
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if fragment_history_dir(paths, &id).is_err() {
+            continue; // 目录名不是合法片段 ID（防路径穿越，同 list_versions）
+        }
+        let Some((scene_id, position)) = read_tombstone(paths, &id) else {
+            continue;
+        };
+        let Ok(mut versions) = list_versions(paths, &id) else {
+            continue;
+        };
+        if versions.is_empty() || registered(&id) {
+            continue;
+        }
+        let len = structure
+            .as_ref()
+            .and_then(|s| s.scene.get(&scene_id))
+            .map(|sc| sc.fragments.len())
+            .unwrap_or(position);
+        out.push(DeletedFragment {
+            fragment_id: id,
+            scene_id,
+            position: position.min(len),
+            latest: versions.swap_remove(0), // list_versions 已按时间倒序
+        });
+    }
+    out.sort_by_key(|d| std::cmp::Reverse(d.latest.timestamp));
+    out
+}
+
 /// 读取指定版本的完整文件内容
 pub fn read_version(
     paths: &ProjectPaths,

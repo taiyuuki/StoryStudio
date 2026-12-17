@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 import FragmentBlock from './FragmentBlock.vue'
+import DeletedFragmentsDialog from './DeletedFragmentsDialog.vue'
 import SceneMetaPopover from './SceneMetaPopover.vue'
 import AiWriteDialog from './AiWriteDialog.vue'
 import AiCheckReportDialog from './AiCheckReportDialog.vue'
@@ -23,6 +24,10 @@ const status = computed(() => {
 })
 const aiDialogOpen = ref(false)
 const metaOpen = ref(false)
+
+// 找回已删段落（#8/F9）：接受删除后片段块不在了，场景页保留独立入口；
+// 随项目换 key 重挂，旧项目的列表/选态不带入
+const deletedOpen = ref(false)
 
 // AI 审校：整场景检测，结果填入妙笔让 Agent 改进
 const { checking, run: runAiCheck, report: checkReport, openReport } = useAiCheck()
@@ -250,6 +255,14 @@ async function saveSummary() {
               >
                 落笔
               </button>
+              <button
+                v-if="store.deletedInScene.length"
+                class="ink-btn ink-btn--sm"
+                @click="deletedOpen = true"
+              >
+                <i class="fa-solid fa-clock-rotate-left" />
+                找回已删段落
+              </button>
             </div>
 
             <!-- AI 流式落墨 -->
@@ -282,6 +295,14 @@ async function saveSummary() {
               >
                 <i class="fa-solid fa-plus" />
                 新段落
+              </button>
+              <button
+                v-if="store.deletedInScene.length"
+                class="frag-insert"
+                @click="deletedOpen = true"
+              >
+                <i class="fa-solid fa-clock-rotate-left" />
+                找回已删段落
               </button>
             </div>
           </div>
@@ -324,6 +345,10 @@ async function saveSummary() {
       </footer>
 
       <AiWriteDialog v-model="aiDialogOpen" />
+      <DeletedFragmentsDialog
+        v-model="deletedOpen"
+        :key="store.root"
+      />
       <!-- 审校报告（状态在 useAiCheck 单例，全应用单实例挂载） -->
       <AiCheckReportDialog />
     </template>
@@ -578,6 +603,7 @@ async function saveSummary() {
 .frag-insert-row {
   display: flex;
   justify-content: center;
+  gap: 10px;
   padding: 6px 0 2px;
 }
 

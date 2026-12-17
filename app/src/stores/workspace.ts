@@ -9,6 +9,7 @@ import type {
     ChapterDto,
     CompileDto,
     ConflictChoice,
+    DeletedFragmentDto,
     DiagDto,
     EntityDto,
     EntityKind,
@@ -87,12 +88,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         const sameView = () => project === opening && view === navigation
         const valid = () => sameView() && dialog === conflictVersion
         const result = await saves.resolveConflict(id, choice, text, seen, valid)
-        if (result === 'resolved' && valid() && !draftFor(id)) {
-            closeConflict()
+        if (result === 'resolved') {
+            void refreshDeletedFragments()
 
-            // 锚点、顺序等以盘面为准（正文基线已在 saves 内同步）
-            const closed = conflictVersion
-            void refreshSceneFromDisk(draft.sceneId, () => sameView() && closed === conflictVersion && !draftFor(id))
+            if (valid() && !draftFor(id)) {
+                closeConflict()
+
+                // 锚点、顺序等以盘面为准（正文基线已在 saves 内同步）
+                const closed = conflictVersion
+                void refreshSceneFromDisk(draft.sceneId, () => sameView() && closed === conflictVersion && !draftFor(id))
+            }
         }
 
         return result
@@ -153,6 +158,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             compileResult.value = null
             ignoredDiagnostics.value = []
             ignoredListError.value = ''
+            deletedFragments.value = []
             ui.rememberProject(data.root, data.name)
 
             // 同步本地时区（码字统计按本地日切日）；失败不影响打开
@@ -170,6 +176,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             void runCompile()
             void refreshIgnored()
             void refreshStats()
+            void refreshDeletedFragments()
 
             // MCP 服务跟随项目（工具注册表绑定项目目录）：已运行则重启指向新书，
             // 未运行但偏好开启则随项目自动启动；失败静默，不阻塞项目打开
@@ -237,6 +244,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         compileResult.value = null
         ignoredDiagnostics.value = []
         ignoredListError.value = ''
+        deletedFragments.value = []
 
         // MCP 服务跟随「当前打开的项目」：关闭项目即停服务，
         // 避免外部 Agent 仍能读写已关闭的书；偏好保留，重开项目自动恢复
@@ -359,6 +367,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             await api.deleteFragment(root.value, scene.value.id, fragmentId)
             scene.value.fragments = scene.value.fragments.filter(f => f.id !== fragmentId)
             void refresh()
+            void refreshDeletedFragments()
             scheduleCompile()
         }
         catch(err) {
@@ -948,6 +957,27 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     // ── 片段版本历史 ────────────────────────────────────────
+
+    // 已删片段找回列表（#8/F9）：接受删除后片段块卸载，版本历史入口
+    // 随之消失；这里按项目凭 tombstone 另立可达入口。
+    const deletedFragments = ref<DeletedFragmentDto[]>([])
+
+    async function refreshDeletedFragments(): Promise<void> {
+        if (!root.value) return
+        try {
+            const project = root.value
+            const fresh = await api.deletedFragments(project)
+            if (root.value === project) deletedFragments.value = fresh
+        }
+        catch {
+            // 找回列表不可得不打扰写作；入口打开时会再查一次
+        }
+    }
+
+    /** 当前场景里可找回的已删段落（SceneEditor 入口的可见性） */
+    const deletedInScene = computed(() =>
+        deletedFragments.value.filter(d => d.sceneId === scene.value?.id))
+
     async function loadVersions(fragmentId: string): Promise<FragmentVersionDto[]> {
         if (!root.value) return []
         try {
@@ -988,9 +1018,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const frag = await api.fragmentRestoreVersion(project, fragmentId, timestamp)
             if (root.value !== project) return false
             if (draftFor(fragmentId)) saves.observe(fragmentId, frag.text)
-            else if (scene.value) {
-                const idx = scene.value.fragments.findIndex(x => x.id === fragmentId)
-                if (idx >= 0) scene.value.fragments[idx] = frag
+            else {
+                const idx = scene.value?.fragments.findIndex(x => x.id === fragmentId) ?? -1
+                if (idx >= 0) {
+                    scene.value!.fragments[idx] = frag
+                    scheduleCompile()
+                    ElMessage.success('已恢复到所选版本；之前的内容还在历史里，随时可以换回来')
+
+                    return true
+                }
+
+                // 已删片段找回：不在当前场景里，按挂回结果收尾
+                await settleRestoredFragment(project, fragmentId)
+
+                return true
             }
             scheduleCompile()
             ElMessage.success('已恢复到所选版本；之前的内容还在历史里，随时可以换回来')
@@ -1001,6 +1042,25 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             ElMessage.error((err as Error).message)
 
             return false
+        }
+    }
+
+    /** 找回的片段按挂回位置收尾：当前场景重读、别的场景刷树、
+     * 挂不回（原场景没了）则如实告知，正文文件已恢复。 */
+    async function settleRestoredFragment(project: string, fragmentId: string): Promise<void> {
+        void refreshDeletedFragments()
+        try {
+            const owner = await api.sceneOfFragment(project, fragmentId)
+            if (root.value !== project) return
+            if (owner === scene.value?.id) await refreshSceneFromDisk(owner, () => root.value === project)
+            else void refresh()
+            scheduleCompile()
+            ElMessage.success('已找回该段落并放回原场景；各版本仍在历史里，可再换回其他版本')
+        }
+        catch(err) {
+            if (root.value !== project) return
+            scheduleCompile()
+            ElMessage.warning(`正文已恢复，但未能挂回阅读序（${(err as Error).message}）；该段落暂不在任何场景里`)
         }
     }
 
@@ -1102,6 +1162,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             if (files.has('structure.toml') || files.has('chapters.toml')) {
                 chaptersVersion.value++
                 void refresh()
+
+                // 阅读序变化可能意味着外部删了片段：找回列表跟随
+                void refreshDeletedFragments()
             }
         }
         else {
@@ -1574,6 +1637,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         readVersion,
         restoreVersion,
         diffVersion,
+        deletedFragments,
+        deletedInScene,
+        refreshDeletedFragments,
         stats,
         refreshStats,
         setDailyGoal,

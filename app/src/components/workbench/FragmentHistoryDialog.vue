@@ -4,7 +4,12 @@ import { ElMessageBox } from 'element-plus'
 import type { FragmentDiffLineDto, FragmentVersionDto } from '@/api/backend'
 import { useWorkspaceStore } from '@/stores/workspace'
 
-const props = defineProps<{ fragmentId: string }>()
+const props = defineProps<{
+    fragmentId: string
+
+    /** 已删段落找回模式：无「当前内容」可对比，恢复文案指向放回场景 */
+    deleted?: boolean
+}>()
 
 const model = defineModel<boolean>({ default: false })
 
@@ -112,7 +117,9 @@ async function restore() {
     if (!selected.value) return
     try {
         await ElMessageBox.confirm(
-            '恢复前会先把现在的内容存进历史，换错了随时能再换回来。要恢复到这一版吗？',
+            props.deleted
+                ? '会把这段正文放回本场景（删除前的位置），恢复后还能在历史里换回其他版本。要恢复到这一版吗？'
+                : '恢复前会先把现在的内容存进历史，换错了随时能再换回来。要恢复到这一版吗？',
             '恢复版本',
             { type: 'warning', confirmButtonText: '恢复', cancelButtonText: '取消' },
         )
@@ -135,7 +142,7 @@ async function restore() {
 <template>
   <ElDialog
     v-model="model"
-    title="版本历史"
+    :title="deleted ? '已删段落 · 版本历史' : '版本历史'"
     width="760px"
     align-center
     append-to-body
@@ -242,7 +249,7 @@ async function restore() {
     </div>
 
     <template #footer>
-      <template v-if="compareA && !compareB && !compareBCurrent">
+      <template v-if="!deleted && compareA && !compareB && !compareBCurrent">
         <button
           class="ink-btn ink-btn--sm"
           @click="compareWithCurrent"

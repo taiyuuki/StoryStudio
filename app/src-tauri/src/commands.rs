@@ -396,6 +396,12 @@ pub fn fragment_restore_version(
     Ok(to_fragment_dto(&ff))
 }
 
+/// 列出可找回的已删片段（tombstone 归属 + 版本历史），恢复入口用
+#[tauri::command]
+pub fn deleted_fragments(root: String) -> R<Vec<lib::history::DeletedFragment>> {
+    Ok(lib::history::list_deleted(&paths(&root)))
+}
+
 /// 比较两个版本的正文差异；old_ts/new_ts 传 null 表示当前磁盘内容
 #[tauri::command]
 pub fn fragment_version_diff(

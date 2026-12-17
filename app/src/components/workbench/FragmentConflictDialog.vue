@@ -34,7 +34,7 @@ async function decide(choice: ConflictChoice, text: string, seen: string | null)
     if (choice === 'take_disk' && d.disk === null) {
         const local = d.local
         const accepted = await ElMessageBox.confirm(
-            '接受后这个片段会从场景里移除。本地草稿先存进版本历史，之后可在版本历史里找回。接受删除吗？',
+            '接受后这个片段会从场景里移除。本地草稿先存进版本历史，之后可在本场景的「找回已删段落」里找回。接受删除吗？',
             '接受删除',
             { type: 'warning', confirmButtonText: '接受删除', cancelButtonText: '再想想' },
         ).then(() => true, () => false)
