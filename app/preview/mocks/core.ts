@@ -1,4 +1,8 @@
 // 设置页布局预览专用：mock Tauri invoke，仅返回静态数据。不入 src，验证完删除。
+import { core } from '@tauri-apps/api'
+
+// 预览加载应用外壳时，更新插件的 Update 需要继承此基类。
+export const Resource = core.Resource
 const now = Date.now()
 
 const profiles = [
