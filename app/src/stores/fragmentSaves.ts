@@ -183,9 +183,11 @@ export function useFragmentSaves(
         }
     }
 
+    // 同一片段保存后可立即产生新草稿，旧定时器和回执只属于原草稿。
     async function submit(d: FragmentDraft): Promise<boolean> {
         cancelTimer(d)
-        if (d.disk !== undefined || composing.has(d)) return false
+        const draftKey = key(d.root, d.fragmentId)
+        if (drafts.get(draftKey) !== d || d.disk !== undefined || composing.has(d)) return false
         const running = flights.get(d)
         if (running) {
             running.queued = true
@@ -198,7 +200,7 @@ export function useFragmentSaves(
         try {
             const result = await api.writeFragment(d.root, d.fragmentId, flight.text, d.base)
             revision++
-            if (d.disk !== undefined) return false
+            if (drafts.get(draftKey) !== d || d.disk !== undefined) return false
             if (result.status === 'conflict') {
                 pause(d, flight.observed !== undefined && flight.observed !== d.base ? flight.observed : result.disk)
 
@@ -218,7 +220,7 @@ export function useFragmentSaves(
                 return false
             }
             cancelTimer(d)
-            drafts.delete(key(d.root, d.fragmentId))
+            drafts.delete(draftKey)
             persist(d.root)
             if (root.value !== d.root) return false
             const f = scene.value?.fragments.find(x => x.id === d.fragmentId)
@@ -237,7 +239,7 @@ export function useFragmentSaves(
         }
         finally {
             flights.delete(d)
-            if (flight.queued && d.state === 'dirty') void submit(d)
+            if (flight.queued && d.state === 'dirty' && d.local !== flight.text) void submit(d)
         }
     }
 
