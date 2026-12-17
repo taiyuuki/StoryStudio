@@ -61,11 +61,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // ── 冲突对话框 ────────────────────────────────────────
     /** 对话框针对的草稿；片段块的冲突标签与暂停草稿通知都能把它重开 */
     const conflictTarget = ref<FragmentDraft | null>(null)
+    let conflictVersion = 0
     function openConflict(id: string): void {
         const d = draftFor(id)
-        if (d) conflictTarget.value = d
+        if (!d || d === conflictTarget.value) return
+        conflictVersion++
+        conflictTarget.value = d
     }
     function closeConflict(): void {
+        if (!conflictTarget.value) return
+        conflictVersion++
         conflictTarget.value = null
     }
     async function resolveConflict(
@@ -74,13 +79,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         text: string,
         seen: string | null,
     ): Promise<'conflict' | 'failed' | 'resolved'> {
-        const sceneId = draftFor(id)?.sceneId
-        const result = await saves.resolveConflict(id, choice, text, seen)
-        if (result === 'resolved') {
-            conflictTarget.value = null
+        const project = opening
+        const view = navigation
+        const dialog = conflictVersion
+        const draft = draftFor(id)
+        if (!draft || conflictTarget.value && conflictTarget.value !== draft) return 'failed'
+        const sameView = () => project === opening && view === navigation
+        const valid = () => sameView() && dialog === conflictVersion
+        const result = await saves.resolveConflict(id, choice, text, seen, valid)
+        if (result === 'resolved' && valid() && !draftFor(id)) {
+            closeConflict()
 
             // 锚点、顺序等以盘面为准（正文基线已在 saves 内同步）
-            if (sceneId) void refreshSceneFromDisk(sceneId, () => true)
+            const closed = conflictVersion
+            void refreshSceneFromDisk(draft.sceneId, () => sameView() && closed === conflictVersion && !draftFor(id))
         }
 
         return result
@@ -128,6 +140,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             if (request !== opening || !saves.canLeave()) return false
             navigation++
             watching++
+            closeConflict()
             root.value = data.root
             saves.recover(data.root)
             ws.value = data
@@ -210,6 +223,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         opening++
         navigation++
         watching++
+        closeConflict()
         loading.value = false
         root.value = ''
         ws.value = null
