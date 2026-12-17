@@ -11,7 +11,7 @@
 //! - 软级联（其他引用）：断言、POV、锚点等引用不会清理，
 //!   由 compiler 诊断（orphan_assertion / orphan_reference）暴露。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use story_project_format::knowledge_file::{
@@ -26,6 +26,7 @@ use story_project_format::{
 };
 
 use crate::error::StudioError;
+use crate::journal;
 
 // ============================================================================
 // 辅助宏/函数：加载或创建默认
@@ -2344,6 +2345,131 @@ pub fn write_fragment_text_checked(
         crate::stats::WriteSource::Manual,
     )?;
     Ok(FragmentWrite::Saved { text: saved })
+}
+
+/// 冲突决策结果。`body` 为最终正文；None 表示用户接受删除、片段已不在。
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum FragmentResolve {
+    Resolved { body: Option<String> },
+    Conflict { disk: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    /// 用本地草稿覆盖磁盘
+    KeepLocal,
+    /// 放弃本地稿，磁盘为准（磁盘已删则接受删除）
+    TakeDisk,
+    /// 用用户编辑后的合并稿覆盖磁盘
+    Merge,
+}
+
+/// 桌面冲突对话框的提交口（调用方持写闸）。
+///
+/// `expected_disk` 是用户看到并据以决策的磁盘正文（None = 已删除）。写闸内
+/// 再次读盘比较，不一致则返回 [`FragmentResolve::Conflict`]，由前端带着合并稿
+/// 重回冲突。决策一旦成立，落盘或舍弃之前先把本地稿与磁盘稿各自强制留进
+/// 版本历史（不受节流与同毫秒覆盖影响）；磁盘缺失时记下删除事实。任一留底
+/// 失败即中止，磁盘分毫不动。采用磁盘不写正文、不记账。
+pub fn resolve_fragment_conflict(
+    paths: &ProjectPaths,
+    fragment_id: &str,
+    scene_id: Option<&str>,
+    choice: ConflictChoice,
+    text: &str,
+    expected_disk: Option<&str>,
+) -> Result<FragmentResolve, StudioError> {
+    let path = fragment_path(paths, fragment_id)?;
+    let disk = match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            let parsed = parse_fragment(fragment_id, &content)?;
+            Some((content, parsed.text))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let disk_body = disk.as_ref().map(|(_, body)| body.as_str());
+    if disk_body != expected_disk {
+        return Ok(FragmentResolve::Conflict {
+            disk: disk_body.map(str::to_string),
+        });
+    }
+
+    // 两稿都留底：先磁盘（正在被替换的那份），再本地草稿。
+    if let Some((content, _)) = &disk {
+        crate::history::snapshot_content(paths, fragment_id, content)?;
+    }
+    else {
+        // 磁盘缺失：记下删除事实（归属 tombstone），恢复时据此挂回原场景
+        crate::history::note_deleted(paths, fragment_id, scene_id);
+    }
+    let draft = render_fragment_file(fragment_id, text);
+    crate::history::snapshot_content(paths, fragment_id, &draft)?;
+
+    match choice {
+        ConflictChoice::TakeDisk => {
+            if disk.is_none() {
+                detach_from_structure(paths, fragment_id)?;
+                journal::record(paths.root(), "conflict_accept_delete", &path, 0, true, None);
+            }
+
+            return Ok(FragmentResolve::Resolved {
+                body: disk_body.map(str::to_string),
+            });
+        }
+        ConflictChoice::KeepLocal | ConflictChoice::Merge => {}
+    }
+
+    let content = match &disk {
+        Some((old, _)) => preserve_frontmatter(fragment_id, old, text),
+        None => draft.clone(),
+    };
+    let saved = parse_fragment(fragment_id, &content)?.text;
+    commit_fragment(
+        paths,
+        fragment_id,
+        &path,
+        disk.as_ref().map(|(c, _)| crate::fragment::fragment_body(c)),
+        &content,
+        text,
+        crate::stats::WriteSource::Manual,
+    )?;
+    crate::history::ensure_structure_registration(paths, fragment_id);
+
+    Ok(FragmentResolve::Resolved { body: Some(saved) })
+}
+
+fn fragment_path(paths: &ProjectPaths, fragment_id: &str) -> Result<PathBuf, StudioError> {
+    paths
+        .file_for_id(fragment_id)
+        .filter(|p| p.parent() == Some(paths.fragments_dir().as_path()))
+        .ok_or_else(|| StudioError::Config(format!("无效的片段 ID: {fragment_id}")))
+}
+
+fn parse_fragment(fragment_id: &str, content: &str) -> Result<FragmentFile, StudioError> {
+    FragmentFile::parse_with_filename_check(content, fragment_id)
+        .map_err(|e| StudioError::Config(format!("片段 {fragment_id} 解析失败: {e}")))
+}
+
+/// 片段文件已不在而 structure.toml 仍引用时摘掉引用，避免悬空引用
+fn detach_from_structure(paths: &ProjectPaths, fragment_id: &str) -> Result<(), StudioError> {
+    let structure_path = paths.structure_toml();
+    if !structure_path.exists() {
+        return Ok(());
+    }
+    let mut structure = load_structure(paths)?;
+    let mut changed = false;
+    for scene in structure.scene.values_mut() {
+        if let Some(pos) = scene.fragments.iter().position(|f| f == fragment_id) {
+            scene.fragments.remove(pos);
+            changed = true;
+        }
+    }
+    if changed {
+        structure.save(&structure_path)?;
+    }
+    Ok(())
 }
 
 fn commit_fragment(

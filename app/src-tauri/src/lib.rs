@@ -108,6 +108,7 @@ pub fn run() {
             commands::read_chapter,
             commands::insert_fragment,
             commands::write_fragment,
+            commands::resolve_fragment_conflict,
             commands::delete_fragment,
             commands::move_fragment,
             // 片段锚点（手动编辑）

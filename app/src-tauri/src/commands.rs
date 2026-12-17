@@ -280,6 +280,36 @@ pub fn write_fragment(
     mutations::write_fragment_text_checked(&paths(&root), &fragment_id, &text, &expected).map_err(e)
 }
 
+/// 解决保存冲突（桌面编辑器专用）。`expected_disk` 是用户在对话框里看到的
+/// 磁盘正文（None = 已删除）；写闸内再次核对，不一致则重回冲突。
+/// choice: keep_local | take_disk | merge
+#[tauri::command]
+pub fn resolve_fragment_conflict(
+    root: String,
+    fragment_id: String,
+    scene_id: Option<String>,
+    choice: String,
+    text: String,
+    expected_disk: Option<String>,
+) -> R<mutations::FragmentResolve> {
+    let _gate = write_gate(&root);
+    let choice = match choice.as_str() {
+        "keep_local" => mutations::ConflictChoice::KeepLocal,
+        "take_disk" => mutations::ConflictChoice::TakeDisk,
+        "merge" => mutations::ConflictChoice::Merge,
+        other => return Err(format!("无效的冲突处理方式: {other}")),
+    };
+    mutations::resolve_fragment_conflict(
+        &paths(&root),
+        &fragment_id,
+        scene_id.as_deref(),
+        choice,
+        &text,
+        expected_disk.as_deref(),
+    )
+    .map_err(e)
+}
+
 #[tauri::command]
 pub fn delete_fragment(root: String, scene_id: String, fragment_id: String) -> R<()> {
     let _gate = write_gate(&root);
@@ -2292,6 +2322,157 @@ mod fragment_save {
             serde_json::to_value(read).unwrap()["unreadableFragments"],
             serde_json::json!([id])
         );
+    }
+
+    // ── 冲突解决 ──────────────────────────────────────────
+
+    fn external_write(root: &str, id: &str, body: &str) {
+        std::fs::write(
+            paths(root).file_for_id(id).unwrap(),
+            format!("---\nid: {id}\n---\n\n{body}"),
+        )
+        .unwrap();
+    }
+
+    fn bodies(paths: &ProjectPaths, id: &str) -> Vec<String> {
+        let mut out: Vec<String> = lib::history::list_versions(paths, id)
+            .unwrap()
+            .into_iter()
+            .map(|v| {
+                let c = lib::history::read_version(paths, id, v.timestamp).unwrap();
+                story_project_format::FragmentFile::parse(&c).unwrap().text
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn keep_local_snapshots_both_sides_then_writes_once() {
+        let (_dir, root, scene, id) = project();
+        let p = paths(&root);
+        external_write(&root, &id, "C\n");
+        let reply = resolve_fragment_conflict(
+            root.clone(),
+            id.clone(),
+            Some(scene.clone()),
+            "keep_local".into(),
+            "B".into(),
+            Some("C\n".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap()["status"],
+            "resolved"
+        );
+        let after = get_scene(root.clone(), scene).unwrap();
+        assert_eq!(after.fragments[0].text, "B\n");
+        // 本地与磁盘两稿都可恢复，同毫秒也不互相覆盖
+        assert_eq!(bodies(&p, &id), vec!["B\n", "C\n"]);
+        // 只记一次账：建段 1 字，C→B 净减不新增
+        assert_eq!(lib::stats::summary(p.root(), 7).today.manual, 1);
+    }
+
+    #[test]
+    fn take_disk_writes_nothing_and_records_no_words() {
+        let (_dir, root, scene, id) = project();
+        let p = paths(&root);
+        external_write(&root, &id, "外部\n");
+        let before = std::fs::read_to_string(p.file_for_id(&id).unwrap()).unwrap();
+        let reply = resolve_fragment_conflict(
+            root.clone(),
+            id.clone(),
+            Some(scene),
+            "take_disk".into(),
+            String::new(),
+            Some("外部\n".into()),
+        )
+        .unwrap();
+        let mutations::FragmentResolve::Resolved { body } = reply else {
+            panic!()
+        };
+        assert_eq!(body.as_deref(), Some("外部\n"));
+        assert_eq!(std::fs::read_to_string(p.file_for_id(&id).unwrap()).unwrap(), before);
+        assert_eq!(bodies(&p, &id), vec!["", "外部\n"], "本地稿留底");
+        assert_eq!(lib::stats::summary(p.root(), 7).today.manual, 1, "只有建段时的记账");
+    }
+
+    #[test]
+    fn second_external_change_returns_conflict_without_writing() {
+        let (_dir, root, _scene, id) = project();
+        let p = paths(&root);
+        external_write(&root, &id, "D\n");
+        let reply = resolve_fragment_conflict(
+            root.clone(),
+            id.clone(),
+            None,
+            "merge".into(),
+            "合并".into(),
+            Some("C\n".into()),
+        )
+        .unwrap();
+        assert!(matches!(reply, mutations::FragmentResolve::Conflict { disk } if disk == Some("D\n".into())));
+        assert_eq!(story_project_format::FragmentFile::parse(&std::fs::read_to_string(p.file_for_id(&id).unwrap()).unwrap()).unwrap().text, "D\n");
+        assert!(lib::history::list_versions(&p, &id).unwrap().is_empty(), "未决策不留底");
+    }
+
+    #[test]
+    fn deleted_outside_can_be_kept_or_accepted() {
+        let (_dir, root, scene, id) = project();
+        let p = paths(&root);
+        let frag = p.file_for_id(&id).unwrap();
+        std::fs::remove_file(&frag).unwrap();
+        let reply = resolve_fragment_conflict(
+            root.clone(),
+            id.clone(),
+            Some(scene.clone()),
+            "keep_local".into(),
+            "我的稿".into(),
+            None,
+        )
+        .unwrap();
+        let mutations::FragmentResolve::Resolved { body: Some(body) } = reply else {
+            panic!()
+        };
+        assert_eq!(body, "我的稿\n");
+        assert_eq!(get_scene(root.clone(), scene.clone()).unwrap().fragments[0].text, "我的稿\n");
+
+        // 再次被删，接受删除：不重建孤儿，本地稿在历史里
+        std::fs::remove_file(&frag).unwrap();
+        let reply = resolve_fragment_conflict(
+            root.clone(),
+            id.clone(),
+            None,
+            "take_disk".into(),
+            String::new(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(reply, mutations::FragmentResolve::Resolved { body: None }));
+        assert!(!frag.exists());
+        assert!(get_scene(root.clone(), scene).unwrap().fragments.is_empty());
+        assert!(bodies(&p, &id).contains(&"我的稿\n".to_string()));
+    }
+
+    #[test]
+    fn snapshot_failure_keeps_everything() {
+        let (_dir, root, scene, id) = project();
+        let p = paths(&root);
+        external_write(&root, &id, "C\n");
+        // 历史目录被同名文件占住 → 快照失败
+        std::fs::create_dir_all(p.root().join(".novelstudio")).unwrap();
+        std::fs::write(p.root().join(".novelstudio").join("history"), "x").unwrap();
+        let reply = resolve_fragment_conflict(
+            root.clone(),
+            id.clone(),
+            Some(scene.clone()),
+            "keep_local".into(),
+            "B".into(),
+            Some("C\n".into()),
+        );
+        assert!(reply.is_err());
+        let after = get_scene(root, scene).unwrap();
+        assert_eq!(after.fragments[0].text, "C\n", "磁盘原样");
     }
 
     #[test]
