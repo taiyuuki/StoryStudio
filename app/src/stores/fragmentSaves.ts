@@ -14,6 +14,9 @@ export interface FragmentDraft {
 
     /** undefined 未冲突，null 已删除，空串是合法正文 */
     disk?: string | null
+
+    /** 第一次提交合并前的原稿，重试、再次冲突或刷新均保留。 */
+    originalLocal?: string
 }
 
 interface Flight {
@@ -128,6 +131,26 @@ export function useFragmentSaves(
             }
         }
         if (d.state === 'conflict' || disk !== d.base) pause(d, disk)
+    }
+
+    /** 在 sceneId 重读到片段（外部移动后按现归属挂接）。文件仍在、正文仍是
+     * 基线：此前按删除暂停是误判，恢复保存；正文变了照常按外改保护。 */
+    function relocate(id: string, sceneId: string, disk: string) {
+        const d = draftFor(id)
+        if (!d) return
+        const moved = d.sceneId !== sceneId
+        d.sceneId = sceneId
+        if (d.disk === null && disk === d.base) {
+            cancelTimer(d)
+            d.disk = undefined
+            d.state = 'dirty'
+            persist(d.root)
+            schedule(d)
+
+            return
+        }
+        observe(id, disk)
+        if (moved) persist(d.root)
     }
 
     function update(id: string, text: string) {
@@ -253,8 +276,7 @@ export function useFragmentSaves(
     type ResolveResult = 'conflict' | 'failed' | 'resolved'
 
     /** 冲突决策。`seen` 是用户在对话框里据以决策的磁盘正文，与当前已知磁盘
-     * 不一致就不发请求、直接重回冲突。合并稿先成为本地稿：取消、再次冲突、
-     * 后端失败都不丢。 */
+     * 不一致就不发请求、直接重回冲突。合并稿作为当前草稿，原稿单独留存。 */
     async function resolveConflict(
         id: string,
         choice: ConflictChoice,
@@ -263,11 +285,14 @@ export function useFragmentSaves(
     ): Promise<ResolveResult> {
         const d = draftFor(id)
         if (!d || d.state !== 'conflict') return 'failed'
+        if (choice === 'merge') {
+            d.originalLocal ??= d.local
+            d.local = text
+            persist(d.root)
+        }
         if (seen !== d.disk) return 'conflict'
-        if (choice === 'merge') d.local = text
-        persist(d.root)
         try {
-            const result = await api.resolveFragmentConflict(d.root, id, d.sceneId, choice, text, seen)
+            const result = await api.resolveFragmentConflict(d.root, id, d.sceneId, choice, text, seen, d.originalLocal)
             revision++
             if (result.status === 'conflict') {
                 pause(d, result.disk)
@@ -284,6 +309,9 @@ export function useFragmentSaves(
                 if (scene.value?.id === d.sceneId) {
                     scene.value.fragments = scene.value.fragments.filter(f => f.id !== id)
                 }
+
+                // 接受删除也是盘面变化：监听不可用时诊断与统计仍要主动重查
+                onSaved()
 
                 return 'resolved'
             }
@@ -326,6 +354,7 @@ export function useFragmentSaves(
         saveFragment,
         resolveConflict,
         observe,
+        relocate,
         syncSaved,
     }
 }

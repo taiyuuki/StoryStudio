@@ -2380,6 +2380,22 @@ pub fn resolve_fragment_conflict(
     text: &str,
     expected_disk: Option<&str>,
 ) -> Result<FragmentResolve, StudioError> {
+    resolve_fragment_conflict_with_original(
+        paths, fragment_id, scene_id, choice, text, expected_disk, None,
+    )
+}
+
+/// 手动合并时 `original_local` 是合并前未落盘的本地稿，`text` 是待提交的结果。
+/// 旧调用没有单独的原稿时仍按原约定留存 `text`。
+pub fn resolve_fragment_conflict_with_original(
+    paths: &ProjectPaths,
+    fragment_id: &str,
+    scene_id: Option<&str>,
+    choice: ConflictChoice,
+    text: &str,
+    expected_disk: Option<&str>,
+    original_local: Option<&str>,
+) -> Result<FragmentResolve, StudioError> {
     let path = fragment_path(paths, fragment_id)?;
     let disk = match std::fs::read_to_string(&path) {
         Ok(content) => {
@@ -2404,8 +2420,19 @@ pub fn resolve_fragment_conflict(
         // 磁盘缺失：记下删除事实（归属 tombstone），恢复时据此挂回原场景
         crate::history::note_deleted(paths, fragment_id, scene_id);
     }
-    let draft = render_fragment_file(fragment_id, text);
-    crate::history::snapshot_content(paths, fragment_id, &draft)?;
+    if let Some(local) = original_local {
+        // 作者原稿不经过生成正文的清洗，保留 Markdown 缩进及形似 YAML 的段落。
+        let mut original = FragmentFile::new(fragment_id, local).to_markdown();
+        if !original.ends_with('\n') {
+            original.push('\n');
+        }
+        crate::history::snapshot_content(paths, fragment_id, &original)?;
+    }
+    // 旧调用仍留存 text。合并受阻后改选其他操作时，当前草稿也要留底。
+    if original_local.is_none() || (choice != ConflictChoice::Merge && original_local != Some(text)) {
+        let draft = render_fragment_file(fragment_id, text);
+        crate::history::snapshot_content(paths, fragment_id, &draft)?;
+    }
 
     match choice {
         ConflictChoice::TakeDisk => {
@@ -2423,7 +2450,7 @@ pub fn resolve_fragment_conflict(
 
     let content = match &disk {
         Some((old, _)) => preserve_frontmatter(fragment_id, old, text),
-        None => draft.clone(),
+        None => render_fragment_file(fragment_id, text),
     };
     let saved = parse_fragment(fragment_id, &content)?.text;
     commit_fragment(
