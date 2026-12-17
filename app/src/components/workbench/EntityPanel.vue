@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import type { EntityDto, EntityKind, RelationStoryTimeDto, RelationValidityDto } from '@/api/backend'
+import { useEntityProfile } from '@/composables/useDiagReveal'
 import { useWorkspaceStore } from '@/stores/workspace'
 
 const store = useWorkspaceStore()
@@ -74,6 +75,21 @@ function edit(e: EntityDto | null) {
         draft.org = { kind: null, leader: null, territory: null, ideology: null, summary: null, location: null }
     }
 }
+
+// ── 诊断定位入口：其他面板请求打开某实体档案 ──────────────
+// 命中时切到该实体所属类型页并选中（目标已删除则保持面板现状）
+const { pending: profilePending } = useEntityProfile()
+watch(profilePending, req => {
+    if (!req) return
+    const e = (store.ws?.entities ?? []).find(x => x.id === req.entityId)
+    if (!e || !tabs.some(t => t.key === e.kind)) {
+        ElMessage.warning('该设定已不存在，可能已被删除')
+
+        return
+    }
+    activeTab.value = e.kind as EntityKind
+    edit(e)
+})
 
 const aliasText = computed({
     get: () => draft.aliases.join('、'),

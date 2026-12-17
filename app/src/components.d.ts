@@ -24,6 +24,7 @@ declare module 'vue' {
     ConceptForm: typeof import('./components/start/aiBook/ConceptForm.vue')['default']
     ContinueCard: typeof import('./components/start/ContinueCard.vue')['default']
     DiagnosticsPanel: typeof import('./components/workbench/DiagnosticsPanel.vue')['default']
+    DraftNotice: typeof import('./components/workbench/DraftNotice.vue')['default']
     ElCollapse: typeof import('element-plus/es')['ElCollapse']
     ElCollapseItem: typeof import('element-plus/es')['ElCollapseItem']
     ElDialog: typeof import('element-plus/es')['ElDialog']

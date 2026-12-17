@@ -1,7 +1,8 @@
 // 工作区 — 项目数据编排（单一数据源，所有面板从这里读写）
 import { defineStore } from 'pinia'
-import { computed, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useFragmentSaves } from './fragmentSaves'
 import { useUiStore } from './ui'
 import { useBookStore } from './book'
 import type {
@@ -27,7 +28,7 @@ import { useUndo } from '@/composables/useUndo'
 // book store 初始化也只在函数体内解引用本 store——两个 setup 都不会
 // 在初始化路径上触发对方（见 busyWriting / watch(busyWriting)）
 
-export type SaveState = 'dirty' | 'error' | 'saved' | 'saving'
+export type { SaveState } from './fragmentSaves'
 
 /** 内置观察者的展示名（实体观察者走 entityName 回落实体名） */
 const BUILTIN_OBSERVERS: Record<string, string> = {
@@ -48,8 +49,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const loading = ref(false)
     const aiWriting = ref(false)
 
-    /** fragmentId → 保存状态 */
-    const fragmentSave = reactive<Record<string, SaveState>>({})
+    const saves = useFragmentSaves(root, scene, () => {
+        scheduleCompile()
+        void refreshStats()
+    })
+    const { fragmentSave, conflicts, saveFragment, editFragment, draftFor } = saves
 
     // ── 派生 ────────────────────────────────────────────────
     const characters = computed(() => ws.value?.entities.filter(e => e.kind === 'character') ?? [])
@@ -77,11 +81,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
 
     // ── 项目 ────────────────────────────────────────────────
+    let opening = 0
+    let navigation = 0
+    let watching = 0
+
     async function openRoot(dir: string): Promise<boolean> {
+        if (!saves.canLeave()) return false
+        const request = ++opening
         loading.value = true
         try {
             const data = await api.openProject(dir)
+            if (request !== opening || !saves.canLeave()) return false
+            navigation++
+            watching++
             root.value = data.root
+            saves.recover(data.root)
             ws.value = data
             scene.value = null
             compileResult.value = null
@@ -97,6 +111,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
                     ? last.sceneId
                     : data.chapters[0]?.scenes[0]?.id ?? null
             if (target) await selectScene(target)
+            if (request !== opening) return false
+            refreshDraftScenes(false)
             void runCompile()
             void refreshStats()
 
@@ -115,7 +131,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             return false
         }
         finally {
-            loading.value = false
+            if (request === opening) loading.value = false
         }
     }
 
@@ -143,7 +159,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     async function refresh(): Promise<void> {
         if (!root.value) return
         try {
-            ws.value = await api.refreshWorkspace(root.value)
+            const project = root.value
+            const fresh = await api.refreshWorkspace(project)
+            if (root.value === project) ws.value = fresh
         }
         catch(err) {
             ElMessage.error((err as Error).message)
@@ -151,6 +169,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     function closeProject() {
+        if (!saves.canLeave()) return false
+        opening++
+        navigation++
+        watching++
+        loading.value = false
         root.value = ''
         ws.value = null
         scene.value = null
@@ -163,14 +186,33 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         // 文件监听同停（RFC-0019：监听生命周期 = 当前打开的项目）
         void api.watchStop().catch(() => {})
         watchState.value = null
+
+        return true
     }
 
     // ── 场景 / 片段 ────────────────────────────────────────
+    // 读取跨过保存回执时内容可能是上一代，不能据此回写编辑器或报告冲突。
+    async function readScene(sceneId: string, valid: () => boolean) {
+        while (valid()) {
+            const revision = saves.revision()
+            const fresh = await api.getScene(root.value, sceneId)
+            if (!valid()) return
+            if (revision === saves.revision()) return fresh
+        }
+    }
+
     async function selectScene(sceneId: string): Promise<void> {
         if (!root.value) return
+        const request = ++navigation
         try {
-            scene.value = await api.getScene(root.value, sceneId)
-            for (const f of scene.value.fragments) fragmentSave[f.id] = 'saved'
+            const fresh = await readScene(sceneId, () => request === navigation)
+            if (!fresh || request !== navigation) return
+            watching++
+            if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh)
+            else {
+                observeDrafts(fresh)
+                scene.value = fresh
+            }
 
             // 记住上次位置（首页「继续写作」直达）
             ui.rememberScene(root.value, {
@@ -219,73 +261,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
-    // ── 保存（单飞互斥：同一片段同时只有一次写请求，期间的新版本补跑）──
-    const saveInFlight = new Set<string>()
-    const pendingSaveText = new Map<string, string>()
-
-    /** 保存单飞期间该片段正在落盘的文本（watcher 冲突检测要排除自己的在途写入） */
-    const savingText = new Map<string, string>()
-
-    function readSaveState(fragmentId: string): SaveState {
-        return fragmentSave[fragmentId] ?? 'saved'
-    }
-
-    async function saveFragment(fragmentId: string, text: string): Promise<void> {
-        if (!root.value) return
-        if (saveInFlight.has(fragmentId)) {
-
-            // 已有请求在途：暂存最新文本，等它完成后补跑（防旧响应覆盖新内容）
-            pendingSaveText.set(fragmentId, text)
-            fragmentSave[fragmentId] = 'dirty'
-
-            return
-        }
-        saveInFlight.add(fragmentId)
-        fragmentSave[fragmentId] = 'saving'
-        savingText.set(fragmentId, text)
-        try {
-            await api.writeFragment(root.value, fragmentId, text)
-
-            // 途中有新编辑（防抖计时器又武装了，或已暂存待补跑）则本次落盘文本已过时：
-            // 回写 f.text 会经 props.watch 把编辑器整体替换回旧文本——文字闪回、
-            // CodeMirror 跨文档测量失稳还会把纸面滚动甩到顶部。新文本由补跑保存追平。
-            // （经函数读取保存状态：await 期间 scheduleSave 会把它改回 'dirty'，
-            //   直接读属性会被 TS 按赋值路径窄化成 'saving' 而报错）
-            const newerEdits
-                = readSaveState(fragmentId) === 'dirty' || pendingSaveText.has(fragmentId)
-            if (!newerEdits) {
-                const f = scene.value?.fragments.find(x => x.id === fragmentId)
-                if (f) {
-                    f.text = text
-                    f.wordCount = countWords(text)
-                }
-            }
-
-            // 途中有新编辑则保持 dirty，不误报已保存（计时器武装也算，不只看暂存）
-            fragmentSave[fragmentId] = newerEdits ? 'dirty' : 'saved'
-
-            // 保存成功即冲突解除（用户版本已落盘成为最新真相）
-            conflictedNotified.delete(fragmentId)
-            scheduleCompile()
-            void refreshStats()
-        }
-        catch(err) {
-            fragmentSave[fragmentId] = 'error'
-            ElMessage.error((err as Error).message)
-        }
-        finally {
-            saveInFlight.delete(fragmentId)
-            savingText.delete(fragmentId)
-            const pending = pendingSaveText.get(fragmentId)
-            if (pending !== undefined) {
-                pendingSaveText.delete(fragmentId)
-
-                // 途中有新编辑 → 用最新文本补跑
-                void saveFragment(fragmentId, pending)
-            }
-        }
-    }
-
     /** 保存失败后的手动重试（FragmentBlock 的错误指示可点击）；必须传编辑器当前文本，fragment.text 可能已过时 */
     function retrySave(fragmentId: string, text: string): void {
         void saveFragment(fragmentId, text)
@@ -296,7 +271,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
             const frag = await api.insertFragment(root.value, scene.value.id, afterId, '')
             scene.value.fragments.push(frag)
-            fragmentSave[frag.id] = 'saved'
             void refresh()
         }
         catch(err) {
@@ -319,7 +293,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
             await api.deleteFragment(root.value, scene.value.id, fragmentId)
             scene.value.fragments = scene.value.fragments.filter(f => f.id !== fragmentId)
-            delete fragmentSave[fragmentId]
             void refresh()
             scheduleCompile()
         }
@@ -941,8 +914,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     async function restoreVersion(fragmentId: string, timestamp: number): Promise<boolean> {
         if (!root.value) return false
         try {
-            const frag = await api.fragmentRestoreVersion(root.value, fragmentId, timestamp)
-            if (scene.value) {
+            if (draftFor(fragmentId)) {
+                ElMessage.warning('此段有未保存的草稿，暂不能恢复历史版本')
+
+                return false
+            }
+            const project = root.value
+            const frag = await api.fragmentRestoreVersion(project, fragmentId, timestamp)
+            if (root.value !== project) return false
+            if (draftFor(fragmentId)) saves.observe(fragmentId, frag.text)
+            else if (scene.value) {
                 const idx = scene.value.fragments.findIndex(x => x.id === fragmentId)
                 if (idx >= 0) scene.value.fragments[idx] = frag
             }
@@ -1050,7 +1031,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     function routeFsBatch(files: Set<string>): void {
         const sceneScope = [...files].some(f => f.startsWith('fragments/') || f === 'structure.toml' || f === 'chapters.toml')
         if (sceneScope) {
-            void refreshSceneFromDisk()
+            refreshDraftScenes(true)
 
             // 结构文件决定章节树形态，树也要跟（ws 整树替换是本 store 既有惯例）
             if (files.has('structure.toml') || files.has('chapters.toml')) {
@@ -1065,42 +1046,55 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         void refreshStats()
     }
 
-    /** 重拉当前场景并按 §8.1 合并；场景在磁盘上消失则清空并提示（§10） */
-    async function refreshSceneFromDisk(): Promise<void> {
-        const sceneId = scene.value?.id
-        if (!root.value || !sceneId) return
-        let fresh: SceneDetailDto
+    /** 监听也要照顾留在其他场景的草稿；重开项目时补读刚才没加载的场景。 */
+    function refreshDraftScenes(includeEditor: boolean) {
+        const request = ++watching
+        const ids = new Set(saves.current.value.map(d => d.sceneId))
+        if (scene.value) {
+            if (includeEditor) ids.add(scene.value.id)
+            else ids.delete(scene.value.id)
+        }
+        for (const id of ids) void refreshSceneFromDisk(id, () => request === watching)
+    }
+
+    async function refreshSceneFromDisk(sceneId: string, valid: () => boolean) {
         try {
-            fresh = await api.getScene(root.value, sceneId)
+            const fresh = await readScene(sceneId, valid)
+            if (!fresh || !valid()) return
+            if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh)
+            else observeDrafts(fresh)
         }
-        catch {
-            scene.value = null
-            void refresh()
-            ElMessage.warning('当前场景已被外部删除')
+        catch(err) {
 
-            return
+            // 结构文件可能临时不可读，不能把任意读取失败当删除。
+            if (!valid()) return
+            if ((err as Error).message === `场景 '${sceneId}' 不存在`) {
+                for (const d of saves.current.value) {
+                    if (d.sceneId === sceneId) saves.observe(d.fragmentId, null)
+                }
+                if (scene.value?.id !== sceneId) return
+                scene.value = null
+                void refresh()
+                ElMessage.warning('当前场景已被外部删除')
+            }
+            else ElMessage.warning(`场景刷新失败：${(err as Error).message}`)
         }
-        if (scene.value?.id !== sceneId) return // 拉取期间用户已切换场景，放弃合并
-        mergeSceneFromDisk(fresh)
     }
 
-    /** 冲突提示去重：同一段提示过就不再重复（保存成功后清除） */
-    const conflictedNotified = new Set<string>()
-
-    function notifyConflict(fragmentId: string): void {
-        if (conflictedNotified.has(fragmentId)) return
-        conflictedNotified.add(fragmentId)
-        ElMessage.warning('本段在磁盘上已被外部修改，保存时将以你正在编辑的内容为准')
+    // RFC-0019 §8：脏稿不回写 text。监听可提前暂停，但保存必在写闸内再次校验。
+    function observeDrafts(fresh: SceneDetailDto) {
+        for (const d of saves.current.value) {
+            if (d.sceneId !== fresh.id || fresh.unreadableFragments?.includes(d.fragmentId)) continue
+            const f = fresh.fragments.find(x => x.id === d.fragmentId)
+            saves.observe(d.fragmentId, f?.text ?? null)
+        }
     }
 
-    /**
-   * §8.1 片段合并——与 saveFragment 的防闪回守卫同源：
-   * saved 且 text 相同 → 不赋值（CodeMirror 不换文档，滚动/选区不动）；
-   * dirty / saving / error → 绝不回写 text，盘面内容变化即冲突提示。
-   */
     function mergeSceneFromDisk(fresh: SceneDetailDto): void {
         const cur = scene.value
         if (!cur || cur.id !== fresh.id) return
+
+        observeDrafts(fresh)
 
         // 场景元数据不在编辑器保护范围，照单跟随
         cur.title = fresh.title
@@ -1110,41 +1104,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         cur.summary = fresh.summary
         cur.storyTime = fresh.storyTime
 
-        const stateOf = (id: string) => fragmentSave[id] ?? 'saved'
+        const stateOf = (id: string) => fragmentSave.value[id] ?? 'saved'
         const freshById = new Map(fresh.fragments.map(f => [f.id, f]))
-        const anyUnsaved = cur.fragments.some(f => stateOf(f.id) !== 'saved')
+        const unreadable = new Set(fresh.unreadableFragments)
+        const anyUnsaved = unreadable.size > 0 || cur.fragments.some(f => stateOf(f.id) !== 'saved')
 
         for (const f of cur.fragments) {
             const nf = freshById.get(f.id)
-            if (!nf) {
-
-                // 磁盘已删除：dirty 片段保留待用户处理（提示冲突），saved 随盘移除
-                if (stateOf(f.id) !== 'saved') notifyConflict(f.id)
-                continue
-            }
+            if (!nf) continue
             f.anchors = nf.anchors
-            if (stateOf(f.id) === 'saved') {
-                if (nf.text !== f.text) {
-                    f.text = nf.text
-                    f.wordCount = nf.wordCount
-                }
-                else if (nf.wordCount !== f.wordCount) {
-                    f.wordCount = nf.wordCount
-                }
-            }
-            else if (nf.text !== f.text && nf.text !== savingText.get(f.id)) {
-
-                // f.text 是最近一次落盘内容，盘面与它不同即外部改写；
-                // saving 态排除自己刚写进去的那份在途文本
-                notifyConflict(f.id)
-            }
+            if (stateOf(f.id) === 'saved') saves.syncSaved(f, nf)
         }
 
         const removedSaved = new Set(cur.fragments
-            .filter(f => !freshById.has(f.id) && stateOf(f.id) === 'saved')
+            .filter(f => !freshById.has(f.id) && !unreadable.has(f.id) && stateOf(f.id) === 'saved')
             .map(f => f.id))
         const added = fresh.fragments.filter(nf => !cur.fragments.some(f => f.id === nf.id))
-        for (const nf of added) fragmentSave[nf.id] = 'saved'
 
         if (anyUnsaved) {
 
@@ -1314,6 +1289,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         aiWriting,
         chaptersVersion,
         fragmentSave,
+        conflicts,
+        pausedDrafts:     saves.pausedDrafts,
+        unprotected:      saves.unprotected,
+        canLeave:         saves.canLeave,
+        editFragment,
+        beginComposition: saves.beginComposition,
+        draftFor,
         characters,
         entityName,
         sceneWordCount,
@@ -1368,43 +1350,5 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         aiAbandonWait,
     }
 })
-
-/**
- * 字数统计 — 与 Rust 端 story_ir::count_words 同口径：
- * CJK 每字计 1，连续 ASCII 字母数字串计 1，标点与空白不计。
- * 保持两端口径一致，避免保存后界面字数跳变。
- */
-function countWords(text: string): number {
-    let n = 0
-    let inAsciiWord = false
-    for (const ch of text) {
-        if (isCjk(ch)) {
-            n++
-            inAsciiWord = false
-        }
-        else if (/[\dA-Za-z]/.test(ch)) {
-            if (!inAsciiWord) {
-                n++
-                inAsciiWord = true
-            }
-        }
-        else {
-            inAsciiWord = false
-        }
-    }
-
-    return n
-}
-
-function isCjk(ch: string): boolean {
-    const c = ch.codePointAt(0)!
-
-    return (
-        c >= 0x3400 && c <= 0x4dbf
-        || c >= 0x4e00 && c <= 0x9fff
-        || c >= 0xf900 && c <= 0xfaff
-        || c >= 0x20000 && c <= 0x2a6df
-    )
-}
 
 export type { FragmentDto, RelationDto, ThreadDto }

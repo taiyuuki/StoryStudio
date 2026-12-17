@@ -12,6 +12,15 @@ const store = useWorkspaceStore()
 const ui = useUiStore()
 
 const scene = computed(() => store.scene)
+const status = computed(() => {
+    const states = Object.values(store.fragmentSave)
+    if (states.includes('conflict')) return { label: '冲突，暂停保存', icon: 'fa-circle-exclamation text-danger' }
+    if (states.includes('error')) return { label: '保存失败', icon: 'fa-circle-exclamation text-danger' }
+    if (states.includes('saving')) return { label: '保存中', icon: 'fa-circle-notch fa-spin' }
+    if (states.includes('dirty')) return { label: '未保存', icon: 'fa-circle' }
+
+    return { label: '已保存', icon: 'fa-circle-check text-success' }
+})
 const aiDialogOpen = ref(false)
 const metaOpen = ref(false)
 
@@ -224,7 +233,7 @@ async function saveSummary() {
           <div class="fragments">
             <FragmentBlock
               v-for="(frag, i) in scene.fragments"
-              :key="frag.id"
+              :key="`${store.root}/${frag.id}`"
               :fragment="frag"
               :index="i"
               :total="scene.fragments.length"
@@ -308,19 +317,9 @@ async function saveSummary() {
         <span class="sb-item sb-status">
           <i
             class="fa-solid"
-            :class="{
-              'fa-circle-check text-success': Object.values(store.fragmentSave).every((s) => s === 'saved'),
-              'fa-circle-notch fa-spin': Object.values(store.fragmentSave).some((s) => s === 'saving'),
-              'fa-circle-exclamation text-danger': Object.values(store.fragmentSave).some((s) => s === 'error'),
-            }"
+            :class="status.icon"
           />
-          {{
-            Object.values(store.fragmentSave).some((s) => s === 'error')
-              ? '保存失败'
-              : Object.values(store.fragmentSave).some((s) => s === 'saving')
-                ? '保存中'
-                : '已保存'
-          }}
+          {{ status.label }}
         </span>
       </footer>
 

@@ -7,6 +7,7 @@ export function getCurrentWindow() {
         close:          async() => {},
         isMaximized:    async() => false,
         setTitle:       async() => {},
+        onCloseRequested: async() => () => {},
         listen:         async() => () => {},
     }
 }

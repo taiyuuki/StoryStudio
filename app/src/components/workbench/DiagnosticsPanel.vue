@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { useDiagReveal } from '@/composables/useDiagReveal'
 import { useWorkspaceStore } from '@/stores/workspace'
 import CompilerRulesPanel from './CompilerRulesPanel.vue'
 
 const store = useWorkspaceStore()
+
+// 条目定位：诊断只有 fragmentId/entityId（无引文），跳转编排见 useDiagReveal
+const reveal = useDiagReveal()
 
 type Sev = 'all' | 'error' | 'warning'
 const filter = ref<Sev>('all')
@@ -28,11 +32,9 @@ const sevMeta: Record<string, { label: string; cls: string; icon: string }> = {
 
 const stats = computed(() => result.value?.stats)
 
-function locText(entity: string | null, fragment: string | null): string {
-    if (entity) return `涉及：${store.entityName(entity)}`
-    if (fragment) return '涉及正文段落'
-
-    return ''
+/** 条目是否带有可定位目标（正文段落 / 实体档案） */
+function hasTarget(entity: string | null, fragment: string | null): boolean {
+    return Boolean(entity || fragment)
 }
 </script>
 
@@ -117,10 +119,28 @@ function locText(entity: string | null, fragment: string | null): string {
           {{ d.message }}
         </div>
         <div
-          v-if="locText(d.entity, d.fragment)"
+          v-if="hasTarget(d.entity, d.fragment)"
           class="di-meta"
         >
-          <span>{{ locText(d.entity, d.fragment) }}</span>
+          <!-- 独立小按钮而非整行包裹：给后续行内操作（忽略单条等）留空间 -->
+          <button
+            v-if="d.fragment"
+            class="di-locate"
+            title="定位到该正文段落（必要时切换场景，短暂突出整个块）"
+            @click="reveal.jumpToFragment(d.fragment)"
+          >
+            <i class="fa-solid fa-location-arrow" />
+            正文段落
+          </button>
+          <button
+            v-if="d.entity"
+            class="di-locate"
+            title="打开该设定的档案（右栏设定面板）"
+            @click="reveal.openEntity(d.entity)"
+          >
+            <i class="fa-solid fa-user" />
+            涉及：{{ store.entityName(d.entity) }}
+          </button>
         </div>
       </div>
     </div>
@@ -302,6 +322,34 @@ function locText(entity: string | null, fragment: string | null): string {
     background: var(--surface-2);
     padding: 0 5px;
     border-radius: 4px;
+  }
+}
+
+// 定位目标：普通行内按钮（原生可 Tab 聚焦 / Enter 触发），悬停轻浮起
+.di-locate {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: all 0.15s;
+
+  i {
+    font-size: 9px;
+  }
+
+  &:hover,
+  &:focus-visible {
+    color: var(--ink-accent);
+    border-color: var(--ink-accent);
+    background: var(--ink-accent-soft);
+    outline: none;
   }
 }
 

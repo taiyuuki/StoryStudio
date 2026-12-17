@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import FragmentHistoryDialog from './FragmentHistoryDialog.vue'
 import type { FragmentDto } from '@/api/backend'
 import { api } from '@/api/backend'
@@ -18,14 +18,22 @@ const props = defineProps<{
 const store = useWorkspaceStore()
 const ui = useUiStore()
 
-// 编辑中的文本（延迟同步到 store，避免每键触发全树刷新）
-const doc = ref(props.fragment.text)
+// 正文独立于场景镜像，草稿随输入交给 store 管理，切回时取回最新版本
+const doc = ref(store.draftFor(props.fragment.id)?.local ?? props.fragment.text)
 
 const { container, view, create } = useCodeMirror({
     doc,
     onChange: text => {
         doc.value = text
-        scheduleSave(text)
+        store.editFragment(props.fragment.id, text)
+    },
+    onCompositionStart: () => {
+        const finish = store.beginComposition(props.fragment.id, doc.value)
+
+        return text => {
+            if (text !== undefined) doc.value = text
+            finish(text)
+        }
     },
     placeholder: '落笔…',
     aiComplete:  {
@@ -44,6 +52,13 @@ const { container, view, create } = useCodeMirror({
 const { pending: revealPending } = useFragmentReveal()
 watch(revealPending, req => {
     if (!req || req.fragmentId !== props.fragment.id) return
+
+    // 一致性诊断（无引文）：不进编辑器做匹配，滚动到本块并短暂突出整个块
+    if (req.quote === null) {
+        flashBlock()
+
+        return
+    }
     const v = view.value
     if (!v) return
     if (!revealQuote(v, req.quote, req.occurrence)) {
@@ -51,6 +66,25 @@ watch(revealPending, req => {
         // 引文已改写匹配不上：退回段首定位
         v.dispatch({ selection: { anchor: 0 }, effects: EditorView.scrollIntoView(0, { y: 'center' }) })
     }
+})
+
+// ── 整块聚焦（诊断定位）：滚动居中 + 边框呼吸约 2.4s ──────────
+const blockEl = ref<HTMLElement | null>(null)
+const blockFlash = ref(false)
+let blockFlashTimer: ReturnType<typeof setTimeout> | null = null
+
+function flashBlock() {
+    if (blockFlashTimer) clearTimeout(blockFlashTimer)
+    blockFlash.value = true
+    blockEl.value?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    blockFlashTimer = setTimeout(() => {
+        blockFlash.value = false
+        blockFlashTimer = null
+    }, 2400)
+}
+
+onBeforeUnmount(() => {
+    if (blockFlashTimer) clearTimeout(blockFlashTimer)
 })
 
 onMounted(() => {
@@ -61,21 +95,15 @@ onMounted(() => {
 watch(
     () => props.fragment.text,
     next => {
-        if (next !== doc.value) doc.value = next
+        if (!store.draftFor(props.fragment.id) && next !== doc.value) doc.value = next
     },
 )
-
-// ── 自动保存（防抖 800ms）──────────────────────────────
-let saveTimer: ReturnType<typeof setTimeout> | null = null
-function scheduleSave(text: string) {
-    store.fragmentSave[props.fragment.id] = 'dirty'
-    if (saveTimer) clearTimeout(saveTimer)
-    saveTimer = setTimeout(() => void store.saveFragment(props.fragment.id, text), 800)
-}
 
 const saveState = computed(() => store.fragmentSave[props.fragment.id] ?? 'saved')
 const saveLabel = computed(() => {
     switch (saveState.value) {
+        case 'conflict':
+            return '冲突，已暂停保存'
         case 'dirty':
             return '未保存'
         case 'saving':
@@ -191,7 +219,7 @@ async function anchorFragment() {
     if (aiAnchoring.value) return
     aiAnchoring.value = true
     try {
-        await store.saveFragment(props.fragment.id, doc.value)
+        if (!await store.saveFragment(props.fragment.id, doc.value)) return
         await store.aiAnchorFragment(props.fragment.id)
     }
     finally {
@@ -205,7 +233,7 @@ const historyOpen = ref(false)
 const { run: runAiCheck } = useAiCheck()
 
 async function checkFragment() {
-    await store.saveFragment(props.fragment.id, doc.value)
+    if (!await store.saveFragment(props.fragment.id, doc.value)) return
     const head = doc.value.trim().slice(0, 10)
     void runAiCheck('fragment', props.fragment.id, `片段 ${head ? `「${head}…」` : props.fragment.id}`)
 }
@@ -227,8 +255,9 @@ async function moveDown() {
   <!-- id 供审校报告「跳到该片段」定位滚动 -->
   <article
     :id="`frag-${fragment.id}`"
+    ref="blockEl"
     class="frag-block"
-    :class="{ 'is-dirty': saveState === 'dirty' }"
+    :class="{ 'is-dirty': saveState === 'dirty', 'is-block-focus': blockFlash }"
   >
     <div
       class="frag-gutter"
@@ -407,7 +436,7 @@ async function moveDown() {
           :class="{
             'fa-circle-check': saveState === 'saved',
             'fa-circle-notch fa-spin': saveState === 'saving',
-            'fa-circle-exclamation': saveState === 'error',
+            'fa-circle-exclamation': saveState === 'error' || saveState === 'conflict',
             'fa-circle': saveState === 'dirty',
           }"
         />
@@ -437,6 +466,12 @@ async function moveDown() {
       opacity: 1;
     }
   }
+}
+
+// 整块聚焦（一致性诊断定位）：柔和底色 + 侧标线，短暂呼吸后消退
+.frag-block.is-block-focus {
+  background: var(--ink-accent-soft);
+  box-shadow: inset 2px 0 0 var(--ink-accent);
 }
 
 // ── 左侧装订线 ──────────────────────────────────────────
@@ -688,6 +723,7 @@ async function moveDown() {
   gap: 5px;
   transition: color 0.2s;
 
+  &.state-conflict { color: var(--state-danger); }
   &.state-error {
     color: var(--state-danger);
     cursor: pointer;

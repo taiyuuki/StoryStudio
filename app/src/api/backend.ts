@@ -396,6 +396,9 @@ export interface ChapterReadDto {
     wordCount: number
 }
 
+export type FragmentWrite
+    = { status: 'conflict'; disk: string | null } | { status: 'saved'; text: string }
+
 export interface FragmentDto {
     id:        string
     text:      string
@@ -410,16 +413,17 @@ export interface StoryTimeDto {
 }
 
 export interface SceneDetailDto {
-    id:           string
-    chapterId:    string
-    chapterTitle: string
-    title:        string | null
-    pov:          string | null
-    mood:         string | null
-    function:     string | null
-    summary:      string | null
-    storyTime:    StoryTimeDto | null
-    fragments:    FragmentDto[]
+    id:                   string
+    chapterId:            string
+    chapterTitle:         string
+    title:                string | null
+    pov:                  string | null
+    mood:                 string | null
+    function:             string | null
+    summary:              string | null
+    storyTime:            StoryTimeDto | null
+    unreadableFragments?: string[]
+    fragments:            FragmentDto[]
 }
 
 /** 三态补丁：undefined=不改 / null=清空 / 值=设置 */
@@ -1078,8 +1082,8 @@ export const api = {
     insertFragment(root: string, sceneId: string, afterId: string | null, text: string) {
         return call<FragmentDto>('insert_fragment', { root, sceneId, afterId, text })
     },
-    writeFragment(root: string, fragmentId: string, text: string) {
-        return call<void>('write_fragment', { root, fragmentId, text })
+    writeFragment(root: string, fragmentId: string, text: string, expected: string) {
+        return call<FragmentWrite>('write_fragment', { root, fragmentId, text, expected })
     },
     deleteFragment(root: string, sceneId: string, fragmentId: string) {
         return call<void>('delete_fragment', { root, sceneId, fragmentId })
