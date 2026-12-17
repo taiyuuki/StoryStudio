@@ -15,17 +15,35 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-    decide: [choice: ConflictChoice, text: string]
+    decide: [choice: ConflictChoice, text: string, seen: string | null]
     cancel: []
 }>()
 
 const mode = ref<'diff' | 'merge'>('diff')
 const merged = ref('')
+const mergeBase = ref<string | null>(null)
+const stale = computed(() => mode.value === 'merge' && mergeBase.value !== props.draft.disk)
 
 watch(() => props.draft, d => {
     mode.value = 'diff'
     merged.value = d.local
 }, { immediate: true })
+
+function toggleMerge() {
+    if (mode.value === 'merge') {
+        mode.value = 'diff'
+
+        return
+    }
+
+    // 只在离开差异视图时记住盘面。编辑期间监听到的新版尚未展示给作者。
+    mergeBase.value = props.draft.disk ?? null
+    mode.value = 'merge'
+}
+
+watch(() => props.busy, busy => {
+    if (!busy && stale.value) mode.value = 'diff'
+})
 
 /** disk 为 null（或缺失）：片段文件在磁盘上已被删除 */
 const deleted = computed(() => props.draft.disk == null)
@@ -46,7 +64,8 @@ async function saveDraft() {
 }
 
 function confirm(choice: ConflictChoice) {
-    emit('decide', choice, choice === 'merge' ? merged.value : props.draft.local)
+    const seen = mode.value === 'merge' ? mergeBase.value : props.draft.disk ?? null
+    emit('decide', choice, choice === 'merge' ? merged.value : props.draft.local, seen)
 }
 </script>
 
@@ -65,12 +84,17 @@ function confirm(choice: ConflictChoice) {
       </template>
     </p>
     <p
-      v-if="notice"
+      v-if="stale || notice"
       class="cp-notice"
       role="status"
     >
-      {{ notice }}
+      {{ stale ? '磁盘正文又变了。请先核对新差异，之前的合并决定不会写入磁盘。' : notice }}
     </p>
+
+    <details v-if="draft.originalLocal !== undefined">
+      <summary>查看合并前的本地原稿</summary>
+      <pre>{{ draft.originalLocal }}</pre>
+    </details>
 
     <div class="cp-head">
       <span class="cp-side cp-disk">
@@ -92,7 +116,7 @@ function confirm(choice: ConflictChoice) {
     </div>
 
     <div
-      v-if="mode === 'diff'"
+      v-if="mode === 'diff' || stale"
       class="cp-diff"
     >
       <template v-if="deleted">
@@ -132,7 +156,7 @@ function confirm(choice: ConflictChoice) {
     </div>
 
     <div
-      v-else
+      v-if="mode === 'merge'"
       class="cp-merge"
     >
       <p class="cp-label">
@@ -140,6 +164,7 @@ function confirm(choice: ConflictChoice) {
       </p>
       <textarea
         v-model="merged"
+        :readonly="busy"
         aria-label="合并结果"
         rows="12"
         spellcheck="false"
@@ -169,7 +194,7 @@ function confirm(choice: ConflictChoice) {
         class="ink-btn ink-btn--sm"
         type="button"
         :disabled="busy"
-        @click="mode = mode === 'merge' ? 'diff' : 'merge'"
+        @click="toggleMerge"
       >
         <i class="fa-solid fa-code-merge" />
         {{ mode === 'merge' ? '返回差异' : '编辑合并' }}

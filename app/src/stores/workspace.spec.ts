@@ -14,7 +14,7 @@ it('保留本地：按用户看到的磁盘版本提交，同步编辑器基线�
     store.openConflict('f')
     expect(store.conflictTarget).toMatchObject({ local: 'B', disk: 'C\n' })
     expect(await store.resolveConflict('f', 'merge', '我的合并稿', 'C\n')).toBe('resolved')
-    expect(resolve).toHaveBeenCalledWith({ root: '/book', fragmentId: 'f', sceneId: 's', choice: 'merge', text: '我的合并稿', expectedDisk: 'C\n' })
+    expect(resolve).toHaveBeenCalledWith({ root: '/book', fragmentId: 'f', sceneId: 's', choice: 'merge', text: '我的合并稿', expectedDisk: 'C\n', originalLocal: 'B' })
     expect(store.fragmentSave.f).toBe('saved')
     expect(store.conflicts.f).toBeUndefined()
     expect(store.conflictTarget).toBeNull()
