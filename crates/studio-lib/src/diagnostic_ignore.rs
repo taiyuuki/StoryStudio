@@ -433,42 +433,37 @@ fn append_ignore(paths: &ProjectPaths, entry: &IgnoredDiagnostic) -> Result<(), 
     write_doc(paths, &doc)
 }
 
+/// 例外数组当前的条目数（表数组或内联数组；其他形式 → None）
+fn doc_len(doc: &toml_edit::Document) -> Option<usize> {
+    match doc.get(TABLE) {
+        Some(toml_edit::Item::ArrayOfTables(arr)) => Some(arr.len()),
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(arr))) => Some(arr.len()),
+        _ => None,
+    }
+}
+
 /// 格式保持地摘除第 `pos` 条例外（下标来自同一文件的严格读取），其余条目
 /// 原样保留；摘空后移除整个数组键。
 fn remove_ignore(paths: &ProjectPaths, pos: usize) -> Result<(), StudioError> {
     let mut doc = load_doc(paths)?;
-    let item = doc.entry(TABLE).or_insert(toml_edit::Item::None);
-    let removed = match item {
-        toml_edit::Item::ArrayOfTables(arr) => {
-            if pos < arr.len() {
+    let before = doc_len(&doc);
+    if before.is_some_and(|n| n > pos) {
+        match doc.entry(TABLE).or_insert(toml_edit::Item::None) {
+            toml_edit::Item::ArrayOfTables(arr) => arr.remove(pos),
+            toml_edit::Item::Value(toml_edit::Value::Array(arr)) => {
                 arr.remove(pos);
-                true
-            } else {
-                false
             }
+            _ => unreachable!("doc_len 只对两种数组形式返回 Some"),
         }
-        toml_edit::Item::Value(toml_edit::Value::Array(arr)) => {
-            if pos < arr.len() {
-                arr.remove(pos);
-                true
-            } else {
-                false
-            }
-        }
-        _ => false,
-    };
-    if !removed {
+    }
+    let after = doc_len(&doc);
+    if before.is_none() || after != before.map(|n| n - 1) {
         return Err(StudioError::NotFound(format!(
             "config/compiler.toml 的 {TABLE} 里没有第 {} 条记录",
             pos + 1
         )));
     }
-    let empty = match doc.get(TABLE) {
-        Some(toml_edit::Item::ArrayOfTables(arr)) => arr.is_empty(),
-        Some(toml_edit::Item::Value(toml_edit::Value::Array(arr))) => arr.is_empty(),
-        _ => true,
-    };
-    if empty {
+    if after == Some(0) {
         doc.remove(TABLE);
     }
     write_doc(paths, &doc)

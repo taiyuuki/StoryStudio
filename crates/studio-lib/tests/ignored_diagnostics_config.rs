@@ -224,7 +224,7 @@ fn restore_and_ignore_only_touch_the_target_entry() {
         .diagnostics
         .0
         .into_iter()
-        .find(|d| scene_of(&d) == "sc_01_01")
+        .find(|d| scene_of(d) == "sc_01_01")
         .unwrap();
     let list = ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(&d, "开场")).unwrap();
     let second_id = list
@@ -274,7 +274,7 @@ fn inline_array_form_is_edited_in_place() {
         .diagnostics
         .0
         .into_iter()
-        .find(|d| scene_of(&d) == "sc_01_01")
+        .find(|d| scene_of(d) == "sc_01_01")
         .unwrap();
     let list = ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(&d, "开场")).unwrap();
     assert_eq!(list.entries.len(), 2);
