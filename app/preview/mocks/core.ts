@@ -74,6 +74,8 @@ const presets = [
 
 export function invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> {
     switch (cmd) {
+        case 'write_fragment':
+            return Promise.resolve({ status: 'saved', text: args?.text }) as Promise<T>
         case 'get_ai_config':
             return Promise.resolve({
                 profiles,

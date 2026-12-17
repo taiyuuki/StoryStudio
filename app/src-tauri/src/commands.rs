@@ -162,9 +162,15 @@ pub fn get_scene(root: String, scene_id: String) -> R<SceneDetailDto> {
         .ok_or_else(|| format!("场景 '{scene_id}' 不存在"))?;
 
     let mut fragments = Vec::new();
+    let mut unreadable_fragments = Vec::new();
     for fid in &scene_def.fragments {
-        if let Ok(ff) = load_fragment_file(std::path::Path::new(&root), fid) {
-            fragments.push(to_fragment_dto(&ff));
+        match load_fragment_file(Path::new(&root), fid) {
+            Ok(ff) if ff.frontmatter.id == *fid => fragments.push(to_fragment_dto(&ff)),
+            // 只有明确不存在才按删除处理；其余失败不妨碍同场其他片段。
+            Err(_)
+                if p.file_for_id(fid)
+                    .is_some_and(|path| matches!(path.try_exists(), Ok(false))) => {}
+            _ => unreadable_fragments.push(fid.clone()),
         }
     }
 
@@ -179,6 +185,7 @@ pub fn get_scene(root: String, scene_id: String) -> R<SceneDetailDto> {
         summary: scene_def.summary,
         story_time: scene_def.story_time,
         fragments,
+        unreadable_fragments,
     })
 }
 
@@ -263,9 +270,14 @@ pub fn insert_fragment(
 }
 
 #[tauri::command]
-pub fn write_fragment(root: String, fragment_id: String, text: String) -> R<()> {
+pub fn write_fragment(
+    root: String,
+    fragment_id: String,
+    text: String,
+    expected: String,
+) -> R<mutations::FragmentWrite> {
     let _gate = write_gate(&root);
-    mutations::write_fragment_text(&paths(&root), &fragment_id, &text).map_err(e)
+    mutations::write_fragment_text_checked(&paths(&root), &fragment_id, &text, &expected).map_err(e)
 }
 
 #[tauri::command]
@@ -2214,5 +2226,102 @@ pub mod story_exporter_types {
     pub struct ChapterFileDto {
         pub filename: String,
         pub content: String,
+    }
+}
+
+#[cfg(test)]
+mod fragment_save {
+    use super::*;
+
+    fn project() -> (tempfile::TempDir, String, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        story_project_format::init_project(dir.path(), "写入测试").unwrap();
+        let p = ProjectPaths::new(dir.path());
+        let chapter = mutations::create_chapter(&p, "第一章").unwrap();
+        let scene = mutations::create_scene(&p, &chapter, "雨夜", None).unwrap();
+        let id = mutations::create_fragment(&p, &scene, "A").unwrap();
+        let root = dir.path().display().to_string();
+        (dir, root, scene, id)
+    }
+
+    #[test]
+    fn autosave_before_watch_must_keep_external_edit() {
+        let (_dir, root, scene, id) = project();
+        let loaded = get_scene(root.clone(), scene.clone()).unwrap();
+        assert_eq!(loaded.fragments[0].text, "A\n");
+        let draft = "B";
+        mutations::write_fragment_text(&paths(&root), &id, "C").unwrap();
+
+        // 在 watcher 送达前触发自动保存。
+        let reply = write_fragment(
+            root.clone(),
+            id,
+            draft.into(),
+            loaded.fragments[0].text.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::json!({"status":"conflict","disk":"C\n"})
+        );
+        let after = get_scene(root, scene).unwrap();
+        assert_eq!(after.fragments[0].text, "C\n");
+    }
+
+    #[test]
+    fn only_missing_files_are_deletions() {
+        let (_dir, root, scene, id) = project();
+        let path = paths(&root).file_for_id(&id).unwrap();
+        let save = || write_fragment(root.clone(), id.clone(), "B".into(), "A\n".into());
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            save().unwrap(),
+            mutations::FragmentWrite::Conflict { disk: None }
+        ));
+        assert!(!path.exists());
+        assert!(get_scene(root.clone(), scene.clone())
+            .unwrap()
+            .fragments
+            .is_empty());
+
+        std::fs::write(&path, "损坏").unwrap();
+        assert!(save().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "损坏");
+        let read = get_scene(root, scene).unwrap();
+        assert_eq!(
+            serde_json::to_value(read).unwrap()["unreadableFragments"],
+            serde_json::json!([id])
+        );
+    }
+
+    #[test]
+    fn checked_save_keeps_new_metadata_and_returns_next_base() {
+        let (_dir, root, scene, id) = project();
+        let p = paths(&root);
+        let path = p.file_for_id(&id).unwrap();
+        let base = get_scene(root.clone(), scene.clone())
+            .unwrap()
+            .fragments
+            .remove(0)
+            .text;
+        let header = format!("---\nid: {id}\n# 保留 --- 批注\nanchors:\n  - entity: c_0001\n    role: appears\n---\n\n");
+        std::fs::write(&path, format!("{header}A\n")).unwrap();
+        let reply = write_fragment(root.clone(), id.clone(), "夜雨".repeat(150), base).unwrap();
+        let mutations::FragmentWrite::Saved { text } = reply else {
+            panic!()
+        };
+        assert!(text.ends_with("夜雨\n"));
+        assert_eq!(lib::stats::summary(p.root(), 7).today.manual, 300);
+        write_fragment(root.clone(), id.clone(), "灯".into(), text).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!("{header}灯\n")
+        );
+        // 首次覆盖 A 和随后超过 200 字的变化各留一版。
+        assert_eq!(lib::history::list_versions(&p, &id).unwrap().len(), 2);
+        assert_eq!(
+            get_scene(root, scene).unwrap().fragments[0].anchors[0].role,
+            "appears"
+        );
     }
 }
