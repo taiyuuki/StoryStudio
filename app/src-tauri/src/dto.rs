@@ -440,6 +440,8 @@ pub struct CompileDto {
     pub ok: bool,
     pub error: Option<String>,
     pub diagnostics: Vec<DiagDto>,
+    /// 被项目级单条忽略吞掉的非 Error 诊断数（RFC-0005 §6）
+    pub ignored_count: usize,
     pub stats: StatsDto,
 }
 
@@ -463,6 +465,14 @@ pub struct DiagDto {
     pub rule: Option<String>,
     pub entity: Option<String>,
     pub fragment: Option<String>,
+    /// 稳定来源："parser" / "compiler:<rule_id>" / "validator:<name>"（忽略请求的键）
+    pub source: String,
+    pub structure: Option<String>,
+    pub assertion: Option<String>,
+    /// 是否可被单条忽略（非 Error、有具体目标、未修复）
+    pub ignorable: bool,
+    /// 不可忽略的原因（ignorable = false 时有值）
+    pub ignore_blocker: Option<String>,
 }
 
 // ============================================================================

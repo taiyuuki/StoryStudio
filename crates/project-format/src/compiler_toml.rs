@@ -18,7 +18,7 @@ pub struct CompilerConfigFile {
     pub severity_overrides: BTreeMap<String, String>,
     /// 单条诊断例外（RFC-0005 §6 的项目级忽略，与规则开关分开）。
     /// 旧项目没有此表 → 空列表，免迁移。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored_diagnostics: Vec<IgnoredDiagnostic>,
 }
 
@@ -84,6 +84,38 @@ impl CompilerConfigFile {
 mod tests {
     use super::*;
 
+    /// 单条例外表往返：缺字段的旧条目按默认补齐，完整条目字段原样
+    #[test]
+    fn ignored_diagnostics_roundtrip_and_lenient_entries() {
+        let toml_str = r#"
+[[ignored_diagnostics]]
+source = "compiler:orphan_reference"
+code = "orphan_pov_target"
+structure = "sc_01_01"
+evidence = "Scene sc_01_01 的 pov 引用了不存在的角色 c_x"
+severity = "warning"
+reason = "回忆场景"
+ignoredAt = 1700000000000
+
+[[ignored_diagnostics]]
+code = "legacy_entry_without_fields"
+"#;
+        let config = CompilerConfigFile::from_toml_str(toml_str).unwrap();
+        assert_eq!(config.ignored_diagnostics.len(), 2);
+        let e = &config.ignored_diagnostics[0];
+        assert_eq!(e.structure.as_deref(), Some("sc_01_01"));
+        assert!(e.entity.is_none());
+        assert_eq!(e.ignored_at, 1700000000000);
+        let legacy = &config.ignored_diagnostics[1];
+        assert_eq!(legacy.code, "legacy_entry_without_fields");
+        assert_eq!(legacy.source, "");
+        assert_eq!(legacy.ignored_at, 0);
+
+        let out = config.to_toml_string().unwrap();
+        let back = CompilerConfigFile::from_toml_str(&out).unwrap();
+        assert_eq!(back.ignored_diagnostics, config.ignored_diagnostics);
+    }
+
     #[test]
     fn parse_example() {
         let toml_str = r#"
@@ -107,6 +139,8 @@ item_disappeared = "error"
                 .map(|s| s.as_str()),
             Some("error")
         );
+        // 旧项目：没有 ignored_diagnostics 表 → 空列表，免迁移
+        assert!(config.ignored_diagnostics.is_empty());
         assert_eq!(config.plugins.len(), 1);
         assert_eq!(
             config

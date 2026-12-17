@@ -620,4 +620,43 @@ pov = "c_other_missing"
         assert!(ignorable_reason(&floating).unwrap().contains("具体目标"));
         assert!(ignorable_reason(d).is_none());
     }
+
+    /// 问题消失：例外保留供审计但标记 inactive；损坏的配置文件 → Err 且不覆盖
+    #[test]
+    fn vanished_problem_keeps_inactive_entry_and_corrupt_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        two_orphan_pov_scenes(dir);
+        let result = crate::compile_project(dir).unwrap();
+        let d = first_orphan_pov(&result, "sc_01_01");
+        ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(d, "回忆场景")).unwrap();
+
+        // 修好 POV：问题消失，例外仍在（inactive），不被吞任何东西
+        let structure = std::fs::read_to_string(dir.join("structure.toml"))
+            .unwrap()
+            .replace("pov = \"c_missing\"", "pov = \"\"");
+        std::fs::write(dir.join("structure.toml"), structure).unwrap();
+        let result = crate::compile_project(dir).unwrap();
+        assert_eq!(result.ignored_count, 0);
+        let list = list_ignores(dir).unwrap();
+        assert_eq!(list.entries.len(), 1, "问题消失不自动删例外（审计）");
+        assert!(!list.entries[0].active);
+        assert_eq!(list.suppressed_count, 0);
+
+        // 损坏文件：读写都拒绝，内容不动
+        let broken = "[severity_overrides\norphan_reference = \n";
+        std::fs::write(dir.join("config/compiler.toml"), broken).unwrap();
+        assert!(matches!(list_ignores(dir), Err(StudioError::Config(_))));
+        let result = crate::compile_project(dir).unwrap();
+        assert_eq!(result.ignored_count, 0, "损坏时编译退回无忽略，不阻断");
+        assert!(matches!(
+            restore_ignore(dir, &entry_id(&d_entry(d))),
+            Err(StudioError::Config(_))
+        ));
+        assert_eq!(std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap(), broken);
+    }
+
+    fn d_entry(d: &Diagnostic) -> story_project_format::IgnoredDiagnostic {
+        IgnoreRequest::for_diagnostic(d, "x").entry()
+    }
 }

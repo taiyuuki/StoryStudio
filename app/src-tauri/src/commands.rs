@@ -879,6 +879,33 @@ pub fn set_compiler_rule(root: String, rule_id: String, enabled: bool) -> R<Vec<
     lib::compiler_config::list_rules(Path::new(&root)).map_err(e)
 }
 
+/// 单条诊断忽略：列出全部例外及当前状态（读命令，不加写闸）
+#[tauri::command]
+pub fn list_ignored_diagnostics(root: String) -> R<lib::diagnostic_ignore::IgnoreList> {
+    lib::diagnostic_ignore::list_ignores(Path::new(&root)).map_err(e)
+}
+
+/// 单条诊断忽略：按稳定键忽略一条非 Error 诊断（写闸内校验当前问题、
+/// 非空原因、级别后落盘）。失败返回中文错误；成功返回最新列表。
+#[tauri::command]
+pub fn ignore_diagnostic(
+    root: String,
+    request: lib::diagnostic_ignore::IgnoreRequest,
+) -> R<lib::diagnostic_ignore::IgnoreList> {
+    let _gate = write_gate(&root);
+    lib::diagnostic_ignore::ignore_diagnostic(Path::new(&root), &request).map_err(e)
+}
+
+/// 单条诊断忽略：撤销一条例外（写闸内），返回最新列表
+#[tauri::command]
+pub fn restore_ignored_diagnostic(
+    root: String,
+    id: String,
+) -> R<lib::diagnostic_ignore::IgnoreList> {
+    let _gate = write_gate(&root);
+    lib::diagnostic_ignore::restore_ignore(Path::new(&root), &id).map_err(e)
+}
+
 #[tauri::command]
 pub fn compile_project(root: String) -> R<CompileDto> {
     match lib::compile_project(Path::new(&root)) {
@@ -899,12 +926,18 @@ pub fn compile_project(root: String) -> R<CompileDto> {
                     },
                     entity: d.loc.entity.as_ref().map(|id| id.as_str().to_string()),
                     fragment: d.loc.fragment.as_ref().map(|id| id.as_str().to_string()),
+                    source: lib::diagnostic_ignore::source_key(&d.source),
+                    structure: d.loc.structure.as_ref().map(|id| id.as_str().to_string()),
+                    assertion: d.loc.assertion.as_ref().map(|id| id.as_str().to_string()),
+                    ignorable: lib::diagnostic_ignore::ignorable_reason(d).is_none(),
+                    ignore_blocker: lib::diagnostic_ignore::ignorable_reason(d),
                 })
                 .collect();
             Ok(CompileDto {
                 ok: true,
                 error: None,
                 diagnostics,
+                ignored_count: result.ignored_count,
                 stats: StatsDto {
                     fragment_count: result.stats.fragment_count,
                     entity_count: result.stats.entity_count,
@@ -918,6 +951,7 @@ pub fn compile_project(root: String) -> R<CompileDto> {
             ok: false,
             error: Some(e(err)),
             diagnostics: Vec::new(),
+            ignored_count: 0,
             stats: StatsDto::default(),
         }),
     }
