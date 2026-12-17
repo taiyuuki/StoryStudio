@@ -21,6 +21,7 @@ declare module 'vue' {
     BookPanel: typeof import('./components/workbench/BookPanel.vue')['default']
     ChapterReadView: typeof import('./components/workbench/ChapterReadView.vue')['default']
     ChaptersPanel: typeof import('./components/workbench/ChaptersPanel.vue')['default']
+    CompilerRulesPanel: typeof import('./components/workbench/CompilerRulesPanel.vue')['default']
     ConceptForm: typeof import('./components/start/aiBook/ConceptForm.vue')['default']
     ContinueCard: typeof import('./components/start/ContinueCard.vue')['default']
     DiagnosticsPanel: typeof import('./components/workbench/DiagnosticsPanel.vue')['default']
