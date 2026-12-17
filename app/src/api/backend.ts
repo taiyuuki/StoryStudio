@@ -737,6 +737,20 @@ export interface FragmentVersionDto {
     bytes:     number
 }
 
+/** 已删片段找回条目（tombstone 归属 + 最新一版快照） */
+export interface DeletedFragmentDto {
+    fragmentId: string
+
+    /** 删除时所在场景（恢复时挂回的目标） */
+    sceneId:    string
+
+    /** 恢复时插入的位置（0-based，已按当前场景长度收敛） */
+    position:   number
+
+    /** 最新一版快照 */
+    latest:     FragmentVersionDto
+}
+
 /** 版本差异行（kind: same | added | removed | skipped） */
 export interface FragmentDiffLineDto {
     kind:  'added' | 'removed' | 'same' | 'skipped'
@@ -1205,6 +1219,11 @@ export const api = {
     },
     fragmentVersions(root: string, fragmentId: string) {
         return call<FragmentVersionDto[]>('fragment_versions', { root, fragmentId })
+    },
+
+    /** 已删片段找回列表（凭 tombstone + 版本历史，恢复入口用） */
+    deletedFragments(root: string) {
+        return call<DeletedFragmentDto[]>('deleted_fragments', { root })
     },
     fragmentVersionRead(root: string, fragmentId: string, timestamp: number) {
         return call<string>('fragment_version_read', { root, fragmentId, timestamp })

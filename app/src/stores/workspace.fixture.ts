@@ -23,6 +23,7 @@ export const ignoreDiag = vi.fn()
 export const restoreDiag = vi.fn()
 export const sceneOfFragment = vi.fn()
 export const restoreVer = vi.fn()
+export const deletedList = vi.fn()
 export function scene(text: string | null = 'A\n', id = 's') {
     return {
         id,
@@ -61,6 +62,7 @@ beforeEach(() => {
     resolve.mockReset()
     sceneOfFragment.mockReset().mockResolvedValue('s')
     restoreVer.mockReset().mockResolvedValue({ id: 'f', text: '历史稿\n', anchors: [], wordCount: 3 })
+    deletedList.mockReset().mockResolvedValue([])
     compile.mockReset().mockResolvedValue({ ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: {} })
     listIgnores.mockReset().mockResolvedValue({ entries: [], suppressedCount: 0 })
     ignoreDiag.mockReset()
@@ -71,6 +73,7 @@ beforeEach(() => {
         if (cmd === 'write_fragment') return write(args)
         if (cmd === 'resolve_fragment_conflict') return resolve(args)
         if (cmd === 'scene_of_fragment') return sceneOfFragment(args)
+        if (cmd === 'deleted_fragments') return deletedList(args)
         if (cmd === 'fragment_restore_version') return restoreVer(args)
         if (cmd === 'compile_project') return compile(args)
         if (cmd === 'list_ignored_diagnostics') return listIgnores(args)
