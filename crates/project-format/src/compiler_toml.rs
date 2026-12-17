@@ -16,6 +16,44 @@ pub struct CompilerConfigFile {
     /// 全局严重级别覆盖
     #[serde(default)]
     pub severity_overrides: BTreeMap<String, String>,
+    /// 单条诊断例外（RFC-0005 §6 的项目级忽略，与规则开关分开）。
+    /// 旧项目没有此表 → 空列表，免迁移。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_diagnostics: Vec<IgnoredDiagnostic>,
+}
+
+/// 一条被忽略的诊断——按「稳定来源/规则 + code + 具体目标 + 必要证据」
+/// 精确区分一个问题，绝不含数组下标或仅靠显示文案。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoredDiagnostic {
+    /// 稳定来源："parser" / "compiler:<rule_id>" / "validator:<name>"
+    #[serde(default)]
+    pub source: String,
+    /// 稳定诊断码
+    #[serde(default)]
+    pub code: String,
+    /// 具体目标（稳定 ID，至少一项非空才允许忽略）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion: Option<String>,
+    /// 必要证据：忽略时的诊断消息（与稳定键联合匹配，消息变了即视为新问题）
+    #[serde(default)]
+    pub evidence: String,
+    /// 忽略时的级别（error 永不可忽略；升级为 error 后不再吞）
+    #[serde(default)]
+    pub severity: String,
+    /// 作者填写的原因（非空，审计可见）
+    #[serde(default)]
+    pub reason: String,
+    /// 忽略时间（Unix 毫秒）
+    #[serde(default)]
+    pub ignored_at: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -46,6 +84,38 @@ impl CompilerConfigFile {
 mod tests {
     use super::*;
 
+    /// 单条例外表往返：缺字段的旧条目按默认补齐，完整条目字段原样
+    #[test]
+    fn ignored_diagnostics_roundtrip_and_lenient_entries() {
+        let toml_str = r#"
+[[ignored_diagnostics]]
+source = "compiler:orphan_reference"
+code = "orphan_pov_target"
+structure = "sc_01_01"
+evidence = "Scene sc_01_01 的 pov 引用了不存在的角色 c_x"
+severity = "warning"
+reason = "回忆场景"
+ignoredAt = 1700000000000
+
+[[ignored_diagnostics]]
+code = "legacy_entry_without_fields"
+"#;
+        let config = CompilerConfigFile::from_toml_str(toml_str).unwrap();
+        assert_eq!(config.ignored_diagnostics.len(), 2);
+        let e = &config.ignored_diagnostics[0];
+        assert_eq!(e.structure.as_deref(), Some("sc_01_01"));
+        assert!(e.entity.is_none());
+        assert_eq!(e.ignored_at, 1700000000000);
+        let legacy = &config.ignored_diagnostics[1];
+        assert_eq!(legacy.code, "legacy_entry_without_fields");
+        assert_eq!(legacy.source, "");
+        assert_eq!(legacy.ignored_at, 0);
+
+        let out = config.to_toml_string().unwrap();
+        let back = CompilerConfigFile::from_toml_str(&out).unwrap();
+        assert_eq!(back.ignored_diagnostics, config.ignored_diagnostics);
+    }
+
     #[test]
     fn parse_example() {
         let toml_str = r#"
@@ -69,6 +139,8 @@ item_disappeared = "error"
                 .map(|s| s.as_str()),
             Some("error")
         );
+        // 旧项目：没有 ignored_diagnostics 表 → 空列表，免迁移
+        assert!(config.ignored_diagnostics.is_empty());
         assert_eq!(config.plugins.len(), 1);
         assert_eq!(
             config

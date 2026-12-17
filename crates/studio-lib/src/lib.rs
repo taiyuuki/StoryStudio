@@ -14,6 +14,7 @@ pub mod ai_ledger;
 pub mod book_studio;
 pub mod compile;
 pub mod compiler_config;
+pub mod diagnostic_ignore;
 pub mod error;
 pub mod export;
 pub mod fragment;
