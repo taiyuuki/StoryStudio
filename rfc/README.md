@@ -15,7 +15,7 @@ Story Studio 的设计文档集。RFC-0001 ~ RFC-0018 写于 2026-07-10 ~ 07-12�
 | [0002](RFC-0002.md) | Story IR | ✅ Implemented | crates/ir，双图 + 三重 ID |
 | [0003](RFC-0003.md) | Project Format | ✅ Implemented | crates/project-format，被引用最多 |
 | [0004](RFC-0004.md) | Compiler | ✅ Implemented | Rule / RuleRegistry / DryRun |
-| [0005](RFC-0005.md) | Diagnostics | ⚠️ Partially | §6 抑制机制（内联抑制 / 规则禁用）未做 |
+| [0005](RFC-0005.md) | Diagnostics | ⚠️ Partially | §6.2 规则禁用与项目级单条忽略已落地（桌面面板 + compiler.toml）；§6.1 内联抑制未做 |
 | [0006](RFC-0006.md) | Parser | ✅ Implemented | 解析管线 + 确定性实体链接 |
 | [0007](RFC-0007.md) | Scene Model | ✅ Implemented | POV / Mood / 故事时间 |
 | [0008](RFC-0008.md) | Character Model | ✅ Implemented | 自定义属性随插件系统未做 |
@@ -29,7 +29,7 @@ Story Studio 的设计文档集。RFC-0001 ~ RFC-0018 写于 2026-07-10 ~ 07-12�
 | [0016](RFC-0016.md) | Story Outline | ✅ Implemented | outline.toml + 续排大纲 |
 | [0017](RFC-0017.md) | Narrative Threads | ✅ Implemented | threads.toml + 状态推导 |
 | [0018](RFC-0018.md) | Story Mechanics | ❌ Not Implemented | 现有豁免均为规则内硬编码特例 |
-| [0019](RFC-0019.md) | File Watch & Live Sync | ✅ Implemented | Phase 1 落地；Phase 2 可选项（L3 记账 / 聚焦兜底 / 冲突 diff）未做 |
+| [0019](RFC-0019.md) | File Watch & Live Sync | ✅ Implemented | Phase 1 落地；Phase 2 可选项 L3 记账 / 聚焦兜底未做，冲突 diff 视图已随冲突对话框提前落地（§8.3 有落地注记） |
 
 0001 ~ 0018 合计：Implemented 12 / Partially 3 / Not Implemented 2；
 0019 起为 Draft / Implemented 状态随实现更新。
