@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import FragmentHistoryDialog from './FragmentHistoryDialog.vue'
 import type { FragmentDto } from '@/api/backend'
 import { api } from '@/api/backend'
@@ -52,6 +52,13 @@ const { container, view, create } = useCodeMirror({
 const { pending: revealPending } = useFragmentReveal()
 watch(revealPending, req => {
     if (!req || req.fragmentId !== props.fragment.id) return
+
+    // 一致性诊断（无引文）：不进编辑器做匹配，滚动到本块并短暂突出整个块
+    if (req.quote === null) {
+        flashBlock()
+
+        return
+    }
     const v = view.value
     if (!v) return
     if (!revealQuote(v, req.quote, req.occurrence)) {
@@ -59,6 +66,25 @@ watch(revealPending, req => {
         // 引文已改写匹配不上：退回段首定位
         v.dispatch({ selection: { anchor: 0 }, effects: EditorView.scrollIntoView(0, { y: 'center' }) })
     }
+})
+
+// ── 整块聚焦（诊断定位）：滚动居中 + 边框呼吸约 2.4s ──────────
+const blockEl = ref<HTMLElement | null>(null)
+const blockFlash = ref(false)
+let blockFlashTimer: ReturnType<typeof setTimeout> | null = null
+
+function flashBlock() {
+    if (blockFlashTimer) clearTimeout(blockFlashTimer)
+    blockFlash.value = true
+    blockEl.value?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    blockFlashTimer = setTimeout(() => {
+        blockFlash.value = false
+        blockFlashTimer = null
+    }, 2400)
+}
+
+onBeforeUnmount(() => {
+    if (blockFlashTimer) clearTimeout(blockFlashTimer)
 })
 
 onMounted(() => {
@@ -229,8 +255,9 @@ async function moveDown() {
   <!-- id 供审校报告「跳到该片段」定位滚动 -->
   <article
     :id="`frag-${fragment.id}`"
+    ref="blockEl"
     class="frag-block"
-    :class="{ 'is-dirty': saveState === 'dirty' }"
+    :class="{ 'is-dirty': saveState === 'dirty', 'is-block-focus': blockFlash }"
   >
     <div
       class="frag-gutter"
@@ -439,6 +466,12 @@ async function moveDown() {
       opacity: 1;
     }
   }
+}
+
+// 整块聚焦（一致性诊断定位）：柔和底色 + 侧标线，短暂呼吸后消退
+.frag-block.is-block-focus {
+  background: var(--ink-accent-soft);
+  box-shadow: inset 2px 0 0 var(--ink-accent);
 }
 
 // ── 左侧装订线 ──────────────────────────────────────────
