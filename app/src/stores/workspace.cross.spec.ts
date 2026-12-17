@@ -3,7 +3,7 @@
 // 未保存稿 × 跨场景诊断定位、冲突解决 × 历史恢复 × 重查、切书隔离 × 在途编译。
 // 复用 workspace.fixture（Tauri 边界可控时序），生产逻辑分毫不动。
 import { expect, it, vi } from 'vitest'
-import { compile, listIgnores, open, read, resolve, restoreVer, scene, sceneOfFragment, write }
+import { compile, listIgnores, open, read, resolve, restoreDiag, restoreVer, scene, sceneOfFragment, write }
     from './workspace.fixture'
 import type { DiagDto } from '@/api/backend'
 import { useDiagReveal } from '@/composables/useDiagReveal'
@@ -117,13 +117,17 @@ it('冲突解除后历史恢复重新可用：换稿成功并触发重查；脏�
     resolve.mockResolvedValueOnce({ status: 'resolved', body: '我的定稿\n' })
     read.mockReturnValue(scene('我的定稿\n'))
     expect(await store.resolveConflict('f', 'keep_local', '我的定稿', 'C\n')).toBe('resolved')
+    await vi.advanceTimersByTimeAsync(1300) // 解决冲突自身的重查先落地，取基线
+    const compileCalls = compile.mock.calls.length
 
     expect(await store.restoreVersion('f', 1700000000000)).toBe(true)
     expect(restoreVer).toHaveBeenCalledWith({ root: '/book', fragmentId: 'f', timestamp: 1700000000000 })
     expect(store.scene?.fragments[0].text).toBe('历史稿\n') // 编辑器正文换成恢复的版本
     expect(store.scene?.fragments[0].wordCount).toBe(3)
+    expect(compile.mock.calls.length).toBe(compileCalls) // 1.2s 防抖未到，尚未发出
     await vi.advanceTimersByTimeAsync(1300)
-    expect(compile).toHaveBeenLastCalledWith({ root: '/book' }) // 恢复也是一次正文变更
+    expect(compile.mock.calls.length).toBe(compileCalls + 1) // 恢复也是一次正文变更：相对基线新增
+    expect(compile).toHaveBeenLastCalledWith({ root: '/book' })
 })
 
 it('切书隔离：在途编译与旧书诊断整体作废，例外表随新书重载、冲突稿不跨书', async() => {
@@ -174,4 +178,88 @@ it('解决冲突时切书：决策在旧书成立，新书盘面分毫不动', a
 
     expect(store.scene?.fragments[0].text).toBe('新书正文') // 新书场景不被旧书决策改写
     expect(store.conflicts.f).toBeUndefined() // 旧书草稿就此了结
+})
+
+const rootOf = (call: unknown[]) => (call[0] as { root: string }).root
+const compilesFor = (r: string) => compile.mock.calls.filter(c => rootOf(c) === r).length
+
+it('切书后的重查只认当前书：旧书挂起的防抖到期落在新书，旧书重查计数不再增长', async() => {
+    const store = await open()
+    await vi.advanceTimersByTimeAsync(0) // 开书首查先落地
+    const oldBook = compilesFor('/book')
+    expect(oldBook).toBeGreaterThan(0)
+
+    store.editFragment('f', '旧书的输入')
+    await vi.advanceTimersByTimeAsync(900) // 自动保存落盘 → onSaved 挂起一次 1.2s 防抖重查
+    expect(write).toHaveBeenLastCalledWith({ root: '/book', fragmentId: 'f', text: '旧书的输入', expected: 'A\n' })
+
+    await store.openRoot('/other') // 防抖到期前切书：新书首查先行
+    const newBookFirst = compilesFor('/other')
+    expect(newBookFirst).toBeGreaterThan(0)
+
+    await vi.advanceTimersByTimeAsync(1300) // 旧书活动挂起的防抖此刻到期
+    expect(compilesFor('/book')).toBe(oldBook) // 旧书重查不再增长
+    expect(compile).toHaveBeenLastCalledWith({ root: '/other' }) // 读的是当前书
+    expect(compilesFor('/other')).toBe(newBookFirst + 1) // 相对新书首查新增这一次
+
+    restoreDiag.mockResolvedValueOnce({ entries: [], suppressedCount: 0 })
+    expect(await store.restoreIgnoredDiagnostic('x1')).toBe(true)
+    expect(compilesFor('/other')).toBe(newBookFirst + 2) // 新书内动作的重查同样落在新书
+})
+
+it('解决冲突后场景延迟回读：重查不等回读照常发出，回读落地只对齐盘面不再追加编译', async() => {
+    const store = await open()
+    await vi.advanceTimersByTimeAsync(0) // 开书首查先落地
+    const compileCalls = compile.mock.calls.length
+
+    write.mockResolvedValueOnce({ status: 'conflict', disk: 'C\n' })
+    await store.saveFragment('f', 'B')
+    resolve.mockResolvedValueOnce({ status: 'resolved', body: '已落盘稿\n' })
+    let finishRead!: (v: unknown) => void
+    read.mockImplementationOnce(() => new Promise(r => { finishRead = r })) // 场景回读挂起
+
+    expect(await store.resolveConflict('f', 'keep_local', '已落盘稿', 'C\n')).toBe('resolved')
+    expect(store.scene?.fragments[0].text).toBe('已落盘稿\n') // 回读未到：编辑器是决策回执稿
+    await vi.advanceTimersByTimeAsync(1300) // 重查防抖先于回读到期
+    expect(compile.mock.calls.length).toBe(compileCalls + 1)
+    expect(compile).toHaveBeenLastCalledWith({ root: '/book' })
+
+    finishRead(scene('回读稿\n'))
+    await vi.advanceTimersByTimeAsync(0) // 延迟的回读落地
+    expect(store.scene?.fragments[0].text).toBe('回读稿\n') // 锚点与基线随盘面对齐
+    expect(compile.mock.calls.length).toBe(compileCalls + 1) // 回读自身不追加编译
+})
+
+it('异常配置下的 Error：失败横幅可见且不虚报吞掉数，例外表照常重读，恢复仍立即重查', async() => {
+    compile.mockResolvedValue({
+        ok:           false,
+        error:        'config/compiler.toml 无法解析',
+        diagnostics:  [],
+        ignoredCount: 0,
+        stats:        {},
+    })
+    let restored = false
+
+    listIgnores.mockImplementation(() => Promise.resolve(restored
+        ? { entries: [], suppressedCount: 0 }
+        : { entries: [{ id: 'zz90', active: true }], suppressedCount: 1 })) // 例外在盘上，恢复后摘出
+    const store = await open()
+    await vi.advanceTimersByTimeAsync(0) // 开书首查先落地
+    const compileCalls = compile.mock.calls.length
+
+    expect(store.compileResult).toMatchObject({ ok: false, error: 'config/compiler.toml 无法解析' })
+    expect(store.ignoredCount).toBe(0) // 编译失败不虚报单条忽略吞掉数
+    expect(store.ignoredDiagnostics.map(e => e.id)).toEqual(['zz90']) // 失败也重读例外表（错误横幅的例外侧）
+
+    restoreDiag.mockImplementation(async() => {
+        restored = true // 恢复 = 例外摘出盘面
+
+        return { entries: [], suppressedCount: 0 }
+    })
+    expect(await store.restoreIgnoredDiagnostic('zz90')).toBe(true)
+    expect(restoreDiag).toHaveBeenLastCalledWith({ root: '/book', id: 'zz90' })
+    expect(store.ignoredDiagnostics).toEqual([]) // 列表随摘除同步；重查后的重读也以盘面为准
+    expect(compile.mock.calls.length).toBe(compileCalls + 1) // 恢复立即重查，不等防抖
+    expect(compile).toHaveBeenLastCalledWith({ root: '/book' })
+    expect(store.compileResult).toMatchObject({ ok: false }) // 配置仍坏：失败横幅不消失
 })

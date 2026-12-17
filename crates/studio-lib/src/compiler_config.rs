@@ -69,7 +69,12 @@ fn known_rule_ids() -> Vec<(String, String)> {
     let registry = RuleRegistry::new(CompilerConfig::default());
     let mut ids: Vec<(String, String)> = registry
         .all_rules()
-        .map(|r| (r.id().to_string(), r.default_severity().as_str().to_string()))
+        .map(|r| {
+            (
+                r.id().to_string(),
+                r.default_severity().as_str().to_string(),
+            )
+        })
         .collect();
     for (id, _) in ORCHESTRATION_RULES {
         ids.push((id.to_string(), Severity::Warning.as_str().to_string()));
@@ -149,11 +154,9 @@ enum SevValue {
 fn classify(value: &str) -> SevValue {
     if value.eq_ignore_ascii_case("off") {
         SevValue::Off
-    }
-    else if value.parse::<Severity>().is_ok() {
+    } else if value.parse::<Severity>().is_ok() {
         SevValue::Sev
-    }
-    else {
+    } else {
         SevValue::Invalid
     }
 }
@@ -193,8 +196,7 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
         content
             .parse::<toml_edit::Document>()
             .map_err(|e| StudioError::Config(format!("解析 config/compiler.toml 失败：{e}")))?
-    }
-    else {
+    } else {
         if enabled {
             return Ok(()); // 无文件 = 全默认启用，恢复无事可做
         }
@@ -235,26 +237,27 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
         {
             doc.remove(STASH_TABLE);
         }
-    }
-    else {
+    } else {
         // 已在任一层关闭 → 不重复写
-        let already_off = ["severity_overrides", "rules"]
-            .iter()
-            .any(|t| entry_str(doc.get(t), rule_id).is_some_and(|v| matches!(classify(v), SevValue::Off)));
+        let already_off = ["severity_overrides", "rules"].iter().any(|t| {
+            entry_str(doc.get(t), rule_id).is_some_and(|v| matches!(classify(v), SevValue::Off))
+        });
         if !already_off {
             let so_taken = entry(doc.get("severity_overrides"), rule_id).is_some();
             let rules_taken = entry(doc.get("rules"), rule_id).is_some();
             if !so_taken {
                 insert_entry(&mut doc, "severity_overrides", rule_id, off_item())?;
-            }
-            else if !rules_taken {
+            } else if !rules_taken {
                 insert_entry(&mut doc, "rules", rule_id, off_item())?;
-            }
-            else {
+            } else {
                 // 两层都已有作者输入：覆盖条目整项挪进暂存表，保住批注与原值
                 let displaced = remove_entry(&mut doc, "severity_overrides", rule_id)?;
                 let stash = ensure_table(&mut doc, STASH_TABLE)?;
-                if stash.decor().prefix().map_or(true, |p| p.as_str().unwrap_or("").is_empty()) {
+                if stash
+                    .decor()
+                    .prefix()
+                    .map_or(true, |p| p.as_str().unwrap_or("").is_empty())
+                {
                     stash
                         .decor_mut()
                         .set_prefix("\n# StoryStudio 暂存：关闭规则时被 \"off\" 顶替的原覆盖条目，恢复规则时自动挪回\n");
@@ -355,14 +358,12 @@ fn is_blank_table(doc: &toml_edit::Document, key: &str) -> bool {
     };
     let blank = |d: &toml_edit::Decor| {
         // 纯空白（含 toml_edit 新建表自带的 "\n" 前缀）视作无批注
-        d.prefix().map_or(true, |p| p.as_str().unwrap_or("").trim().is_empty())
-            && d.suffix().map_or(true, |p| p.as_str().unwrap_or("").trim().is_empty())
+        d.prefix()
+            .map_or(true, |p| p.as_str().unwrap_or("").trim().is_empty())
+            && d.suffix()
+                .map_or(true, |p| p.as_str().unwrap_or("").trim().is_empty())
     };
-    let key_decor = doc
-        .as_table()
-        .key_decor(key)
-        .map(blank)
-        .unwrap_or(true);
+    let key_decor = doc.as_table().key_decor(key).map(blank).unwrap_or(true);
     t.is_empty() && blank(t.decor()) && key_decor
 }
 
@@ -429,28 +430,29 @@ pov = "c_missing"
         )
         .unwrap();
 
-        assert!(
-            crate::compile_project(dir)
-                .unwrap()
-                .diagnostics
-                .iter()
-                .any(|d| d.code.as_str() == "orphan_pov_target")
-        );
+        assert!(crate::compile_project(dir)
+            .unwrap()
+            .diagnostics
+            .iter()
+            .any(|d| d.code.as_str() == "orphan_pov_target"));
 
         set_rule_enabled(dir, "orphan_reference", false).unwrap();
 
         let after = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
-        assert!(
-            after.contains("# 作者手写注释"),
-            "注释应保留: {after}"
-        );
+        assert!(after.contains("# 作者手写注释"), "注释应保留: {after}");
         assert!(after.contains("[plugins.weather_consistency]"), "{after}");
         assert!(after.contains("[unknown_future_table]"), "{after}");
-        assert!(after.contains("dead_character_revived = \"error\""), "{after}");
+        assert!(
+            after.contains("dead_character_revived = \"error\""),
+            "{after}"
+        );
 
         let result = crate::compile_project(dir).unwrap();
         assert!(
-            !result.diagnostics.iter().any(|d| d.code.as_str() == "orphan_pov_target"),
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_str() == "orphan_pov_target"),
             "关闭后不应再报"
         );
         assert!(
@@ -558,7 +560,9 @@ pov = "c_missing"
         init_project(tmp.path(), "t").unwrap();
         let dir = tmp.path();
 
-        let err = set_rule_enabled(dir, "no_such_rule", false).unwrap_err().to_string();
+        let err = set_rule_enabled(dir, "no_such_rule", false)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("未知规则"), "{err}");
     }
 
@@ -592,7 +596,9 @@ pov = "c_missing"
         perms.set_mode(0o555);
         std::fs::set_permissions(dir.join("config"), perms).unwrap();
 
-        let err = set_rule_enabled(dir, "orphan_reference", false).unwrap_err().to_string();
+        let err = set_rule_enabled(dir, "orphan_reference", false)
+            .unwrap_err()
+            .to_string();
         let mut perms = std::fs::metadata(dir.join("config")).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(dir.join("config"), perms).unwrap();

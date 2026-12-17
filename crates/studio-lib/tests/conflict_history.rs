@@ -113,17 +113,11 @@ fn accept_delete_then_restore_reattaches_scene() {
     .unwrap();
     assert!(matches!(reply, FragmentResolve::Resolved { body: None }));
     assert!(!paths.file_for_id(&id).unwrap().exists(), "不静默重建孤儿");
-    let structure = StructureFile::from_toml_str(
-        &std::fs::read_to_string(paths.structure_toml()).unwrap(),
-    )
-    .unwrap();
+    let structure =
+        StructureFile::from_toml_str(&std::fs::read_to_string(paths.structure_toml()).unwrap())
+            .unwrap();
     assert!(
-        !structure
-            .scene
-            .get(&scene)
-            .unwrap()
-            .fragments
-            .contains(&id),
+        !structure.scene.get(&scene).unwrap().fragments.contains(&id),
         "阅读序摘掉引用"
     );
     // 删除事实有据可查：本地稿快照 + 删除归属（tombstone）+ 取证日志
@@ -146,10 +140,12 @@ fn accept_delete_then_restore_reattaches_scene() {
         }
     );
     assert_eq!(disk_body(&paths, &id), "被删后仍要可找回的一段。\n");
-    let structure = StructureFile::from_toml_str(
-        &std::fs::read_to_string(paths.structure_toml()).unwrap(),
-    )
-    .unwrap();
+    let structure =
+        StructureFile::from_toml_str(&std::fs::read_to_string(paths.structure_toml()).unwrap())
+            .unwrap();
     assert!(structure.scene.get(&scene).unwrap().fragments.contains(&id));
-    assert!(!history_dir.join("deleted.toml").exists(), "挂回成功后清除记录");
+    assert!(
+        !history_dir.join("deleted.toml").exists(),
+        "挂回成功后清除记录"
+    );
 }

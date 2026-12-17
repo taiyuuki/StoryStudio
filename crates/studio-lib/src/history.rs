@@ -191,7 +191,10 @@ pub fn restore_version(
 /// 正常回滚时片段本就挂在某场景下，直接返回；被删除过的片段凭
 /// tombstone 挂回原位置；无 tombstone 或原场景已消失时返回孤儿状态
 /// （文件已恢复，不视为失败——用户可手工迁移正文）。
-pub(crate) fn ensure_structure_registration(paths: &ProjectPaths, fragment_id: &str) -> ReattachStatus {
+pub(crate) fn ensure_structure_registration(
+    paths: &ProjectPaths,
+    fragment_id: &str,
+) -> ReattachStatus {
     let structure_path = paths.structure_toml();
     if !structure_path.exists() {
         return ReattachStatus::Orphaned {

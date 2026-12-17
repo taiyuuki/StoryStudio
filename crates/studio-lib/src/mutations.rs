@@ -2385,7 +2385,13 @@ pub fn resolve_fragment_conflict(
     expected_disk: Option<&str>,
 ) -> Result<FragmentResolve, StudioError> {
     resolve_fragment_conflict_with_original(
-        paths, fragment_id, scene_id, choice, text, expected_disk, None,
+        paths,
+        fragment_id,
+        scene_id,
+        choice,
+        text,
+        expected_disk,
+        None,
     )
 }
 
@@ -2419,8 +2425,7 @@ pub fn resolve_fragment_conflict_with_original(
     // 两稿都留底：先磁盘（正在被替换的那份），再本地草稿。
     if let Some((content, _)) = &disk {
         crate::history::snapshot_content(paths, fragment_id, content)?;
-    }
-    else {
+    } else {
         // 磁盘缺失：记下删除事实（归属 tombstone），恢复时据此挂回原场景
         crate::history::note_deleted(paths, fragment_id, scene_id);
     }
@@ -2433,7 +2438,8 @@ pub fn resolve_fragment_conflict_with_original(
         crate::history::snapshot_content(paths, fragment_id, &original)?;
     }
     // 旧调用仍留存 text。合并受阻后改选其他操作时，当前草稿也要留底。
-    if original_local.is_none() || (choice != ConflictChoice::Merge && original_local != Some(text)) {
+    if original_local.is_none() || (choice != ConflictChoice::Merge && original_local != Some(text))
+    {
         let draft = render_fragment_file(fragment_id, text);
         crate::history::snapshot_content(paths, fragment_id, &draft)?;
     }
@@ -2463,7 +2469,8 @@ pub fn resolve_fragment_conflict_with_original(
         paths,
         fragment_id,
         &path,
-        disk.as_ref().map(|(c, _)| crate::fragment::fragment_body(c)),
+        disk.as_ref()
+            .map(|(c, _)| crate::fragment::fragment_body(c)),
         &content,
         text,
         crate::stats::WriteSource::Manual,
