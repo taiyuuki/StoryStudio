@@ -164,6 +164,8 @@ pub fn run() {
             commands::save_chapter_outline,
             // 编译 / 导出
             commands::compile_project,
+            commands::compiler_rules,
+            commands::set_compiler_rule,
             commands::export_markdown,
             commands::export_chapters,
             commands::export_txt,

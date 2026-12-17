@@ -822,6 +822,21 @@ pub fn save_chapter_outline(root: String, outline: ChaptersOutlineDto) -> R<()> 
 // 编译诊断 / 导出
 // ============================================================================
 
+/// 诊断规则管理：列出全部可配规则的真实生效状态（读命令，不加写闸）
+#[tauri::command]
+pub fn compiler_rules(root: String) -> R<Vec<lib::compiler_config::RuleStatus>> {
+    lib::compiler_config::list_rules(Path::new(&root)).map_err(e)
+}
+
+/// 诊断规则管理：关闭/恢复一条规则（写闸内读改写 + 原子落盘，失败返回
+/// 中文错误给前端）。返回落盘后的最新规则列表。
+#[tauri::command]
+pub fn set_compiler_rule(root: String, rule_id: String, enabled: bool) -> R<Vec<lib::compiler_config::RuleStatus>> {
+    let _gate = write_gate(&root);
+    lib::compiler_config::set_rule_enabled(Path::new(&root), &rule_id, enabled).map_err(e)?;
+    lib::compiler_config::list_rules(Path::new(&root)).map_err(e)
+}
+
 #[tauri::command]
 pub fn compile_project(root: String) -> R<CompileDto> {
     match lib::compile_project(Path::new(&root)) {
