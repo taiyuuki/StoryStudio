@@ -35,6 +35,13 @@ async function copy(text: string) {
         </span>
         <span v-else>未完成保存</span>
         <button
+          v-if="draft.state === 'conflict'"
+          class="ink-btn ink-btn--sm ink-btn--primary"
+          @click="store.openConflict(draft.fragmentId)"
+        >
+          解决冲突
+        </button>
+        <button
           class="ink-btn ink-btn--sm"
           @click="copy(draft.local)"
         >

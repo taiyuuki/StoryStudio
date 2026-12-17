@@ -40,6 +40,8 @@ declare module 'vue' {
     EntityPanel: typeof import('./components/workbench/EntityPanel.vue')['default']
     ExportPanel: typeof import('./components/workbench/ExportPanel.vue')['default']
     FragmentBlock: typeof import('./components/workbench/FragmentBlock.vue')['default']
+    FragmentConflictDialog: typeof import('./components/workbench/FragmentConflictDialog.vue')['default']
+    FragmentConflictPanel: typeof import('./components/workbench/FragmentConflictPanel.vue')['default']
     FragmentHistoryDialog: typeof import('./components/workbench/FragmentHistoryDialog.vue')['default']
     GitDiffDialog: typeof import('./components/workbench/GitDiffDialog.vue')['default']
     GitPanel: typeof import('./components/workbench/GitPanel.vue')['default']

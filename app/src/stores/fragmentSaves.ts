@@ -1,6 +1,6 @@
 import { type Ref, computed, reactive } from 'vue'
 import { ElMessage } from 'element-plus'
-import { type FragmentDto, type SceneDetailDto, api } from '@/api/backend'
+import { type ConflictChoice, type FragmentDto, type SceneDetailDto, api } from '@/api/backend'
 
 export type SaveState = 'conflict' | 'dirty' | 'error' | 'saved' | 'saving'
 
@@ -248,6 +248,60 @@ export function useFragmentSaves(
         return d ? submit(d) : false
     }
 
+    type ResolveResult = 'conflict' | 'failed' | 'resolved'
+
+    /** 冲突决策。`seen` 是用户在对话框里据以决策的磁盘正文，与当前已知磁盘
+     * 不一致就不发请求、直接重回冲突。合并稿先成为本地稿：取消、再次冲突、
+     * 后端失败都不丢。 */
+    async function resolveConflict(
+        id: string,
+        choice: ConflictChoice,
+        text: string,
+        seen: string | null,
+    ): Promise<ResolveResult> {
+        const d = draftFor(id)
+        if (!d || d.state !== 'conflict') return 'failed'
+        if (seen !== d.disk) return 'conflict'
+        if (choice === 'merge') d.local = text
+        persist(d.root)
+        try {
+            const result = await api.resolveFragmentConflict(d.root, id, d.sceneId, choice, text, seen)
+            revision++
+            if (result.status === 'conflict') {
+                pause(d, result.disk)
+
+                return 'conflict'
+            }
+
+            // 决策已成立：两稿都在版本历史里，草稿就此了结
+            cancelTimer(d)
+            drafts.delete(key(d.root, id))
+            persist(d.root)
+            if (root.value !== d.root) return 'resolved'
+            if (result.body === null) {
+                if (scene.value?.id === d.sceneId) {
+                    scene.value.fragments = scene.value.fragments.filter(f => f.id !== id)
+                }
+
+                return 'resolved'
+            }
+            const f = scene.value?.id === d.sceneId ? scene.value.fragments.find(x => x.id === id) : undefined
+            if (f) {
+                savedBodies.set(f, result.body)
+                f.text = result.body
+                f.wordCount = countWords(result.body)
+            }
+            onSaved()
+
+            return 'resolved'
+        }
+        catch(err) {
+            ElMessage.error((err as Error).message)
+
+            return 'failed'
+        }
+    }
+
     function syncSaved(f: FragmentDto, fresh: FragmentDto) {
         if (baseline(f) === fresh.text) return
         savedBodies.delete(f)
@@ -268,6 +322,7 @@ export function useFragmentSaves(
         beginComposition,
         editFragment,
         saveFragment,
+        resolveConflict,
         observe,
         syncSaved,
     }

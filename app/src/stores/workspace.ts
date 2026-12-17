@@ -2,12 +2,13 @@
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { useFragmentSaves } from './fragmentSaves'
+import { type FragmentDraft, useFragmentSaves } from './fragmentSaves'
 import { useUiStore } from './ui'
 import { useBookStore } from './book'
 import type {
     ChapterDto,
     CompileDto,
+    ConflictChoice,
     EntityDto,
     EntityKind,
     FragmentDiffLineDto,
@@ -54,6 +55,34 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         void refreshStats()
     })
     const { fragmentSave, conflicts, saveFragment, editFragment, draftFor } = saves
+
+    // ── 冲突对话框 ────────────────────────────────────────
+    /** 对话框针对的草稿；片段块的冲突标签与暂停草稿通知都能把它重开 */
+    const conflictTarget = ref<FragmentDraft | null>(null)
+    function openConflict(id: string): void {
+        const d = draftFor(id)
+        if (d) conflictTarget.value = d
+    }
+    function closeConflict(): void {
+        conflictTarget.value = null
+    }
+    async function resolveConflict(
+        id: string,
+        choice: ConflictChoice,
+        text: string,
+        seen: string | null,
+    ): Promise<'conflict' | 'failed' | 'resolved'> {
+        const sceneId = draftFor(id)?.sceneId
+        const result = await saves.resolveConflict(id, choice, text, seen)
+        if (result === 'resolved') {
+            conflictTarget.value = null
+
+            // 锚点、顺序等以盘面为准（正文基线已在 saves 内同步）
+            if (sceneId) void refreshSceneFromDisk(sceneId, () => true)
+        }
+
+        return result
+    }
 
     // ── 派生 ────────────────────────────────────────────────
     const characters = computed(() => ws.value?.entities.filter(e => e.kind === 'character') ?? [])
@@ -1302,6 +1331,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         selectScene,
         updateScene,
         saveFragment,
+        resolveConflict,
+        openConflict,
+        closeConflict,
+        conflictTarget,
         insertFragment,
         removeFragment,
         moveFragment,

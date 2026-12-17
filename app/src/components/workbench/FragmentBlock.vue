@@ -99,11 +99,20 @@ watch(
     },
 )
 
+// 冲突解决后草稿消失而正文恰好没变（如磁盘又改回原样）：仍以片段正文为准
+watch(
+    () => store.draftFor(props.fragment.id),
+    d => {
+        if (!d && props.fragment.text !== doc.value) doc.value = props.fragment.text
+    },
+    { flush: 'post' },
+)
+
 const saveState = computed(() => store.fragmentSave[props.fragment.id] ?? 'saved')
 const saveLabel = computed(() => {
     switch (saveState.value) {
         case 'conflict':
-            return '冲突，已暂停保存'
+            return '冲突，已暂停保存 · 点击处理'
         case 'dirty':
             return '未保存'
         case 'saving':
@@ -427,9 +436,10 @@ async function moveDown() {
       <span
         class="frag-save"
         :class="`state-${saveState}`"
-        :title="saveState === 'error' ? '点击重试保存' : undefined"
-        :role="saveState === 'error' ? 'button' : undefined"
-        @click="saveState === 'error' && store.retrySave(fragment.id, doc)"
+        :title="saveState === 'error' ? '点击重试保存' : saveState === 'conflict' ? '打开冲突对话框' : undefined"
+        :role="saveState === 'error' || saveState === 'conflict' ? 'button' : undefined"
+        :tabindex="saveState === 'error' || saveState === 'conflict' ? 0 : undefined"
+        @click="saveState === 'error' ? store.retrySave(fragment.id, doc) : saveState === 'conflict' && store.openConflict(fragment.id)"
       >
         <i
           class="fa-solid"

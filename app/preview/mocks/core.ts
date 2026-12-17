@@ -80,6 +80,13 @@ export function invoke<T = unknown>(cmd: string, args?: Record<string, unknown>)
     switch (cmd) {
         case 'write_fragment':
             return Promise.resolve({ status: 'saved', text: args?.text }) as Promise<T>
+        case 'resolve_fragment_conflict':
+
+            // 预览无真实磁盘无真实磁盘：采用磁盘时若已删除则回报接受，否则回报磁盘正文
+            return Promise.resolve({
+                status:   'resolved',
+                body:     args?.choice === 'take_disk' ? args?.expectedDisk ?? null : args?.text,
+            }) as Promise<T>
         case 'get_ai_config':
             return Promise.resolve({
                 profiles,
