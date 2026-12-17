@@ -133,6 +133,26 @@ export function useFragmentSaves(
         if (d.state === 'conflict' || disk !== d.base) pause(d, disk)
     }
 
+    /** 在 sceneId 重读到片段（外部移动后按现归属挂接）。文件仍在、正文仍是
+     * 基线：此前按删除暂停是误判，恢复保存；正文变了照常按外改保护。 */
+    function relocate(id: string, sceneId: string, disk: string) {
+        const d = draftFor(id)
+        if (!d) return
+        const moved = d.sceneId !== sceneId
+        d.sceneId = sceneId
+        if (d.disk === null && disk === d.base) {
+            cancelTimer(d)
+            d.disk = undefined
+            d.state = 'dirty'
+            persist(d.root)
+            schedule(d)
+
+            return
+        }
+        observe(id, disk)
+        if (moved) persist(d.root)
+    }
+
     function update(id: string, text: string) {
         const f = scene.value?.fragments.find(x => x.id === id)
         if (!root.value || !scene.value || !f) return
@@ -290,6 +310,9 @@ export function useFragmentSaves(
                     scene.value.fragments = scene.value.fragments.filter(f => f.id !== id)
                 }
 
+                // 接受删除也是盘面变化：监听不可用时诊断与统计仍要主动重查
+                onSaved()
+
                 return 'resolved'
             }
             const f = scene.value?.id === d.sceneId ? scene.value.fragments.find(x => x.id === id) : undefined
@@ -331,6 +354,7 @@ export function useFragmentSaves(
         saveFragment,
         resolveConflict,
         observe,
+        relocate,
         syncSaved,
     }
 }

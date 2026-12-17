@@ -123,6 +123,8 @@ it('恢复：按 id 撤销例外，列表同步且该问题重新进入诊断', 
         ignoredCount: 0,
         stats: {},
     })
+    // 恢复是写命令：落盘后的例外表就是空（重编译后的重读据此同步）
+    listIgnores.mockResolvedValue({ entries: [], suppressedCount: 0 })
     expect(await store.restoreIgnoredDiagnostic('aa11')).toBe(true)
     expect(restoreDiag).toHaveBeenCalledWith({ root: '/book', id: 'aa11' })
     expect(store.ignoredDiagnostics).toEqual([])
