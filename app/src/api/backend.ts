@@ -1177,8 +1177,9 @@ export const api = {
         choice: ConflictChoice,
         text: string,
         expectedDisk: string | null,
+        originalLocal?: string,
     ) {
-        return call<FragmentResolve>('resolve_fragment_conflict', { root, fragmentId, sceneId, choice, text, expectedDisk })
+        return call<FragmentResolve>('resolve_fragment_conflict', { root, fragmentId, sceneId, choice, text, expectedDisk, originalLocal })
     },
     deleteFragment(root: string, sceneId: string, fragmentId: string) {
         return call<void>('delete_fragment', { root, sceneId, fragmentId })

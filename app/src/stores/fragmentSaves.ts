@@ -14,6 +14,9 @@ export interface FragmentDraft {
 
     /** undefined 未冲突，null 已删除，空串是合法正文 */
     disk?: string | null
+
+    /** 第一次提交合并前的原稿，重试、再次冲突或刷新均保留。 */
+    originalLocal?: string
 }
 
 interface Flight {
@@ -253,8 +256,7 @@ export function useFragmentSaves(
     type ResolveResult = 'conflict' | 'failed' | 'resolved'
 
     /** 冲突决策。`seen` 是用户在对话框里据以决策的磁盘正文，与当前已知磁盘
-     * 不一致就不发请求、直接重回冲突。合并稿先成为本地稿：取消、再次冲突、
-     * 后端失败都不丢。 */
+     * 不一致就不发请求、直接重回冲突。合并稿作为当前草稿，原稿单独留存。 */
     async function resolveConflict(
         id: string,
         choice: ConflictChoice,
@@ -263,11 +265,14 @@ export function useFragmentSaves(
     ): Promise<ResolveResult> {
         const d = draftFor(id)
         if (!d || d.state !== 'conflict') return 'failed'
+        if (choice === 'merge') {
+            d.originalLocal ??= d.local
+            d.local = text
+            persist(d.root)
+        }
         if (seen !== d.disk) return 'conflict'
-        if (choice === 'merge') d.local = text
-        persist(d.root)
         try {
-            const result = await api.resolveFragmentConflict(d.root, id, d.sceneId, choice, text, seen)
+            const result = await api.resolveFragmentConflict(d.root, id, d.sceneId, choice, text, seen, d.originalLocal)
             revision++
             if (result.status === 'conflict') {
                 pause(d, result.disk)
