@@ -27,6 +27,9 @@ pub struct CompileResult {
     pub diagnostics: Diagnostics,
     /// 解析阶段的警告（非阻断）
     pub warnings: Vec<story_parser::ParseError>,
+    /// 被项目级单条忽略吞掉的诊断数（RFC-0005 §6；只吞非 Error）
+    #[serde(default)]
+    pub ignored_count: usize,
     /// 统计信息
     pub stats: CompileStats,
 }
@@ -61,11 +64,21 @@ pub fn compile_project_full(dir: &Path) -> Result<CompileResult, StudioError> {
     compile_impl(dir, true)
 }
 
+/// 未应用单条忽略的编译结果（校验忽略请求用：要看到被吞掉的问题本身）
+pub(crate) fn compile_project_full_unfiltered(dir: &Path) -> Result<CompileResult, StudioError> {
+    compile_with(dir, true, false)
+}
+
 // ============================================================================
 // 内部实现
 // ============================================================================
 
 fn compile_impl(dir: &Path, force_full: bool) -> Result<CompileResult, StudioError> {
+    compile_with(dir, force_full, true)
+}
+
+/// `apply_ignore` = false 时返回未应用单条忽略的集合（校验忽略请求用）
+fn compile_with(dir: &Path, force_full: bool, apply_ignore: bool) -> Result<CompileResult, StudioError> {
     let paths = ProjectPaths::new(dir);
 
     // 1. 解析
@@ -109,6 +122,15 @@ fn compile_impl(dir: &Path, force_full: bool) -> Result<CompileResult, StudioErr
         check_timeline_conflicts(&paths, &parse_output.ir, &mut diagnostics);
     }
 
+    // 3.7 项目级单条忽略（RFC-0005 §6）：只吞稳定键完全吻合的非 Error 诊断。
+    // 完整与增量走同一条路径，重查结果一致。
+    let ignored_count = if apply_ignore {
+        let ignores = crate::diagnostic_ignore::load_ignores_for_compile(&paths);
+        crate::diagnostic_ignore::apply_ignores(&mut diagnostics, &ignores)
+    } else {
+        0
+    };
+
     // 4. 组装结果
     let stats = CompileStats {
         fragment_count: parse_output.ir.document.all_fragments().count(),
@@ -123,6 +145,7 @@ fn compile_impl(dir: &Path, force_full: bool) -> Result<CompileResult, StudioErr
         location_index: parse_output.location_index,
         diagnostics,
         warnings: parse_output.warnings,
+        ignored_count,
         stats,
     })
 }

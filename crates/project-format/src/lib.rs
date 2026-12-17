@@ -26,7 +26,7 @@ pub use chapters_file::{
     is_valid_status, ChapterOutlineDef, ChaptersFile, ChaptersFileError, VolumeGroupDef,
     STATUS_COMPLETED, STATUS_PLANNED, STATUS_WRITING,
 };
-pub use compiler_toml::CompilerConfigFile;
+pub use compiler_toml::{CompilerConfigFile, IgnoredDiagnostic};
 pub use entity_file::{EntityFile, EntityFileError};
 pub use fragment_file::{FragmentFile, FragmentFileError, FragmentFrontmatter};
 pub use init::{init_project, InitError};

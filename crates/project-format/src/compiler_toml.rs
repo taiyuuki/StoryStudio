@@ -16,6 +16,44 @@ pub struct CompilerConfigFile {
     /// 全局严重级别覆盖
     #[serde(default)]
     pub severity_overrides: BTreeMap<String, String>,
+    /// 单条诊断例外（RFC-0005 §6 的项目级忽略，与规则开关分开）。
+    /// 旧项目没有此表 → 空列表，免迁移。
+    #[serde(default)]
+    pub ignored_diagnostics: Vec<IgnoredDiagnostic>,
+}
+
+/// 一条被忽略的诊断——按「稳定来源/规则 + code + 具体目标 + 必要证据」
+/// 精确区分一个问题，绝不含数组下标或仅靠显示文案。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoredDiagnostic {
+    /// 稳定来源："parser" / "compiler:<rule_id>" / "validator:<name>"
+    #[serde(default)]
+    pub source: String,
+    /// 稳定诊断码
+    #[serde(default)]
+    pub code: String,
+    /// 具体目标（稳定 ID，至少一项非空才允许忽略）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion: Option<String>,
+    /// 必要证据：忽略时的诊断消息（与稳定键联合匹配，消息变了即视为新问题）
+    #[serde(default)]
+    pub evidence: String,
+    /// 忽略时的级别（error 永不可忽略；升级为 error 后不再吞）
+    #[serde(default)]
+    pub severity: String,
+    /// 作者填写的原因（非空，审计可见）
+    #[serde(default)]
+    pub reason: String,
+    /// 忽略时间（Unix 毫秒）
+    #[serde(default)]
+    pub ignored_at: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
