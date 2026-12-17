@@ -246,6 +246,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
+    /** 作废在途的场景切换（读取返回后不再落地）：最新的意图是留在当前场景时调用 */
+    function cancelNavigation(): void {
+        navigation++
+    }
+
     async function selectScene(sceneId: string): Promise<void> {
         if (!root.value) return
         const request = ++navigation
@@ -1515,6 +1520,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         refresh,
         closeProject,
         selectScene,
+        cancelNavigation,
         updateScene,
         saveFragment,
         resolveConflict,

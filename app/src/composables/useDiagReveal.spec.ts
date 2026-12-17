@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
     sceneOfFragment: vi.fn(),
     selectScene:     vi.fn(),
+    cancelNavigation: vi.fn(),
     error:           vi.fn(),
     warning:         vi.fn(),
 }))
@@ -25,7 +26,8 @@ const wsState = {
             { id: 'e_moon', kind: 'location', displayName: '月台' },
         ],
     },
-    selectScene: mocks.selectScene,
+    selectScene:      mocks.selectScene,
+    cancelNavigation: mocks.cancelNavigation,
 }
 
 const uiState = { activePanel: null as string | null }
@@ -68,6 +70,7 @@ describe('jumpToFragment（无引文定位）', () => {
         await useDiagReveal().jumpToFragment('f_0001')
 
         expect(mocks.selectScene).not.toHaveBeenCalled()
+        expect(mocks.cancelNavigation).toHaveBeenCalledTimes(1) // 作废更早的在途切换
         expect(reveal.pending.value).toMatchObject({ fragmentId: 'f_0001', quote: null })
     })
 
