@@ -27,11 +27,10 @@ function close() {
     store.closeConflict()
 }
 
-async function decide(choice: ConflictChoice, text: string) {
+async function decide(choice: ConflictChoice, text: string, seen: string | null) {
     const d = store.conflictTarget
     if (!d || busy.value) return
     const request = dialog
-    const seen = d.disk ?? null
     if (choice === 'take_disk' && d.disk === null) {
         const local = d.local
         const accepted = await ElMessageBox.confirm(

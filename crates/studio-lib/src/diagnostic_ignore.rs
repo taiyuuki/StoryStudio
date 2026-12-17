@@ -77,6 +77,49 @@ fn key_matches(entry: &IgnoredDiagnostic, d: &Diagnostic) -> bool {
         && entry.evidence == d.message
 }
 
+/// 一条例外是否具备生效资格：有具体目标且原因非空。
+///
+/// 写接口（`ignore_diagnostic`）与磁盘读取（编译应用、列表状态）共用这一
+/// 规则——手写条目缺目标或原因时永远不吞诊断，但仍保留在列表里供恢复。
+pub fn is_effective(entry: &IgnoredDiagnostic) -> bool {
+    has_target(entry) && !entry.reason.trim().is_empty()
+}
+
+/// 这条例外此刻是否吞掉这条诊断。`apply_ignores`（实际过滤）与
+/// `status_list`（列表/计数）共用，保证三者一致：Error 与已修复的永不吞。
+fn suppresses(entry: &IgnoredDiagnostic, d: &Diagnostic) -> bool {
+    is_effective(entry)
+        && d.severity != Severity::Error
+        && d.lifecycle != Lifecycle::Resolved
+        && key_matches(entry, d)
+}
+
+/// 一条例外当前的状态（列表展示用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IgnoreState {
+    /// 正吞着一条诊断
+    Active,
+    /// 问题仍在，但级别已升为 Error：保留审计记录，不再吞
+    Escalated,
+    /// 问题已消失或已修复
+    Missing,
+    /// 手写条目缺具体目标或原因：从不生效，只待作者恢复
+    Invalid,
+}
+
+fn state_of(entry: &IgnoredDiagnostic, diagnostics: &Diagnostics) -> IgnoreState {
+    if !is_effective(entry) {
+        return IgnoreState::Invalid;
+    }
+    match diagnostics.0.iter().find(|d| key_matches(entry, d)) {
+        Some(d) if d.severity == Severity::Error => IgnoreState::Escalated,
+        Some(d) if d.lifecycle == Lifecycle::Resolved => IgnoreState::Missing,
+        Some(_) => IgnoreState::Active,
+        None => IgnoreState::Missing,
+    }
+}
+
 /// 当前能否忽略这条诊断；不能则返回原因
 pub fn ignorable_reason(d: &Diagnostic) -> Option<String> {
     if d.severity == Severity::Error {
@@ -130,17 +173,16 @@ pub(crate) fn load_ignores_for_compile(paths: &ProjectPaths) -> Vec<IgnoredDiagn
     load_file(paths).map(|f| f.ignored_diagnostics).unwrap_or_default()
 }
 
-/// 把忽略应用到诊断集合上，返回吞掉的条数。Error 永不吞。
+/// 把忽略应用到诊断集合上，返回吞掉的条数。Error 永不吞；缺目标/原因的
+/// 手写条目不生效（与写接口同一规则）。
 pub fn apply_ignores(diagnostics: &mut Diagnostics, ignores: &[IgnoredDiagnostic]) -> usize {
     if ignores.is_empty() {
         return 0;
     }
     let before = diagnostics.0.len();
-    diagnostics.0.retain(|d| {
-        d.severity == Severity::Error
-            || d.lifecycle == Lifecycle::Resolved
-            || !ignores.iter().any(|e| key_matches(e, d))
-    });
+    diagnostics
+        .0
+        .retain(|d| !ignores.iter().any(|e| suppresses(e, d)));
     before - diagnostics.0.len()
 }
 
@@ -207,8 +249,10 @@ pub struct IgnoreEntryStatus {
     pub id: String,
     #[serde(flatten)]
     pub entry: IgnoredDiagnostic,
-    /// 当前是否正吞着一条诊断（问题仍在）
+    /// 当前是否正吞着一条诊断（问题仍在、未升级、条目有效）
     pub active: bool,
+    /// 当前状态（`active` 的细分：升级为 Error 暂停 / 手写无效 / 问题消失）
+    pub state: IgnoreState,
 }
 
 /// 忽略列表 + 计数
@@ -216,7 +260,7 @@ pub struct IgnoreEntryStatus {
 #[serde(rename_all = "camelCase")]
 pub struct IgnoreList {
     pub entries: Vec<IgnoreEntryStatus>,
-    /// 当前被吞掉的总条数
+    /// 当前实际被吞掉的总条数（与 compile 的 ignored_count 同一口径）
     pub suppressed_count: usize,
 }
 
@@ -233,12 +277,13 @@ fn status_list(ignores: Vec<IgnoredDiagnostic>, diagnostics: &Diagnostics) -> Ig
     let entries = ignores
         .into_iter()
         .map(|entry| {
-            let active = diagnostics.0.iter().any(|d| key_matches(&entry, d));
+            let state = state_of(&entry, diagnostics);
+            let active = state == IgnoreState::Active;
             if active {
                 suppressed_count += 1;
             }
             let id = entry_id(&entry);
-            IgnoreEntryStatus { id, entry, active }
+            IgnoreEntryStatus { id, entry, active, state }
         })
         .collect();
     IgnoreList {
@@ -281,13 +326,13 @@ pub fn ignore_diagnostic(dir: &Path, req: &IgnoreRequest) -> Result<IgnoreList, 
     entry.ignored_at = now_millis();
 
     // 读改写（格式保持）
-    let mut file = load_file(&paths)?;
+    let file = load_file(&paths)?;
     let id = entry_id(&entry);
     if file.ignored_diagnostics.iter().any(|e| entry_id(e) == id) {
         return list_ignores(dir); // 幂等
     }
-    file.ignored_diagnostics.push(entry);
-    write_ignores(&paths, &file.ignored_diagnostics)?;
+    // 读改写（格式保持）：只追加这一条，既有条目分毫不动
+    append_ignore(&paths, &entry)?;
     list_ignores(dir)
 }
 
@@ -324,48 +369,104 @@ pub fn restore_ignore(dir: &Path, id: &str) -> Result<IgnoreList, StudioError> {
         return Err(StudioError::NotFound(format!("忽略记录 {id} 不存在")));
     };
     file.ignored_diagnostics.remove(pos);
-    write_ignores(&paths, &file.ignored_diagnostics)?;
+    remove_ignore(&paths, pos)?;
     list_ignores(dir)
 }
 
-/// 格式保持地重写 `[[ignored_diagnostics]]` 数组：其余内容分毫不动
-fn write_ignores(paths: &ProjectPaths, ignores: &[IgnoredDiagnostic]) -> Result<(), StudioError> {
+/// 解析现有 compiler.toml 为格式保持文档（不存在 → 空文档）
+fn load_doc(paths: &ProjectPaths) -> Result<toml_edit::Document, StudioError> {
     let path = paths.config_dir().join("compiler.toml");
-    let mut doc: toml_edit::Document = match read_or_none(&path)? {
+    match read_or_none(&path)? {
         Some(content) => content
             .parse()
-            .map_err(|e| StudioError::Config(format!("解析 config/compiler.toml 失败：{e}")))?,
-        None => toml_edit::Document::new(),
-    };
-    if ignores.is_empty() {
-        doc.remove(TABLE);
-    } else {
-        let mut arr = toml_edit::ArrayOfTables::new();
-        for e in ignores {
-            let mut t = toml_edit::Table::new();
-            t["source"] = toml_edit::value(e.source.as_str());
-            t["code"] = toml_edit::value(e.code.as_str());
-            for (k, v) in [
-                ("entity", &e.entity),
-                ("fragment", &e.fragment),
-                ("structure", &e.structure),
-                ("assertion", &e.assertion),
-            ] {
-                if let Some(v) = v {
-                    t[k] = toml_edit::value(v.as_str());
-                }
-            }
-            t["evidence"] = toml_edit::value(e.evidence.as_str());
-            t["severity"] = toml_edit::value(e.severity.as_str());
-            t["reason"] = toml_edit::value(e.reason.as_str());
-            t["ignoredAt"] = toml_edit::value(e.ignored_at as i64);
-            arr.push(t);
-        }
-        doc[TABLE] = toml_edit::Item::ArrayOfTables(arr);
+            .map_err(|e| StudioError::Config(format!("解析 config/compiler.toml 失败：{e}"))),
+        None => Ok(toml_edit::Document::new()),
     }
+}
+
+fn write_doc(paths: &ProjectPaths, doc: &toml_edit::Document) -> Result<(), StudioError> {
+    let path = paths.config_dir().join("compiler.toml");
     std::fs::create_dir_all(paths.config_dir())?;
     story_project_format::atomic::write(&path, &doc.to_string())
         .map_err(|e| StudioError::Io(format!("写入 config/compiler.toml 失败：{e}")))
+}
+
+/// 新条目写成表：只含已知字段（手写扩展字段不会出现在新条目里）
+fn entry_table(e: &IgnoredDiagnostic) -> toml_edit::Table {
+    let mut t = toml_edit::Table::new();
+    t["source"] = toml_edit::value(e.source.as_str());
+    t["code"] = toml_edit::value(e.code.as_str());
+    for (k, v) in [
+        ("entity", &e.entity),
+        ("fragment", &e.fragment),
+        ("structure", &e.structure),
+        ("assertion", &e.assertion),
+    ] {
+        if let Some(v) = v {
+            t[k] = toml_edit::value(v.as_str());
+        }
+    }
+    t["evidence"] = toml_edit::value(e.evidence.as_str());
+    t["severity"] = toml_edit::value(e.severity.as_str());
+    t["reason"] = toml_edit::value(e.reason.as_str());
+    t["ignoredAt"] = toml_edit::value(e.ignored_at as i64);
+    t
+}
+
+/// 格式保持地追加一条例外：只动数组本身，既有条目（含扩展字段与批注）
+/// 原样保留。数组既可以是 `[[ignored_diagnostics]]` 表数组，也可以是作者
+/// 手写的内联数组 `ignored_diagnostics = [ {...} ]`。
+fn append_ignore(paths: &ProjectPaths, entry: &IgnoredDiagnostic) -> Result<(), StudioError> {
+    let mut doc = load_doc(paths)?;
+    let table = entry_table(entry);
+    match doc.entry(TABLE).or_insert(toml_edit::Item::None) {
+        toml_edit::Item::ArrayOfTables(arr) => arr.push(table),
+        toml_edit::Item::Value(toml_edit::Value::Array(arr)) => {
+            arr.push(table.into_inline_table())
+        }
+        other => {
+            let mut arr = toml_edit::ArrayOfTables::new();
+            arr.push(table);
+            *other = toml_edit::Item::ArrayOfTables(arr);
+        }
+    }
+    write_doc(paths, &doc)
+}
+
+/// 例外数组当前的条目数（表数组或内联数组；其他形式 → None）
+fn doc_len(doc: &toml_edit::Document) -> Option<usize> {
+    match doc.get(TABLE) {
+        Some(toml_edit::Item::ArrayOfTables(arr)) => Some(arr.len()),
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(arr))) => Some(arr.len()),
+        _ => None,
+    }
+}
+
+/// 格式保持地摘除第 `pos` 条例外（下标来自同一文件的严格读取），其余条目
+/// 原样保留；摘空后移除整个数组键。
+fn remove_ignore(paths: &ProjectPaths, pos: usize) -> Result<(), StudioError> {
+    let mut doc = load_doc(paths)?;
+    let before = doc_len(&doc);
+    if before.is_some_and(|n| n > pos) {
+        match doc.entry(TABLE).or_insert(toml_edit::Item::None) {
+            toml_edit::Item::ArrayOfTables(arr) => arr.remove(pos),
+            toml_edit::Item::Value(toml_edit::Value::Array(arr)) => {
+                arr.remove(pos);
+            }
+            _ => unreachable!("doc_len 只对两种数组形式返回 Some"),
+        }
+    }
+    let after = doc_len(&doc);
+    if before.is_none() || after != before.map(|n| n - 1) {
+        return Err(StudioError::NotFound(format!(
+            "config/compiler.toml 的 {TABLE} 里没有第 {} 条记录",
+            pos + 1
+        )));
+    }
+    if after == Some(0) {
+        doc.remove(TABLE);
+    }
+    write_doc(paths, &doc)
 }
 
 #[cfg(test)]

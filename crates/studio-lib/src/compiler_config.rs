@@ -33,8 +33,9 @@ pub struct RuleStatus {
 }
 
 /// 编排层检查（compile.rs 里受 `rules.<id> = "off"` 控制的 studio-lib 检查），
-/// 不在 compiler 内置注册表里，这里补进管理目录。产出以 Warning/Hint 为主，
-/// 默认按 Warning 展示。
+/// 不在 compiler 内置注册表，这里补进管理目录。无覆盖时按硬编码分级产出
+/// （Hint/Warning），默认按 Warning 展示；作者给了显式级别则后置诊断整体
+/// 改用该级别（compile.rs `apply_orchestration_severity`），与这里的显示一致。
 const ORCHESTRATION_RULES: &[(&str, &str)] = &[("timeline_checks", "时间线冲突")];
 
 /// 规则 ID → 中文名（面板展示用；ID 仍是唯一键）
@@ -141,7 +142,7 @@ pub fn list_rules(dir: &Path) -> Result<Vec<RuleStatus>, StudioError> {
 /// "off"（忽略大小写）= 关闭；合法 Severity 字符串 = 级别；其余 = 无效
 enum SevValue {
     Off,
-    Sev(Severity),
+    Sev,
     Invalid,
 }
 
@@ -149,21 +150,27 @@ fn classify(value: &str) -> SevValue {
     if value.eq_ignore_ascii_case("off") {
         SevValue::Off
     }
-    else if let Ok(s) = value.parse::<Severity>() {
-        SevValue::Sev(s)
+    else if value.parse::<Severity>().is_ok() {
+        SevValue::Sev
     }
     else {
         SevValue::Invalid
     }
 }
 
+/// 暂存表：关闭规则时被 "off" 顶替的原条目（连同批注）整项挪到这里，
+/// 恢复时原样挪回。编译不读此表；只在两层都已显式给值时才会用到。
+const STASH_TABLE: &str = "rule_stash";
+
 /// 关闭 / 恢复一条规则（写 config/compiler.toml，原子落盘）。
 ///
-/// - 关闭：在优先级最高的 `severity_overrides` 写 `<id> = "off"`。若该处
-///   原有合法级别（覆盖），先把它挪进 `rules` 暂存——恢复时级别原样回来，
-///   「已有覆盖语义」不丢。
-/// - 恢复：摘掉 `severity_overrides` 的 "off"（若该处是合法级别则本来就没
-///   关）；`rules` 里的 "off" 一并摘除，否则规则仍处关闭。
+/// - 关闭：在空闲的一层写 `<id> = "off"`——`severity_overrides` 该键不存在
+///   就写它，否则写 `rules`；两层都已有值时，把 `severity_overrides` 的原条目
+///   整项（含批注）挪进 `[rule_stash]`，再在 `severity_overrides` 写 "off"。
+///   这样 `rules` 与 `severity_overrides` 各自的输入都不会被改写或折叠。
+/// - 恢复：摘掉两层的 "off"；`[rule_stash]` 有该规则则挪回
+///   `severity_overrides` 原位。关闭→恢复后文件逐字回到原样。
+/// - 普通表与合法内联表（`rules = { x = "off" }`）行为相同。
 /// - 其余内容（插件、未知表、未知规则键、注释、排版）分毫不动：用
 ///   toml_edit 做格式保持的读改写，而不是整文件重序列化。
 /// - 文件不存在：关闭 = 新建只含该条目的最小文件；恢复 = 无事可做。
@@ -195,32 +202,69 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
     };
 
     if enabled {
-        // 恢复：摘掉关闭标记，让暂存/原有级别重新生效
-        let so_off = is_off(doc.get("severity_overrides"), rule_id);
-        let rules_off = is_off(doc.get("rules"), rule_id);
+        // 恢复：摘掉关闭标记，让两层原有输入重新生效
+        let so_off = matches!(
+            entry_str(doc.get("severity_overrides"), rule_id).map(classify),
+            Some(SevValue::Off)
+        );
+        let rules_off = matches!(
+            entry_str(doc.get("rules"), rule_id).map(classify),
+            Some(SevValue::Off)
+        );
         if so_off {
-            ensure_table(&mut doc, "severity_overrides")?.remove(rule_id);
+            remove_entry(&mut doc, "severity_overrides", rule_id)?;
+            // 被关闭顶替的覆盖条目挪回原位（没有则该层本来就没有覆盖）
+            if let Some(item) = remove_entry(&mut doc, STASH_TABLE, rule_id)? {
+                insert_entry(&mut doc, "severity_overrides", rule_id, item)?;
+            }
         }
         if rules_off {
-            ensure_table(&mut doc, "rules")?.remove(rule_id);
+            remove_entry(&mut doc, "rules", rule_id)?;
+        }
+        if so_off && is_blank_table(&doc, "severity_overrides") {
+            doc.remove("severity_overrides");
+        }
+        if rules_off && is_blank_table(&doc, "rules") {
+            doc.remove("rules");
+        }
+        // 暂存表空了就整表摘掉，不给作者留空壳
+        if doc
+            .get(STASH_TABLE)
+            .and_then(|i| i.as_table())
+            .is_some_and(toml_edit::Table::is_empty)
+        {
+            doc.remove(STASH_TABLE);
         }
     }
     else {
-        // 关闭：优先级最高的 severity_overrides 写 "off"。
-        // 该处原有合法级别（覆盖）→ 先挪进 rules 暂存，恢复时原样回来。
-        let stash = doc
-            .get("severity_overrides")
-            .and_then(|i| i.as_table())
-            .and_then(|t| t.get(rule_id))
-            .and_then(|i| i.as_str())
-            .and_then(|v| match classify(v) {
-                SevValue::Sev(s) => Some(s),
-                _ => None,
-            });
-        if let Some(sev) = stash {
-            ensure_table(&mut doc, "rules")?.insert(rule_id, toml_edit::value(sev.as_str()));
+        // 已在任一层关闭 → 不重复写
+        let already_off = ["severity_overrides", "rules"]
+            .iter()
+            .any(|t| entry_str(doc.get(t), rule_id).is_some_and(|v| matches!(classify(v), SevValue::Off)));
+        if !already_off {
+            let so_taken = entry(doc.get("severity_overrides"), rule_id).is_some();
+            let rules_taken = entry(doc.get("rules"), rule_id).is_some();
+            if !so_taken {
+                insert_entry(&mut doc, "severity_overrides", rule_id, off_item())?;
+            }
+            else if !rules_taken {
+                insert_entry(&mut doc, "rules", rule_id, off_item())?;
+            }
+            else {
+                // 两层都已有作者输入：覆盖条目整项挪进暂存表，保住批注与原值
+                let displaced = remove_entry(&mut doc, "severity_overrides", rule_id)?;
+                let stash = ensure_table(&mut doc, STASH_TABLE)?;
+                if stash.decor().prefix().map_or(true, |p| p.as_str().unwrap_or("").is_empty()) {
+                    stash
+                        .decor_mut()
+                        .set_prefix("\n# StoryStudio 暂存：关闭规则时被 \"off\" 顶替的原覆盖条目，恢复规则时自动挪回\n");
+                }
+                if let Some(item) = displaced {
+                    stash.insert(rule_id, item);
+                }
+                insert_entry(&mut doc, "severity_overrides", rule_id, off_item())?;
+            }
         }
-        ensure_table(&mut doc, "severity_overrides")?.insert(rule_id, toml_edit::value("off"));
     }
 
     // 原子落盘（先建目录再写：项目可能从未生成过 config/）
@@ -229,7 +273,28 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
         .map_err(|e| StudioError::Io(format!("写入 config/compiler.toml 失败：{e}")))
 }
 
-/// 取名（或建）顶层 table；该键存在但不是 table → 报错（不动它）
+/// 顶层表某键的条目；普通表 `[table]` 与内联表 `key = { .. }` 都支持。
+/// 表或键不存在、不是表 → None
+fn off_item() -> toml_edit::Item {
+    toml_edit::value("off")
+}
+
+fn entry<'a>(item: Option<&'a toml_edit::Item>, rule_id: &str) -> Option<&'a toml_edit::Item> {
+    item.and_then(|i| i.get(rule_id)).filter(|i| !i.is_none())
+}
+
+/// 顶层表某键的原始字符串值（普通表 / 内联表；键或表不存在 = None）
+fn entry_str<'a>(item: Option<&'a toml_edit::Item>, rule_id: &str) -> Option<&'a str> {
+    entry(item, rule_id)?.as_str()
+}
+
+fn not_a_table(key: &str) -> StudioError {
+    StudioError::Config(format!(
+        "config/compiler.toml 的 [{key}] 不是表，无法安全修改"
+    ))
+}
+
+/// 取名（或建）顶层 table（新建的总是普通表）；该键存在但不是表/内联表 → 报错（不动它）
 fn ensure_table<'a>(
     doc: &'a mut toml_edit::Document,
     key: &str,
@@ -237,22 +302,68 @@ fn ensure_table<'a>(
     if doc.get(key).is_none() {
         doc[key] = toml_edit::Item::Table(toml_edit::Table::new());
     }
-    doc.get_mut(key)
-        .and_then(|item| item.as_table_mut())
-        .ok_or_else(|| {
-            StudioError::Config(format!(
-                "config/compiler.toml 的 [{key}] 不是表，无法安全修改"
-            ))
-        })
+    match doc.get_mut(key) {
+        Some(toml_edit::Item::Table(t)) => Ok(t),
+        _ => Err(not_a_table(key)),
+    }
 }
 
-/// 顶层表某键的值是否为 "off"（键/表不存在 = false）
-fn is_off(item: Option<&toml_edit::Item>, rule_id: &str) -> bool {
-    item.and_then(|i| i.as_table())
-        .and_then(|t| t.get(rule_id))
-        .and_then(|i| i.as_str())
-        .map(|v| matches!(classify(v), SevValue::Off))
-        .unwrap_or(false)
+/// 顶层表写入（或替换）一个键；内联表走 `key = { .. }` 内部，普通表走表体
+fn insert_entry(
+    doc: &mut toml_edit::Document,
+    table_key: &str,
+    rule_id: &str,
+    item: toml_edit::Item,
+) -> Result<(), StudioError> {
+    match doc.get_mut(table_key) {
+        Some(toml_edit::Item::Table(t)) => {
+            t.insert(rule_id, item);
+        }
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(t))) => {
+            let value = item.into_value().map_err(|_| not_a_table(table_key))?;
+            t.insert(rule_id, value);
+        }
+        Some(_) => return Err(not_a_table(table_key)),
+        None => {
+            ensure_table(doc, table_key)?.insert(rule_id, item);
+        }
+    }
+    Ok(())
+}
+
+/// 从顶层表摘出一个键，返回其整项（含批注）；表或键不存在 → None
+fn remove_entry(
+    doc: &mut toml_edit::Document,
+    table_key: &str,
+    rule_id: &str,
+) -> Result<Option<toml_edit::Item>, StudioError> {
+    Ok(match doc.get_mut(table_key) {
+        Some(toml_edit::Item::Table(t)) => t.remove(rule_id),
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(t))) => {
+            t.remove(rule_id).map(toml_edit::Item::Value)
+        }
+        Some(_) => return Err(not_a_table(table_key)),
+        None => None,
+    })
+}
+
+/// 空且无任何批注的普通表：摘掉后不留痕（关闭时由我们新建的那种；
+/// toml_edit 新建表自带 "\n" 前缀，纯空白不算批注）
+fn is_blank_table(doc: &toml_edit::Document, key: &str) -> bool {
+    let Some(toml_edit::Item::Table(t)) = doc.get(key) else {
+        return false;
+    };
+    let blank = |d: &toml_edit::Decor| {
+        // 纯空白（含 toml_edit 新建表自带的 "\n" 前缀）视作无批注
+        d.prefix().map_or(true, |p| p.as_str().unwrap_or("").trim().is_empty())
+            && d.suffix().map_or(true, |p| p.as_str().unwrap_or("").trim().is_empty())
+    };
+    let key_decor = doc
+        .as_table()
+        .key_decor(key)
+        .map(blank)
+        .unwrap_or(true);
+    t.is_empty() && blank(t.decor()) && key_decor
 }
 
 #[cfg(test)]

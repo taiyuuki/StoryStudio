@@ -131,6 +131,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     let navigation = 0
     let watching = 0
 
+    // 会话纪元：openRoot 提交 / closeProject 各 +1。同一路径重开也换纪元，
+    // 迟到响应（编译/例外表）与跨 await 的旧交互不得落进新会话。
+    let session = 0
+
     async function openRoot(dir: string): Promise<boolean> {
         if (!saves.canLeave()) return false
         const request = ++opening
@@ -140,6 +144,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             if (request !== opening || !saves.canLeave()) return false
             navigation++
             watching++
+            session++
             closeConflict()
             root.value = data.root
             saves.recover(data.root)
@@ -223,6 +228,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         opening++
         navigation++
         watching++
+        session++
         closeConflict()
         loading.value = false
         root.value = ''
@@ -261,9 +267,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const fresh = await readScene(sceneId, () => request === navigation)
             if (!fresh || request !== navigation) return
             watching++
-            if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh)
+            const valid = () => request === navigation
+            if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh, valid)
             else {
-                observeDrafts(fresh)
+                observeDrafts(fresh, valid)
                 scene.value = fresh
             }
 
@@ -1114,8 +1121,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
             const fresh = await readScene(sceneId, valid)
             if (!fresh || !valid()) return
-            if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh)
-            else observeDrafts(fresh)
+            if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh, valid)
+            else observeDrafts(fresh, valid)
         }
         catch(err) {
 
@@ -1123,7 +1130,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             if (!valid()) return
             if ((err as Error).message === `场景 '${sceneId}' 不存在`) {
                 for (const d of saves.current.value) {
-                    if (d.sceneId === sceneId) saves.observe(d.fragmentId, null)
+                    if (d.sceneId === sceneId) void observeMovedOrDeleted(d, valid)
                 }
                 if (scene.value?.id !== sceneId) return
                 scene.value = null
@@ -1134,20 +1141,50 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
+    /** 已确认从原场景移走的草稿（归属查询结果），重读到新场景时按现归属挂接 */
+    const movedAway = new WeakSet<FragmentDraft>()
+
     // RFC-0019 §8：脏稿不回写 text。监听可提前暂停，但保存必在写闸内再次校验。
-    function observeDrafts(fresh: SceneDetailDto) {
+    function observeDrafts(fresh: SceneDetailDto, valid: () => boolean) {
         for (const d of saves.current.value) {
-            if (d.sceneId !== fresh.id || fresh.unreadableFragments?.includes(d.fragmentId)) continue
             const f = fresh.fragments.find(x => x.id === d.fragmentId)
-            saves.observe(d.fragmentId, f?.text ?? null)
+            if (f) {
+                if (d.disk === null || movedAway.has(d)) saves.relocate(d.fragmentId, fresh.id, f.text)
+                else if (d.sceneId === fresh.id) saves.observe(d.fragmentId, f.text)
+                continue
+            }
+            if (d.sceneId !== fresh.id || fresh.unreadableFragments?.includes(d.fragmentId)) continue
+
+            // 从本场景消失不等于删除：先问现归属
+            void observeMovedOrDeleted(d, valid)
         }
     }
 
-    function mergeSceneFromDisk(fresh: SceneDetailDto): void {
+    /** 片段从原场景消失：现归属在别的场景就去读那边正文（文件在就不按删除）；
+     * 确认无场景持有才按删除暂停。归属查不到或读不到都不动草稿——读取失败
+     * 不是删除，真删了写闸也会拦。 */
+    async function observeMovedOrDeleted(d: FragmentDraft, valid: () => boolean) {
+        const project = root.value
+        const live = () => root.value === project && valid() && saves.current.value.includes(d)
+        try {
+            const owner = await api.sceneOfFragment(project, d.fragmentId)
+            if (!live() || typeof owner !== 'string' || !owner) return
+            if (owner === d.sceneId) saves.observe(d.fragmentId, null)
+            else {
+                movedAway.add(d)
+                await refreshSceneFromDisk(owner, valid)
+            }
+        }
+        catch(err) {
+            if (live() && (err as Error).message.startsWith('未找到')) saves.observe(d.fragmentId, null)
+        }
+    }
+
+    function mergeSceneFromDisk(fresh: SceneDetailDto, valid: () => boolean): void {
         const cur = scene.value
         if (!cur || cur.id !== fresh.id) return
 
-        observeDrafts(fresh)
+        observeDrafts(fresh, valid)
 
         // 场景元数据不在编辑器保护范围，照单跟随
         cur.title = fresh.title
@@ -1259,20 +1296,29 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         compileTimer = setTimeout(() => void runCompile(), 1200)
     }
 
+    // 同书并发编译只认最新一次请求：旧回执（含逆序返回、同路径重开跨会话）
+    // 不得覆盖较新的结果（如刚出现的 Error 被旧空结果抹成通过）。
+    let compileSeq = 0
+
     async function runCompile(): Promise<void> {
         if (!root.value) return
         const rootAtCall = root.value
+        const sessionAtCall = session
+        const request = ++compileSeq
         try {
             const result = await api.compileProject(rootAtCall)
-            // 旧项目响应不能污染新项目（编译在途切了项目就整组丢弃）
-            if (root.value !== rootAtCall) return
+
+            // 旧项目响应不能污染新项目（编译在途切了项目就整组丢弃）；
+            // 同书逆序返回 / 同路径重开的旧回执同样作废（只采纳最新有效结果）
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== compileSeq) return
             compileResult.value = result
 
-            // 正文/配置变化后问题可能消失或复发：已忽略条目的 active 状态要跟上
-            if (ignoredDiagnostics.value.length > 0) void refreshIgnored()
+            // 正文/配置变化后例外可能增删、问题可能消失或复发：例外表总是
+            // 跟随重查（含空表起步时外部新增的首条例外、损坏配置 → 错误横幅）
+            void refreshIgnored()
         }
         catch(err) {
-            if (root.value !== rootAtCall) return
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== compileSeq) return
             ElMessage.error((err as Error).message)
         }
     }
@@ -1290,25 +1336,39 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     /** 正在提交忽略/恢复的条目键（null = 空闲；防止重复提交） */
     const ignoringBusy = ref(false)
 
+    // 例外表最新请求序号：读（refreshIgnored）与写（忽略/恢复）各占一席，
+    // 旧回执（逆序返回、跨会话）不落地，也不得覆盖较新的恢复结果。
+    let ignoredListSeq = 0
+
     /** 重读例外表（问题消失/复发后 active 状态以盘面为准） */
     async function refreshIgnored(): Promise<void> {
         if (!root.value) return
         const rootAtCall = root.value
+        const sessionAtCall = session
+        const request = ++ignoredListSeq
         try {
             const list = await api.listIgnoredDiagnostics(rootAtCall)
-            if (root.value !== rootAtCall) return              // 旧项目响应：丢弃
+
+            // 旧项目/旧会话响应丢弃；期间又有更新的请求（重读或忽略/恢复写）→ 本回执作废
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== ignoredListSeq) return
             ignoredDiagnostics.value = list.entries
             ignoredListError.value = ''
         }
         catch(err) {
-            if (root.value !== rootAtCall) return
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== ignoredListSeq) return
             ignoredListError.value = (err as Error).message   // 面板据此显示错误；旧列表仅留作兜底数据
         }
     }
 
-    /** 忽略一条非 Error 诊断（须填非空原因）；成功 → 同步例外表并立即重编译 */
-    async function ignoreDiagnostic(d: DiagDto, reason: string): Promise<boolean> {
+    /** 忽略一条非 Error 诊断（须填非空原因）；成功 → 同步例外表并立即重编译。
+     *  fromRoot：跨 await 交互（原因弹窗）发起时绑定的项目；确认时项目已变 → 拒绝提交。 */
+    async function ignoreDiagnostic(d: DiagDto, reason: string, fromRoot?: string): Promise<boolean> {
         if (!root.value || ignoringBusy.value) return false
+        if (fromRoot !== undefined && fromRoot !== root.value) {
+            ElMessage.warning('项目已切换，本次忽略未提交；请在当前项目重新操作')
+
+            return false
+        }
         const trimmed = reason.trim()
         if (!trimmed) {
             ElMessage.warning('请填写忽略原因')
@@ -1322,6 +1382,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
 
         const rootAtCall = root.value
+        const sessionAtCall = session
         ignoringBusy.value = true
         try {
             const list = await api.ignoreDiagnostic(rootAtCall, {
@@ -1335,7 +1396,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
                 severity:  d.severity,
                 reason:    trimmed,
             })
-            if (root.value !== rootAtCall) return false       // 切了项目：不改也不提示
+            if (root.value !== rootAtCall || session !== sessionAtCall) return false   // 切了项目：不改也不提示
+            ignoredListSeq++                          // 写入即最新：作废在途的旧重读回执
             ignoredDiagnostics.value = list.entries
             ignoredListError.value = ''
             ElMessage.success('已忽略该问题；原因可在下方例外表查看')
@@ -1358,10 +1420,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     async function restoreIgnoredDiagnostic(id: string): Promise<boolean> {
         if (!root.value || ignoringBusy.value) return false
         const rootAtCall = root.value
+        const sessionAtCall = session
         ignoringBusy.value = true
         try {
             const list = await api.restoreIgnoredDiagnostic(rootAtCall, id)
-            if (root.value !== rootAtCall) return false
+            if (root.value !== rootAtCall || session !== sessionAtCall) return false
+            ignoredListSeq++                          // 写入即最新：作废在途的旧重读回执
             ignoredDiagnostics.value = list.entries
             ignoredListError.value = ''
             ElMessage.success('已恢复该问题的报告')

@@ -114,12 +114,14 @@ fn compile_with(dir: &Path, force_full: bool, apply_ignore: bool) -> Result<Comp
     // 3.5 unused_thread 卷级分级（见下方函数注释）；thread_checks 被禁用时一并跳过
     if !compiler_config.disabled.contains("thread_checks") {
         grade_unused_thread_diagnostics(&paths, &mut diagnostics);
+        apply_orchestration_severity(&compiler_config, "thread_checks", &mut diagnostics);
     }
 
     // 3.6 时间线冲突检查（场景时序回退 / 数值锚与历法标签锚不一致 / 间隔标注脱节）；
     // timeline_checks 被禁用时一并跳过
     if !compiler_config.disabled.contains("timeline_checks") {
         check_timeline_conflicts(&paths, &parse_output.ir, &mut diagnostics);
+        apply_orchestration_severity(&compiler_config, "timeline_checks", &mut diagnostics);
     }
 
     // 3.7 项目级单条忽略（RFC-0005 §6）：只吞稳定键完全吻合的非 Error 诊断。
@@ -157,16 +159,25 @@ fn parse_full(dir: &Path) -> Result<ParseOutput, StudioError> {
 
 /// 从 config/compiler.toml 构建规则配置（RFC-0003 §5.6）。
 ///
-/// `rules` 与 `severity_overrides` 合并（后者后写、优先级更高）；
-/// 值为 "off" 时禁用整条规则，其余按 Severity 解析。非法值静默忽略——
-/// 配置是作者手改的文件，写错不该阻断编译。文件不存在/解析失败 → 默认配置
-/// （全部内置规则按默认级别）。
+/// `rules` 与 `severity_overrides` 合并（后者后写、级别覆盖优先级更高）；
+/// 值为 "off" 时禁用整条规则——关闭标记在任一层出现即生效，且不会被另一层
+/// 的级别覆盖（`disabled` 集合只增不删：`[rules] x = "off"` +
+/// `[severity_overrides] x = "error"` 的实际语义是关闭，规则面板同样显示关闭）。
+/// 其余按 Severity 解析；非法值静默忽略——配置是作者手改的文件，写错不该
+/// 阻断编译。文件不存在/解析失败 → 默认配置（全部内置规则按默认级别）。
+///
+/// 例外表 `[[ignored_diagnostics]]` 类型错误时严格反序列化会整体失败；这里
+/// 退一步只读规则部分（`rule_sections_from_toml_str`），不让坏例外表把作者
+/// 写下的 Error 覆盖悄悄降回默认级别。例外表的读写另有严格口径（损坏即
+/// Err、不覆盖），与这里无关。
 pub(crate) fn load_compiler_config(paths: &ProjectPaths) -> CompilerConfig {
     let path = paths.config_dir().join("compiler.toml");
     let Ok(content) = std::fs::read_to_string(&path) else {
         return CompilerConfig::default();
     };
-    let Ok(file) = story_project_format::CompilerConfigFile::from_toml_str(&content) else {
+    let Ok(file) = story_project_format::CompilerConfigFile::from_toml_str(&content)
+        .or_else(|_| story_project_format::CompilerConfigFile::rule_sections_from_toml_str(&content))
+    else {
         return CompilerConfig::default();
     };
     let mut config = CompilerConfig::default();
@@ -178,6 +189,30 @@ pub(crate) fn load_compiler_config(paths: &ProjectPaths) -> CompilerConfig {
         }
     }
     config
+}
+
+/// 编排层后置诊断遵循项目的有效级别（与规则面板 list_rules 的显示一致）。
+///
+/// 后置检查（unused_thread 分级、时间线冲突）按硬编码的 Hint/Warning 产出；
+/// 作者在 config/compiler.toml 给 `thread_checks` / `timeline_checks` 写了
+/// 显式级别（rules 或 severity_overrides）时，这里把该规则下全部诊断改成
+/// 该级别——升级 Error 与降级 Hint 同样生效。无显式级别 → 保持硬编码分级。
+/// 关闭（off）在调用方已整体跳过，后置处理不会让被关闭的规则复活。
+fn apply_orchestration_severity(
+    config: &CompilerConfig,
+    rule_id: &str,
+    diagnostics: &mut Diagnostics,
+) {
+    use story_compiler::DiagnosticSource;
+
+    let Some(effective) = config.severities.get(rule_id) else {
+        return;
+    };
+    for d in &mut diagnostics.0 {
+        if matches!(&d.source, DiagnosticSource::Compiler { rule_id: rid } if rid.as_str() == rule_id) {
+            d.severity = *effective;
+        }
+    }
 }
 
 // ============================================================================

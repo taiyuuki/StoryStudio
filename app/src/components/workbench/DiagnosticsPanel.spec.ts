@@ -54,6 +54,7 @@ function entry(over: Partial<IgnoredDiagnosticDto> = {}): IgnoredDiagnosticDto {
         reason: '长线伏笔，末卷统一回收',
         ignoredAt: 1700000000000,
         active: true,
+        state:     'active',
         ...over,
     }
 }
@@ -109,7 +110,7 @@ it('例外表展示证据、原因、生效状态与恢复入口，问题消失�
         ignoredCount: 2,
         entries: [
             entry(),
-            entry({ id: 'bb22', evidence: '另一条已修复的问题', active: false, reason: '旧版本残留' }),
+            entry({ id: 'bb22', evidence: '另一条已修复的问题', active: false, state: 'missing', reason: '旧版本残留' }),
         ],
     })
 
