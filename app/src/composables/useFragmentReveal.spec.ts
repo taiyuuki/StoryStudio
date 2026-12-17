@@ -1,6 +1,6 @@
 // 审校报告/锚定待审命中定位 — 引文匹配纯逻辑单测
 import { describe, expect, it } from 'vitest'
-import { quoteRange, quoteRanges } from '@/composables/useFragmentReveal'
+import { quoteRange, quoteRanges, requestFragmentFocus, requestFragmentReveal, useFragmentReveal } from '@/composables/useFragmentReveal'
 
 describe('quoteRange', () => {
     it('精确匹配返回原始偏移', () => {
@@ -68,5 +68,32 @@ describe('quoteRanges', () => {
     it('空引文返回空数组', () => {
         expect(quoteRanges('正文', '')).toEqual([])
         expect(quoteRanges('正文', ' \n ')).toEqual([])
+    })
+})
+
+describe('整块聚焦（一致性诊断无引文定位）', () => {
+    it('requestFragmentFocus 发出 quote 为 null 的请求，不伪造引文', () => {
+        requestFragmentFocus('f_0004')
+        expect(useFragmentReveal().pending.value).toMatchObject({
+            fragmentId: 'f_0004',
+            quote:      null,
+        })
+    })
+
+    it('连续聚焦同一段：seq 递增让宿主 watch 每次都能重新触发', () => {
+        requestFragmentFocus('f_0004')
+        const first = useFragmentReveal().pending.value!
+        requestFragmentFocus('f_0004')
+        const second = useFragmentReveal().pending.value!
+        expect(second.seq).toBeGreaterThan(first.seq)
+    })
+
+    it('聚焦请求与引文请求互不串扰：换回引文请求后 quote 恢复', () => {
+        requestFragmentFocus('f_0004')
+        requestFragmentReveal('f_0004', '他推开门')
+        expect(useFragmentReveal().pending.value).toMatchObject({
+            fragmentId: 'f_0004',
+            quote:      '他推开门',
+        })
     })
 })

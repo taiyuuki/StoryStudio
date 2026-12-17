@@ -15,7 +15,9 @@ import { StateEffect, StateField } from '@codemirror/state'
 export interface RevealRequest {
     seq:        number
     fragmentId: string
-    quote:      string
+
+    /** 引文（AI 报告/锚定待审/检索）；null = 整块聚焦（一致性诊断无引文，不伪造匹配） */
+    quote:      string | null
 
     /** 第几处匹配（0 起）：同一条目连续请求时递增，由 revealQuote 取模循环 */
     occurrence: number
@@ -28,11 +30,20 @@ let seq = 0
 let lastKey = ''
 let occurrence = 0
 
-export function requestFragmentReveal(fragmentId: string, quote: string) {
-    const key = `${fragmentId}::${quote}`
+function publish(fragmentId: string, quote: string | null) {
+    const key = `${fragmentId}::${quote ?? ''}`
     occurrence = key === lastKey ? occurrence + 1 : 0
     lastKey = key
     pending.value = { seq: ++seq, fragmentId, quote, occurrence }
+}
+
+export function requestFragmentReveal(fragmentId: string, quote: string) {
+    publish(fragmentId, quote)
+}
+
+/** 整块定位（无引文）：滚动到该片段并短暂突出整个块，不做引文匹配 */
+export function requestFragmentFocus(fragmentId: string) {
+    publish(fragmentId, null)
 }
 
 export function useFragmentReveal() {
