@@ -6,6 +6,8 @@
 // 滚动到引文处并高亮闪烁。引文在片段内有多处匹配时，连续请求同一条目
 // 会依次跳到下一处（occurrence 递增，超出后循环），全部匹配淡色底纹、
 // 当前命中闪烁。
+// 无引文场景（一致性诊断）用 requestFragmentFocus(fragmentId)：quote 为
+// null 时不做引文匹配，FragmentBlock 滚动到该块并短暂突出整个块。
 import { ref } from 'vue'
 import { Decoration, type DecorationSet, EditorView } from '@codemirror/view'
 import { StateEffect, StateField } from '@codemirror/state'
@@ -17,7 +19,7 @@ export interface RevealRequest {
     fragmentId: string
 
     /** 引文（AI 报告/锚定待审/检索）；null = 整块聚焦（一致性诊断无引文，不伪造匹配） */
-    quote:      string | null
+    quote: string | null
 
     /** 第几处匹配（0 起）：同一条目连续请求时递增，由 revealQuote 取模循环 */
     occurrence: number

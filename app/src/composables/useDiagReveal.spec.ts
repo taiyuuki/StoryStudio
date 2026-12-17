@@ -17,9 +17,9 @@ vi.mock('@/api/backend', () => ({ api: { sceneOfFragment: mocks.sceneOfFragment 
 
 // 可变共享状态：各用例直接改 root/scene/ws 模拟运行中的切换与删除
 const wsState = {
-    root: '/tmp/novel',
+    root:  '/tmp/novel',
     scene: { id: 'sc_01' } as { id: string } | null,
-    ws: {
+    ws:    {
         entities: [
             { id: 'e_yin', kind: 'character', displayName: '银霜' },
             { id: 'e_moon', kind: 'location', displayName: '月台' },
@@ -72,11 +72,11 @@ describe('jumpToFragment（无引文定位）', () => {
     })
 
     it('片段已删除（目标消失）：提示定位失败，不切场景也不聚焦', async() => {
-        mocks.sceneOfFragment.mockRejectedValue(new Error("Fragment 'f_0004' 不属于任何场景"))
+        mocks.sceneOfFragment.mockRejectedValue(new Error('Fragment \'f_0004\' 不属于任何场景'))
 
         await useDiagReveal().jumpToFragment('f_0004')
 
-        expect(mocks.error).toHaveBeenCalledWith("定位失败：Fragment 'f_0004' 不属于任何场景")
+        expect(mocks.error).toHaveBeenCalledWith('定位失败：Fragment \'f_0004\' 不属于任何场景')
         expect(mocks.selectScene).not.toHaveBeenCalled()
         expect(reveal.pending.value).toBeNull()
     })
@@ -84,6 +84,7 @@ describe('jumpToFragment（无引文定位）', () => {
     it('场景切换失败（跳转被取消）：不聚焦，避免高亮落到旧场景', async() => {
         mocks.sceneOfFragment.mockResolvedValue('sc_02')
         mocks.selectScene.mockImplementation(async() => {
+
             // 失败：scene 保持原值（store 内部已提示，这里只验证不误跳）
         })
 
@@ -94,9 +95,7 @@ describe('jumpToFragment（无引文定位）', () => {
 
     it('定位期间切书：放弃旧请求', async() => {
         let resolveScene!: (id: string) => void
-        mocks.sceneOfFragment.mockImplementation(
-            () => new Promise<string>(resolve => { resolveScene = resolve }),
-        )
+        mocks.sceneOfFragment.mockImplementation(() => new Promise<string>(resolve => { resolveScene = resolve }))
 
         const jump = useDiagReveal().jumpToFragment('f_0004')
         wsState.root = '/tmp/another-book' // sceneOfFragment 返回前切书
@@ -109,9 +108,7 @@ describe('jumpToFragment（无引文定位）', () => {
 
     it('快速连点多条：只有最后一次点击的目标被定位', async() => {
         const deferred: Array<(id: string) => void> = []
-        mocks.sceneOfFragment.mockImplementation(
-            () => new Promise<string>(resolve => { deferred.push(resolve) }),
-        )
+        mocks.sceneOfFragment.mockImplementation(() => new Promise<string>(resolve => { deferred.push(resolve) }))
         mocks.selectScene.mockImplementation(async(id: string) => { wsState.scene = { id } })
 
         const first = useDiagReveal().jumpToFragment('f_0001')

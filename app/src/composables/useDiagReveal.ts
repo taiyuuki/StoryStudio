@@ -6,16 +6,16 @@
 // 静默放弃旧请求，绝不把高亮落到错误的目标上。
 import { nextTick, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import { requestFragmentFocus } from './useFragmentReveal'
 import { api } from '@/api/backend'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
-import { requestFragmentFocus } from './useFragmentReveal'
 
 // ── 实体档案打开总线（诊断 → 设定面板） ────────────────────
 
 interface EntityProfileRequest {
-    seq:       number
-    entityId:  string
+    seq:      number
+    entityId: string
 }
 
 const entityPending = ref<EntityProfileRequest | null>(null)
