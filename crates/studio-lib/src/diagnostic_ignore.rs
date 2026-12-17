@@ -224,7 +224,7 @@ pub struct IgnoreList {
 pub fn list_ignores(dir: &Path) -> Result<IgnoreList, StudioError> {
     let paths = ProjectPaths::new(dir);
     let file = load_file(&paths)?;
-    let result = crate::compile_project(dir)?;
+    let result = crate::compile::compile_project_full_unfiltered(dir)?;
     Ok(status_list(file.ignored_diagnostics, &result.diagnostics))
 }
 
@@ -371,7 +371,9 @@ fn write_ignores(paths: &ProjectPaths, ignores: &[IgnoredDiagnostic]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use story_compiler::{Diagnostic, Severity};
     use story_project_format::init::init_project;
+    use crate::error::StudioError;
 
     /// 两个场景各自引用了不存在的 POV 角色：同码（orphan_pov_target）、不同目标
     fn two_orphan_pov_scenes(dir: &Path) {
@@ -440,5 +442,127 @@ pov = "c_other_missing"
             "只应吞掉 sc_01_01，sc_01_02 照常报出"
         );
         assert_eq!(after.ignored_count, 1);
+    }
+
+    fn first_orphan_pov<'a>(result: &'a crate::CompileResult, scene: &str) -> &'a Diagnostic {
+        result
+            .diagnostics
+            .iter()
+            .find(|d| d.code.as_str() == "orphan_pov_target" && scene_of(d) == scene)
+            .unwrap()
+    }
+
+    /// 无效请求：Error 级、空原因、不存在的目标/证据 → 全部拒绝且不落盘
+    #[test]
+    fn rejects_error_blank_reason_and_nonexistent_problem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        two_orphan_pov_scenes(dir);
+
+        // 空原因
+        let result = crate::compile_project(dir).unwrap();
+        let d = first_orphan_pov(&result, "sc_01_01");
+        let err = ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(d, "  ")).unwrap_err();
+        assert!(err.to_string().contains("原因"), "{err}");
+
+        // 证据变了（目标角色换成另一个）= 另一个问题，不存在
+        let mut req = IgnoreRequest::for_diagnostic(d, "回忆");
+        req.evidence = req.evidence.replace("c_missing", "c_ghost");
+        let err = ignore_diagnostic(dir, &req).unwrap_err();
+        assert!(matches!(err, StudioError::NotFound(_)), "{err}");
+
+        // 级别与当前不一致
+        let mut req = IgnoreRequest::for_diagnostic(d, "回忆");
+        req.severity = "hint".into();
+        assert!(ignore_diagnostic(dir, &req).is_err());
+
+        // Error 级不可忽略：恢复默认级别（error）
+        std::fs::write(dir.join("config/compiler.toml"), "").unwrap();
+        let result = crate::compile_project(dir).unwrap();
+        let d = first_orphan_pov(&result, "sc_01_01");
+        let err = ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(d, "回忆")).unwrap_err();
+        assert!(err.to_string().contains("Error"), "{err}");
+
+        let toml = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
+        assert!(!toml.contains("ignored_diagnostics"), "拒绝的请求不得落盘: {toml}");
+    }
+
+    /// 重开仍生效、升级为 Error 不再吞、撤销（恢复）后问题回来
+    #[test]
+    fn persists_across_reopen_escalates_and_restores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        two_orphan_pov_scenes(dir);
+
+        let result = crate::compile_project(dir).unwrap();
+        let d = first_orphan_pov(&result, "sc_01_01");
+        let list = ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(d, "回忆场景")).unwrap();
+        assert_eq!(list.entries.len(), 1);
+        assert_eq!(list.suppressed_count, 1);
+        assert!(list.entries[0].active);
+        assert_eq!(list.entries[0].entry.reason, "回忆场景");
+        assert_eq!(list.entries[0].entry.severity, "warning");
+        assert!(list.entries[0].entry.ignored_at > 0);
+
+        // 重开：只从磁盘读（新进程语义）
+        let reopened = list_ignores(dir).unwrap();
+        assert_eq!(reopened.entries.len(), 1);
+        assert!(reopened.entries[0].active);
+        assert_eq!(reopened.entries[0].id, list.entries[0].id, "id 由内容派生，重算恒等");
+        let after = crate::compile_project_full(dir).unwrap();
+        assert_eq!(after.ignored_count, 1);
+        assert_eq!(
+            after
+                .diagnostics
+                .iter()
+                .filter(|d| d.code.as_str() == "orphan_pov_target")
+                .count(),
+            1
+        );
+
+        // 升级为 Error：不再吞，照常报出
+        std::fs::write(
+            dir.join("config/compiler.toml"),
+            std::fs::read_to_string(dir.join("config/compiler.toml"))
+                .unwrap()
+                .replace("orphan_reference = \"warning\"", "orphan_reference = \"error\""),
+        )
+        .unwrap();
+        let escalated = crate::compile_project(dir).unwrap();
+        assert_eq!(escalated.ignored_count, 0);
+        assert_eq!(
+            escalated
+                .diagnostics
+                .iter()
+                .filter(|d| d.code.as_str() == "orphan_pov_target")
+                .count(),
+            2,
+            "升级为 Error 的诊断不能被吞掉"
+        );
+        assert!(!escalated.diagnostics.iter().any(|d| scene_of(d) == "sc_01_01" && d.severity != Severity::Error));
+
+        // 撤销：问题回来，列表清空
+        let restored = restore_ignore(dir, &list.entries[0].id).unwrap();
+        assert!(restored.entries.is_empty());
+        assert_eq!(restored.suppressed_count, 0);
+        std::fs::write(
+            dir.join("config/compiler.toml"),
+            "[severity_overrides]\norphan_reference = \"warning\"\n",
+        )
+        .unwrap();
+        let result = crate::compile_project(dir).unwrap();
+        assert_eq!(result.ignored_count, 0);
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|d| d.code.as_str() == "orphan_pov_target")
+                .count(),
+            2
+        );
+        assert!(matches!(
+            restore_ignore(dir, "nope"),
+            Err(StudioError::NotFound(_))
+        ));
     }
 }
