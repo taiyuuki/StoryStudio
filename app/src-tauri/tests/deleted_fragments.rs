@@ -60,3 +60,41 @@ fn accepted_delete_is_listed_and_restorable() {
     let relisted = story_studio_app_lib::commands::deleted_fragments(root).unwrap();
     assert!(relisted.is_empty(), "恢复后不再出现在找回列表: {relisted:?}");
 }
+
+/// 列表按项目根隔离：A 书的已删片段不会出现在 B 书的找回列表；
+/// 片段仍挂在阅读序里时即便留有 tombstone 也不列出（#19 留下的
+/// stale 记录），不给在用片段安「已删」入口。
+#[test]
+fn listing_is_project_scoped_and_skips_live_fragments() {
+    let (_dir, root, scene, id) = project("甲书");
+    let (_dir_b, root_b, _scene_b, id_b) = project("乙书");
+    let p = ProjectPaths::new(&root);
+
+    std::fs::remove_file(p.file_for_id(&id).unwrap()).unwrap();
+    let reply = story_studio_app_lib::commands::resolve_fragment_conflict(
+        root.clone(),
+        id.clone(),
+        Some(scene.clone()),
+        "take_disk".into(),
+        String::new(),
+        None,
+        None,
+    );
+    assert!(reply.is_ok(), "接受删除应成功: {reply:?}");
+
+    // A 书列出自己的已删片段，B 书看不见它
+    let a = story_studio_app_lib::commands::deleted_fragments(root).unwrap();
+    assert_eq!(a.iter().map(|d| &d.fragment_id).collect::<Vec<_>>(), [&id]);
+    let b = story_studio_app_lib::commands::deleted_fragments(root_b.clone()).unwrap();
+    assert!(b.iter().all(|d| d.fragment_id != id), "A 书片段不落进 B 书列表: {b:?}");
+
+    // 片段仍在阅读序（B 书自己新建的）＋ 有版本 ＋ 残留 tombstone：不列出
+    let pb = ProjectPaths::new(&root_b);
+    story_studio_lib::history::force_snapshot(&pb, &id_b);
+    story_studio_lib::history::write_tombstone(&pb, &id_b, &_scene_b, 0);
+    let live = story_studio_app_lib::commands::deleted_fragments(root_b.clone()).unwrap();
+    assert!(
+        live.iter().all(|d| d.fragment_id != id_b),
+        "仍在场景里的片段不列为已删: {live:?}"
+    );
+}
