@@ -247,9 +247,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const fresh = await readScene(sceneId, () => request === navigation)
             if (!fresh || request !== navigation) return
             watching++
-            if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh)
+            const valid = () => request === navigation
+            if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh, valid)
             else {
-                observeDrafts(fresh)
+                observeDrafts(fresh, valid)
                 scene.value = fresh
             }
 
@@ -1100,8 +1101,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
             const fresh = await readScene(sceneId, valid)
             if (!fresh || !valid()) return
-            if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh)
-            else observeDrafts(fresh)
+            if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh, valid)
+            else observeDrafts(fresh, valid)
         }
         catch(err) {
 
@@ -1109,7 +1110,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             if (!valid()) return
             if ((err as Error).message === `场景 '${sceneId}' 不存在`) {
                 for (const d of saves.current.value) {
-                    if (d.sceneId === sceneId) saves.observe(d.fragmentId, null)
+                    if (d.sceneId === sceneId) void observeMovedOrDeleted(d, valid)
                 }
                 if (scene.value?.id !== sceneId) return
                 scene.value = null
@@ -1120,20 +1121,50 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
+    /** 已确认从原场景移走的草稿（归属查询结果），重读到新场景时按现归属挂接 */
+    const movedAway = new WeakSet<FragmentDraft>()
+
     // RFC-0019 §8：脏稿不回写 text。监听可提前暂停，但保存必在写闸内再次校验。
-    function observeDrafts(fresh: SceneDetailDto) {
+    function observeDrafts(fresh: SceneDetailDto, valid: () => boolean) {
         for (const d of saves.current.value) {
-            if (d.sceneId !== fresh.id || fresh.unreadableFragments?.includes(d.fragmentId)) continue
             const f = fresh.fragments.find(x => x.id === d.fragmentId)
-            saves.observe(d.fragmentId, f?.text ?? null)
+            if (f) {
+                if (d.disk === null || movedAway.has(d)) saves.relocate(d.fragmentId, fresh.id, f.text)
+                else if (d.sceneId === fresh.id) saves.observe(d.fragmentId, f.text)
+                continue
+            }
+            if (d.sceneId !== fresh.id || fresh.unreadableFragments?.includes(d.fragmentId)) continue
+
+            // 从本场景消失不等于删除：先问现归属
+            void observeMovedOrDeleted(d, valid)
         }
     }
 
-    function mergeSceneFromDisk(fresh: SceneDetailDto): void {
+    /** 片段从原场景消失：现归属在别的场景就去读那边正文（文件在就不按删除）；
+     * 确认无场景持有才按删除暂停。归属查不到或读不到都不动草稿——读取失败
+     * 不是删除，真删了写闸也会拦。 */
+    async function observeMovedOrDeleted(d: FragmentDraft, valid: () => boolean) {
+        const project = root.value
+        const live = () => root.value === project && valid() && saves.current.value.includes(d)
+        try {
+            const owner = await api.sceneOfFragment(project, d.fragmentId)
+            if (!live() || typeof owner !== 'string' || !owner) return
+            if (owner === d.sceneId) saves.observe(d.fragmentId, null)
+            else {
+                movedAway.add(d)
+                await refreshSceneFromDisk(owner, valid)
+            }
+        }
+        catch(err) {
+            if (live() && (err as Error).message.startsWith('未找到')) saves.observe(d.fragmentId, null)
+        }
+    }
+
+    function mergeSceneFromDisk(fresh: SceneDetailDto, valid: () => boolean): void {
         const cur = scene.value
         if (!cur || cur.id !== fresh.id) return
 
-        observeDrafts(fresh)
+        observeDrafts(fresh, valid)
 
         // 场景元数据不在编辑器保护范围，照单跟随
         cur.title = fresh.title
