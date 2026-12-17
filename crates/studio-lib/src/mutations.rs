@@ -2372,6 +2372,10 @@ pub enum ConflictChoice {
 /// 重回冲突。决策一旦成立，落盘或舍弃之前先把本地稿与磁盘稿各自强制留进
 /// 版本历史（不受节流与同毫秒覆盖影响）；磁盘缺失时记下删除事实。任一留底
 /// 失败即中止，磁盘分毫不动。采用磁盘不写正文、不记账。
+///
+/// 两个归属相关的失败同样以 `Err` 返回、不报 `Resolved`：接受删除时删除归属
+/// 记录（tombstone）写不进去，阅读序引用原样保留；保留本地/合并时原场景
+/// 已不在、挂不回阅读序，正文已写出但错误里给出文件位置，桌面据此不清稿。
 pub fn resolve_fragment_conflict(
     paths: &ProjectPaths,
     fragment_id: &str,
@@ -2437,6 +2441,8 @@ pub fn resolve_fragment_conflict_with_original(
     match choice {
         ConflictChoice::TakeDisk => {
             if disk.is_none() {
+                // 摘除引用依赖归属记录（恢复时据此挂回）：记录必须先持久化成功
+                ensure_deletion_ownership(paths, fragment_id)?;
                 detach_from_structure(paths, fragment_id)?;
                 journal::record(paths.root(), "conflict_accept_delete", &path, 0, true, None);
             }
@@ -2462,9 +2468,90 @@ pub fn resolve_fragment_conflict_with_original(
         text,
         crate::stats::WriteSource::Manual,
     )?;
-    crate::history::ensure_structure_registration(paths, fragment_id);
+    match crate::history::ensure_structure_registration(paths, fragment_id) {
+        crate::history::ReattachStatus::AlreadyRegistered
+        | crate::history::ReattachStatus::Reattached { .. } => {}
+        // 正文已落盘但不在任何场景的阅读序里：不能报成「已解决」让桌面清稿
+        crate::history::ReattachStatus::Orphaned { reason } => {
+            let scene = scene_id
+                .map(|s| format!("，原场景 {s}"))
+                .unwrap_or_default();
+            journal::record(
+                paths.root(),
+                "conflict_orphan",
+                &path,
+                0,
+                false,
+                Some(&reason),
+            );
+            return Err(StudioError::Io(format!(
+                "正文已写入 {}，但无法挂回阅读序（{reason}）{scene}：\
+                 片段目前不在任何场景里，本地草稿未清除，请另存或手工迁回场景",
+                path.display()
+            )));
+        }
+    }
 
     Ok(FragmentResolve::Resolved { body: Some(saved) })
+}
+
+/// 接受删除前的归属保障：[`detach_from_structure`] 摘掉阅读序引用后，恢复
+/// 只能凭 `deleted.toml` 挂回原位，所以记录必须先可读。
+///
+/// 已有可读记录（应用内删除留下的，带准确位置）不动；没有就按 structure.toml
+/// 里的实际位置写一份再回读核对。阅读序里本就没有引用时无可摘除，直接放行；
+/// 写不进去（目录被占、权限等）即中止，引用保留。
+fn ensure_deletion_ownership(paths: &ProjectPaths, fragment_id: &str) -> Result<(), StudioError> {
+    let tombstone = paths
+        .root()
+        .join(".novelstudio")
+        .join("history")
+        .join(fragment_id)
+        .join("deleted.toml");
+    if read_tombstone(&tombstone).is_some() {
+        return Ok(());
+    }
+    let structure_path = paths.structure_toml();
+    if !structure_path.exists() {
+        return Ok(());
+    }
+    let structure = load_structure(paths)?;
+    let Some((scene_id, pos)) = structure.scene.iter().find_map(|(scene_id, scene)| {
+        scene
+            .fragments
+            .iter()
+            .position(|f| f == fragment_id)
+            .map(|pos| (scene_id, pos))
+    }) else {
+        return Ok(());
+    };
+    crate::history::write_tombstone(paths, fragment_id, scene_id, pos);
+    if read_tombstone(&tombstone).is_none() {
+        return Err(StudioError::Io(format!(
+            "无法写入删除归属记录 {}，已保留阅读序引用、未接受删除",
+            tombstone.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 回读归属记录（与 history 的 `deleted.toml` 格式一致：`scene = "…"` / `position = N`）
+fn read_tombstone(path: &Path) -> Option<(String, usize)> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut scene = None;
+    let mut position = None;
+    for line in content.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim() {
+            "scene" => scene = Some(value.to_string()),
+            "position" => position = value.parse().ok(),
+            _ => {}
+        }
+    }
+    Some((scene?, position?))
 }
 
 fn fragment_path(paths: &ProjectPaths, fragment_id: &str) -> Result<PathBuf, StudioError> {
