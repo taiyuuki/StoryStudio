@@ -9,11 +9,13 @@ import type {
     ChapterDto,
     CompileDto,
     ConflictChoice,
+    DiagDto,
     EntityDto,
     EntityKind,
     FragmentDiffLineDto,
     FragmentDto,
     FragmentVersionDto,
+    IgnoredDiagnosticDto,
     RelationDto,
     SceneDetailDto,
     ScenePatch,
@@ -109,6 +111,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return d.diagnostics.filter(x => x.severity === 'warning').length
     })
 
+    /** 当前编译被项目级单条忽略吞掉的非 Error 诊断数（后端应用后回传） */
+    const ignoredCount = computed(() => compileResult.value?.ok ? compileResult.value.ignoredCount : 0)
+
     // ── 项目 ────────────────────────────────────────────────
     let opening = 0
     let navigation = 0
@@ -128,6 +133,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             ws.value = data
             scene.value = null
             compileResult.value = null
+            ignoredDiagnostics.value = []
+            ignoredListError.value = ''
             ui.rememberProject(data.root, data.name)
 
             // 同步本地时区（码字统计按本地日切日）；失败不影响打开
@@ -143,6 +150,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             if (request !== opening) return false
             refreshDraftScenes(false)
             void runCompile()
+            void refreshIgnored()
             void refreshStats()
 
             // MCP 服务跟随项目（工具注册表绑定项目目录）：已运行则重启指向新书，
@@ -207,6 +215,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         ws.value = null
         scene.value = null
         compileResult.value = null
+        ignoredDiagnostics.value = []
+        ignoredListError.value = ''
 
         // MCP 服务跟随「当前打开的项目」：关闭项目即停服务，
         // 避免外部 Agent 仍能读写已关闭的书；偏好保留，重开项目自动恢复
@@ -1243,10 +1253,116 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             // 旧项目响应不能污染新项目（编译在途切了项目就整组丢弃）
             if (root.value !== rootAtCall) return
             compileResult.value = result
+
+            // 正文/配置变化后问题可能消失或复发：已忽略条目的 active 状态要跟上
+            if (ignoredDiagnostics.value.length > 0) void refreshIgnored()
         }
         catch(err) {
             if (root.value !== rootAtCall) return
             ElMessage.error((err as Error).message)
+        }
+    }
+
+    // ── 单条诊断忽略（RFC-0005 §6）────────────────────────
+    // 匹配/吞诊断完全由后端按稳定键执行，前端只提交键与原因、
+    // 展示例外表并跟随后端给出的可忽略状态，绝不自行隐藏 Error。
+
+    /** 项目级忽略例外（含原因与 active 状态）；随项目切换重载 */
+    const ignoredDiagnostics = ref<IgnoredDiagnosticDto[]>([])
+
+    /** 例外表读取失败信息（空 = 正常）；失败时列表保持旧值可见 */
+    const ignoredListError = ref('')
+
+    /** 正在提交忽略/恢复的条目键（null = 空闲；防止重复提交） */
+    const ignoringBusy = ref(false)
+
+    /** 重读例外表（问题消失/复发后 active 状态以盘面为准） */
+    async function refreshIgnored(): Promise<void> {
+        if (!root.value) return
+        const rootAtCall = root.value
+        try {
+            const list = await api.listIgnoredDiagnostics(rootAtCall)
+            if (root.value !== rootAtCall) return              // 旧项目响应：丢弃
+            ignoredDiagnostics.value = list.entries
+            ignoredListError.value = ''
+        }
+        catch(err) {
+            if (root.value !== rootAtCall) return
+            ignoredListError.value = (err as Error).message   // 不清旧列表：可见但不假报成功
+        }
+    }
+
+    /** 忽略一条非 Error 诊断（须填非空原因）；成功 → 同步例外表并立即重编译 */
+    async function ignoreDiagnostic(d: DiagDto, reason: string): Promise<boolean> {
+        if (!root.value || ignoringBusy.value) return false
+        const trimmed = reason.trim()
+        if (!trimmed) {
+            ElMessage.warning('请填写忽略原因')
+
+            return false
+        }
+        if (!d.ignorable) {
+            ElMessage.error(d.ignoreBlocker ?? '该诊断不可忽略')
+
+            return false
+        }
+
+        const rootAtCall = root.value
+        ignoringBusy.value = true
+        try {
+            const list = await api.ignoreDiagnostic(rootAtCall, {
+                source:    d.source,
+                code:      d.code,
+                entity:    d.entity,
+                fragment:  d.fragment,
+                structure: d.structure,
+                assertion: d.assertion,
+                evidence:  d.message,
+                severity:  d.severity,
+                reason:    trimmed,
+            })
+            if (root.value !== rootAtCall) return false       // 切了项目：不改也不提示
+            ignoredDiagnostics.value = list.entries
+            ignoredListError.value = ''
+            ElMessage.success('已忽略该问题；原因可在下方例外表查看')
+            await runCompile()
+
+            return true
+        }
+        catch(err) {
+            if (root.value !== rootAtCall) return false
+            ElMessage.error((err as Error).message)
+
+            return false
+        }
+        finally {
+            ignoringBusy.value = false
+        }
+    }
+
+    /** 恢复一条被忽略的诊断（重新参与检查）；成功 → 同步例外表并立即重编译 */
+    async function restoreIgnoredDiagnostic(id: string): Promise<boolean> {
+        if (!root.value || ignoringBusy.value) return false
+        const rootAtCall = root.value
+        ignoringBusy.value = true
+        try {
+            const list = await api.restoreIgnoredDiagnostic(rootAtCall, id)
+            if (root.value !== rootAtCall) return false
+            ignoredDiagnostics.value = list.entries
+            ignoredListError.value = ''
+            ElMessage.success('已恢复该问题的报告')
+            await runCompile()
+
+            return true
+        }
+        catch(err) {
+            if (root.value !== rootAtCall) return false
+            ElMessage.error((err as Error).message)
+
+            return false
+        }
+        finally {
+            ignoringBusy.value = false
         }
     }
 
@@ -1330,6 +1446,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         sceneWordCount,
         errorCount,
         warningCount,
+        ignoredCount,
         openRoot,
         refresh,
         closeProject,
@@ -1378,6 +1495,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         setDailyGoal,
         watchState,
         runCompile,
+        ignoredDiagnostics,
+        ignoredListError,
+        refreshIgnored,
+        ignoreDiagnostic,
+        restoreIgnoredDiagnostic,
         aiStreamText,
         aiWriteScene,
         aiAbandonWait,
