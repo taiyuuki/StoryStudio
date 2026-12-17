@@ -16,6 +16,7 @@ import { useWorkspaceStore } from './workspace'
 
 export const write = vi.fn()
 export const read = vi.fn()
+export const resolve = vi.fn()
 export function scene(text: string | null = 'A\n', id = 's') {
     return {
         id,
@@ -51,10 +52,12 @@ beforeEach(() => {
     bridge.listen.mockReset()
     read.mockReset().mockImplementation(({ sceneId }) => scene('A\n', sceneId))
     write.mockReset().mockResolvedValue({ status: 'saved', text: 'B\n' })
+    resolve.mockReset()
     bridge.invoke.mockImplementation(async(cmd, args) => {
         if (cmd === 'open_project') return { root: args.root, chapters: [{ scenes: [{ id: 's' }] }] }
         if (cmd === 'get_scene') return read(args)
         if (cmd === 'write_fragment') return write(args)
+        if (cmd === 'resolve_fragment_conflict') return resolve(args)
         if (cmd === 'mcp_server_status') return { running: false }
     })
 })

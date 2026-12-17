@@ -173,7 +173,7 @@ pub fn restore_version(
 /// 正常回滚时片段本就挂在某场景下，直接返回；被删除过的片段凭
 /// tombstone 挂回原位置；无 tombstone 或原场景已消失时返回孤儿状态
 /// （文件已恢复，不视为失败——用户可手工迁移正文）。
-fn ensure_structure_registration(paths: &ProjectPaths, fragment_id: &str) -> ReattachStatus {
+pub(crate) fn ensure_structure_registration(paths: &ProjectPaths, fragment_id: &str) -> ReattachStatus {
     let structure_path = paths.structure_toml();
     if !structure_path.exists() {
         return ReattachStatus::Orphaned {
@@ -323,6 +323,46 @@ pub fn force_snapshot(paths: &ProjectPaths, fragment_id: &str) {
         return;
     }
     write_snapshot(paths, fragment_id, &content);
+}
+
+/// 强制快照一份给定的完整片段文件内容，失败向上传播。
+///
+/// 冲突决策用：本地稿与磁盘稿在落盘或舍弃前都必须可恢复，留底失败就不能
+/// 继续。时间戳由 [`next_snapshot_ts`] 单调分配，同毫秒内两稿也不会互相覆盖。
+pub fn snapshot_content(
+    paths: &ProjectPaths,
+    fragment_id: &str,
+    content: &str,
+) -> Result<(), StudioError> {
+    let dir = fragment_history_dir(paths, fragment_id)?;
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Err(StudioError::Io(format!(
+            "无法创建版本历史目录 {}",
+            dir.display()
+        )));
+    }
+    let ts = next_snapshot_ts();
+    let target = dir.join(format!("{ts}.md"));
+    journal::write_verified(paths.root(), "conflict_snapshot", &target, content)?;
+    prune(paths, &dir);
+    Ok(())
+}
+
+/// 片段在磁盘上已不存在：记下删除事实（best-effort）。
+///
+/// 已有归属记录则不覆盖（应用内删除留下的记录带准确位置）。没有时用调用方
+/// 给的场景写一份，恢复时据此挂回；场景未知则只记日志。
+pub fn note_deleted(paths: &ProjectPaths, fragment_id: &str, scene_id: Option<&str>) {
+    let dir = match fragment_history_dir(paths, fragment_id) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    if read_tombstone(paths, fragment_id).is_none() {
+        if let Some(scene) = scene_id {
+            write_tombstone(paths, fragment_id, scene, usize::MAX);
+        }
+    }
+    journal::record(paths.root(), "conflict_disk_deleted", &dir, 0, true, None);
 }
 
 /// 写入回执的快照提示：最近一次快照若发生在数秒内（即本次写入前刚留底），

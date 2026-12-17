@@ -1,5 +1,93 @@
 import { expect, it, vi } from 'vitest'
-import { notify, open, read, scene, write } from './workspace.fixture'
+import { notify, open, read, resolve, scene, write } from './workspace.fixture'
+
+async function conflict(store: Awaited<ReturnType<typeof open>>) {
+    write.mockResolvedValueOnce({ status: 'conflict', disk: 'C\n' })
+    await store.saveFragment('f', 'B')
+}
+
+it('保留本地：按用户看到的磁盘版本提交，同步编辑器基线、字数并恢复自动保存', async() => {
+    const store = await open()
+    await conflict(store)
+    resolve.mockResolvedValueOnce({ status: 'resolved', body: '我的合并稿\n' })
+    read.mockReturnValue(scene('我的合并稿\n'))
+    store.openConflict('f')
+    expect(store.conflictTarget).toMatchObject({ local: 'B', disk: 'C\n' })
+    expect(await store.resolveConflict('f', 'merge', '我的合并稿', 'C\n')).toBe('resolved')
+    expect(resolve).toHaveBeenCalledWith({ root: '/book', fragmentId: 'f', sceneId: 's', choice: 'merge', text: '我的合并稿', expectedDisk: 'C\n' })
+    expect(store.fragmentSave.f).toBe('saved')
+    expect(store.conflicts.f).toBeUndefined()
+    expect(store.conflictTarget).toBeNull()
+    expect(store.pausedDrafts).toHaveLength(0)
+    expect(store.scene?.fragments[0].text).toBe('我的合并稿\n')
+    expect(store.scene?.fragments[0].wordCount).toBe(5)
+    expect(localStorage.getItem('ss-fragment-drafts-v1:/book')).toBeNull()
+    store.editFragment('f', '继续写')
+    await vi.advanceTimersByTimeAsync(800)
+    expect(write).toHaveBeenLastCalledWith({ root: '/book', fragmentId: 'f', text: '继续写', expected: '我的合并稿\n' })
+})
+
+it('采用磁盘：不写正文，编辑器换成磁盘内容；磁盘已删则接受删除并移出场景', async() => {
+    const store = await open()
+    await conflict(store)
+    resolve.mockResolvedValueOnce({ status: 'resolved', body: 'C\n' })
+    read.mockReturnValue(scene('C\n'))
+    expect(await store.resolveConflict('f', 'take_disk', '', 'C\n')).toBe('resolved')
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(store.fragmentSave.f).toBe('saved')
+    expect(store.scene?.fragments[0].text).toBe('C\n')
+    expect(store.scene?.fragments[0].wordCount).toBe(1)
+
+    write.mockResolvedValueOnce({ status: 'conflict', disk: null })
+    await store.saveFragment('f', '再改')
+    expect(store.conflicts.f?.disk).toBeNull()
+    resolve.mockResolvedValueOnce({ status: 'resolved', body: null })
+    read.mockReturnValue(scene(null))
+    expect(await store.resolveConflict('f', 'take_disk', '', null)).toBe('resolved')
+    expect(resolve).toHaveBeenLastCalledWith(expect.objectContaining({ choice: 'take_disk', expectedDisk: null }))
+    expect(store.scene?.fragments.map(f => f.id)).toEqual(['g'])
+    expect(store.fragmentSave.f).toBeUndefined()
+    expect(store.conflicts.f).toBeUndefined()
+})
+
+it('取消与过时快照：不丢输入、不解除保护、不发请求', async() => {
+    const store = await open()
+    await conflict(store)
+    store.openConflict('f')
+    store.closeConflict()
+    expect(store.conflictTarget).toBeNull()
+    expect(store.fragmentSave.f).toBe('conflict')
+    expect(store.draftFor('f')).toMatchObject({ local: 'B', disk: 'C\n' })
+    expect(await store.resolveConflict('f', 'keep_local', 'B', '旧磁盘')).toBe('conflict')
+    expect(resolve).not.toHaveBeenCalled()
+    expect(store.fragmentSave.f).toBe('conflict')
+})
+
+it('提交时磁盘再次改变则重回冲突，合并稿保留为新的本地稿', async() => {
+    const store = await open()
+    await conflict(store)
+    resolve.mockResolvedValueOnce({ status: 'conflict', disk: 'D\n' })
+    expect(await store.resolveConflict('f', 'merge', '合并稿', 'C\n')).toBe('conflict')
+    expect(store.fragmentSave.f).toBe('conflict')
+    expect(store.conflicts.f).toMatchObject({ local: '合并稿', disk: 'D\n', base: 'A\n' })
+    expect(store.scene?.fragments[0].text).toBe('A\n')
+    expect(write).toHaveBeenCalledTimes(1)
+    read.mockReturnValue(scene('D\n'))
+    await notify()
+    resolve.mockResolvedValueOnce({ status: 'resolved', body: '合并稿\n' })
+    expect(await store.resolveConflict('f', 'keep_local', '合并稿', 'D\n')).toBe('resolved')
+})
+
+it('后端失败不丢任何一稿，保护仍在', async() => {
+    const store = await open()
+    await conflict(store)
+    resolve.mockRejectedValueOnce(new Error('无法创建版本历史目录'))
+    store.openConflict('f')
+    expect(await store.resolveConflict('f', 'keep_local', 'B', 'C\n')).toBe('failed')
+    expect(store.fragmentSave.f).toBe('conflict')
+    expect(store.draftFor('f')).toMatchObject({ local: 'B', disk: 'C\n' })
+    expect(store.conflictTarget).toMatchObject({ fragmentId: 'f' })
+})
 
 it('监听未到时用加载的 A 保存 B，冲突 C 暂停重试并保留三份内容', async() => {
     const store = await open()

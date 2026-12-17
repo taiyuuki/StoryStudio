@@ -399,6 +399,12 @@ export interface ChapterReadDto {
 export type FragmentWrite
     = { status: 'conflict'; disk: string | null } | { status: 'saved'; text: string }
 
+/** 冲突决策结果；body 为 null 表示已接受删除 */
+export type FragmentResolve
+    = { status: 'conflict'; disk: string | null } | { status: 'resolved'; body: string | null }
+
+export type ConflictChoice = 'keep_local' | 'merge' | 'take_disk'
+
 export interface FragmentDto {
     id:        string
     text:      string
@@ -1065,6 +1071,18 @@ export const api = {
     },
     writeFragment(root: string, fragmentId: string, text: string, expected: string) {
         return call<FragmentWrite>('write_fragment', { root, fragmentId, text, expected })
+    },
+
+    /** 解决保存冲突：写闸内按用户看到的磁盘版本（expectedDisk，null=已删）再次核对 */
+    resolveFragmentConflict(
+        root: string,
+        fragmentId: string,
+        sceneId: string | null,
+        choice: ConflictChoice,
+        text: string,
+        expectedDisk: string | null,
+    ) {
+        return call<FragmentResolve>('resolve_fragment_conflict', { root, fragmentId, sceneId, choice, text, expectedDisk })
     },
     deleteFragment(root: string, sceneId: string, fragmentId: string) {
         return call<void>('delete_fragment', { root, sceneId, fragmentId })

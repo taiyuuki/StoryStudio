@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useUpdateCheck } from '@/composables/useUpdateCheck'
 import DraftNotice from '@/components/workbench/DraftNotice.vue'
+import FragmentConflictDialog from '@/components/workbench/FragmentConflictDialog.vue'
 import AppTitleBar from '@/components/AppTitleBar.vue'
 import UpdateDialog from '@/components/common/UpdateDialog.vue'
 
@@ -59,6 +60,7 @@ function backToStart() {
       @back-home="backToStart"
     />
     <DraftNotice :key="store.root" />
+    <FragmentConflictDialog :key="`${store.root}`" />
     <div class="app-body">
       <RouterView />
     </div>
