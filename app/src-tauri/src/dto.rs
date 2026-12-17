@@ -387,6 +387,7 @@ pub struct SceneDetailDto {
     pub summary: Option<String>,
     pub story_time: Option<StoryTimeDef>,
     pub fragments: Vec<FragmentDto>,
+    pub unreadable_fragments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

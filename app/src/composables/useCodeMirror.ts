@@ -41,9 +41,10 @@ interface UseCodeMirrorOptions {
     doc: Ref<string>
 
     /** 本地输入回调（外部写入不触发） */
-    onChange:     (text: string) => void
-    placeholder?: string
-    readonly?:    boolean
+    onChange:            (text: string) => void
+    onCompositionStart?: () => (text?: string) => void
+    placeholder?:        string
+    readonly?:           boolean
 
     /** AI 幽灵补全（不传则不启用该能力） */
     aiComplete?: AiGhostCompletionConfig
@@ -57,6 +58,7 @@ export function useCodeMirror(options: UseCodeMirrorOptions) {
     // IME 组词保护：拼音组合期间 doc 已含中间态，但不触发 onChange
     // （避免把半截拼音落盘 / 计入版本历史），compositionend 后补发最终文本
     let composing = false
+    let finishComposition: ((text?: string) => void) | undefined
     let lastEmitted = ''
 
     function create(parent: HTMLElement) {
@@ -98,6 +100,7 @@ export function useCodeMirror(options: UseCodeMirrorOptions) {
         lastEmitted = options.doc.value
 
         editor.dom.addEventListener('compositionstart', () => {
+            if (!composing) finishComposition = options.onCompositionStart?.()
             composing = true
         })
         editor.dom.addEventListener('compositionend', () => {
@@ -105,7 +108,12 @@ export function useCodeMirror(options: UseCodeMirrorOptions) {
 
             // 组词结束：若最终文本与上次外发的不同，补发一次
             const text = editor.state.doc.toString()
-            if (text !== lastEmitted) {
+            if (finishComposition) {
+                lastEmitted = text
+                finishComposition(text)
+                finishComposition = undefined
+            }
+            else if (text !== lastEmitted) {
                 lastEmitted = text
                 options.onChange(text)
             }
@@ -132,6 +140,7 @@ export function useCodeMirror(options: UseCodeMirrorOptions) {
     )
 
     onBeforeUnmount(() => {
+        finishComposition?.()
         view.value?.destroy()
         view.value = null
     })

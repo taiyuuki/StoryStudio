@@ -18,14 +18,22 @@ const props = defineProps<{
 const store = useWorkspaceStore()
 const ui = useUiStore()
 
-// 编辑中的文本（延迟同步到 store，避免每键触发全树刷新）
-const doc = ref(props.fragment.text)
+// 正文独立于场景镜像，草稿随输入交给 store 管理，切回时取回最新版本
+const doc = ref(store.draftFor(props.fragment.id)?.local ?? props.fragment.text)
 
 const { container, view, create } = useCodeMirror({
     doc,
     onChange: text => {
         doc.value = text
-        scheduleSave(text)
+        store.editFragment(props.fragment.id, text)
+    },
+    onCompositionStart: () => {
+        const finish = store.beginComposition(props.fragment.id, doc.value)
+
+        return text => {
+            if (text !== undefined) doc.value = text
+            finish(text)
+        }
     },
     placeholder: '落笔…',
     aiComplete:  {
@@ -87,21 +95,15 @@ onMounted(() => {
 watch(
     () => props.fragment.text,
     next => {
-        if (next !== doc.value) doc.value = next
+        if (!store.draftFor(props.fragment.id) && next !== doc.value) doc.value = next
     },
 )
-
-// ── 自动保存（防抖 800ms）──────────────────────────────
-let saveTimer: ReturnType<typeof setTimeout> | null = null
-function scheduleSave(text: string) {
-    store.fragmentSave[props.fragment.id] = 'dirty'
-    if (saveTimer) clearTimeout(saveTimer)
-    saveTimer = setTimeout(() => void store.saveFragment(props.fragment.id, text), 800)
-}
 
 const saveState = computed(() => store.fragmentSave[props.fragment.id] ?? 'saved')
 const saveLabel = computed(() => {
     switch (saveState.value) {
+        case 'conflict':
+            return '冲突，已暂停保存'
         case 'dirty':
             return '未保存'
         case 'saving':
@@ -217,7 +219,7 @@ async function anchorFragment() {
     if (aiAnchoring.value) return
     aiAnchoring.value = true
     try {
-        await store.saveFragment(props.fragment.id, doc.value)
+        if (!await store.saveFragment(props.fragment.id, doc.value)) return
         await store.aiAnchorFragment(props.fragment.id)
     }
     finally {
@@ -231,7 +233,7 @@ const historyOpen = ref(false)
 const { run: runAiCheck } = useAiCheck()
 
 async function checkFragment() {
-    await store.saveFragment(props.fragment.id, doc.value)
+    if (!await store.saveFragment(props.fragment.id, doc.value)) return
     const head = doc.value.trim().slice(0, 10)
     void runAiCheck('fragment', props.fragment.id, `片段 ${head ? `「${head}…」` : props.fragment.id}`)
 }
@@ -434,7 +436,7 @@ async function moveDown() {
           :class="{
             'fa-circle-check': saveState === 'saved',
             'fa-circle-notch fa-spin': saveState === 'saving',
-            'fa-circle-exclamation': saveState === 'error',
+            'fa-circle-exclamation': saveState === 'error' || saveState === 'conflict',
             'fa-circle': saveState === 'dirty',
           }"
         />
@@ -721,6 +723,7 @@ async function moveDown() {
   gap: 5px;
   transition: color 0.2s;
 
+  &.state-conflict { color: var(--state-danger); }
   &.state-error {
     color: var(--state-danger);
     cursor: pointer;

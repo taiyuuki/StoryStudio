@@ -2275,25 +2275,94 @@ pub fn write_fragment_text_source(
         .file_for_id(fragment_id)
         .ok_or_else(|| StudioError::Config(format!("无效的 fragment ID: {fragment_id}")))?;
 
-    let (old_content, old_body, stored) = if frag_path.exists() {
-        let old = std::fs::read_to_string(&frag_path)?;
-        let body = crate::fragment::fragment_body(&old).to_string();
-        // 覆盖前对即将被替换的内容做节流快照（可从版本历史恢复）
-        let stored = crate::history::maybe_snapshot(paths, fragment_id);
-        (Some(old), Some(body), stored)
+    let old = if frag_path.exists() {
+        Some(std::fs::read_to_string(&frag_path)?)
     } else {
-        (None, None, false)
+        None
     };
-
-    let file_content = match &old_content {
-        // 保留已有 frontmatter
+    let content = match &old {
         Some(old) => preserve_frontmatter(fragment_id, old, text),
         None => render_fragment_file(fragment_id, text),
     };
+    commit_fragment(
+        paths,
+        fragment_id,
+        &frag_path,
+        old.as_deref(),
+        &content,
+        text,
+        source,
+    )
+}
 
-    crate::journal::write_verified(paths.root(), "fragment_write", &frag_path, &file_content)?;
-    crate::stats::record_change(paths.root(), old_body.as_deref(), text, source);
-    // 是否本次留了版本快照（节流可能跳过）——回执区分"已留存/未达条件"
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum FragmentWrite {
+    Saved { text: String },
+    Conflict { disk: Option<String> },
+}
+
+/// 桌面编辑器专用。调用方从重读前到提交后持有项目写闸；不遵守锁的
+/// 外部编辑器仍可能在比较后、原子替换前写入，文件系统没有跨程序 CAS。
+pub fn write_fragment_text_checked(
+    paths: &ProjectPaths,
+    fragment_id: &str,
+    text: &str,
+    expected: &str,
+) -> Result<FragmentWrite, StudioError> {
+    let path = paths
+        .file_for_id(fragment_id)
+        .filter(|p| p.parent() == Some(paths.fragments_dir().as_path()))
+        .ok_or_else(|| StudioError::Config(format!("无效的片段 ID: {fragment_id}")))?;
+    let old = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FragmentWrite::Conflict { disk: None });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let parse = |s: &str| {
+        FragmentFile::parse_with_filename_check(s, fragment_id)
+            .map_err(|e| StudioError::Config(format!("片段 {fragment_id} 解析失败: {e}")))
+    };
+    let disk = parse(&old)?.text;
+    if disk != expected {
+        return Ok(FragmentWrite::Conflict { disk: Some(disk) });
+    }
+
+    // 与 get_scene 的解析口径一致（例如写入会补末尾换行）。从即将提交的
+    // 内容生成下一版基线，不能把提交后外部程序的另一版误当自己的回执。
+    let content = preserve_frontmatter(fragment_id, &old, text);
+    let saved = parse(&content)?.text;
+    commit_fragment(
+        paths,
+        fragment_id,
+        &path,
+        Some(&old),
+        &content,
+        text,
+        crate::stats::WriteSource::Manual,
+    )?;
+    Ok(FragmentWrite::Saved { text: saved })
+}
+
+fn commit_fragment(
+    paths: &ProjectPaths,
+    fragment_id: &str,
+    path: &Path,
+    old: Option<&str>,
+    content: &str,
+    text: &str,
+    source: crate::stats::WriteSource,
+) -> Result<bool, StudioError> {
+    let stored = old.is_some() && crate::history::maybe_snapshot(paths, fragment_id);
+    crate::journal::write_verified(paths.root(), "fragment_write", path, content)?;
+    crate::stats::record_change(
+        paths.root(),
+        old.map(crate::fragment::fragment_body),
+        text,
+        source,
+    );
     Ok(stored)
 }
 
@@ -3586,8 +3655,9 @@ fn render_fragment_file(fragment_id: &str, text: &str) -> String {
 /// 保留旧 frontmatter，替换正文
 fn preserve_frontmatter(fragment_id: &str, old: &str, new_text: &str) -> String {
     if let Some(rest) = old.strip_prefix("---") {
-        if let Some(end) = rest.find("---") {
-            let frontmatter_end = 3 + end + 3;
+        // 与 FragmentFile::parse 一样只认行首分隔符，保留注释中的 ---。
+        if let Some(end) = rest.find("\n---") {
+            let frontmatter_end = 3 + end + 4;
             let frontmatter = &old[..frontmatter_end];
             let mut result = format!(
                 "{frontmatter}\n\n{}",
