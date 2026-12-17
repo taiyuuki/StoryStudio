@@ -25,10 +25,9 @@ function close() {
     store.closeConflict()
 }
 
-async function decide(choice: ConflictChoice, text: string) {
+async function decide(choice: ConflictChoice, text: string, seen: string | null) {
     const d = store.conflictTarget
     if (!d || busy.value) return
-    const seen = d.disk ?? null
     const accepted = choice === 'take_disk'
         && d.disk === null
         && await ElMessageBox.confirm(

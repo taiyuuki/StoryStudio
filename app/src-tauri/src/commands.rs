@@ -291,6 +291,7 @@ pub fn resolve_fragment_conflict(
     choice: String,
     text: String,
     expected_disk: Option<String>,
+    original_local: Option<String>,
 ) -> R<mutations::FragmentResolve> {
     let _gate = write_gate(&root);
     let choice = match choice.as_str() {
@@ -299,13 +300,14 @@ pub fn resolve_fragment_conflict(
         "merge" => mutations::ConflictChoice::Merge,
         other => return Err(format!("无效的冲突处理方式: {other}")),
     };
-    mutations::resolve_fragment_conflict(
+    mutations::resolve_fragment_conflict_with_original(
         &paths(&root),
         &fragment_id,
         scene_id.as_deref(),
         choice,
         &text,
         expected_disk.as_deref(),
+        original_local.as_deref(),
     )
     .map_err(e)
 }
@@ -2408,6 +2410,7 @@ mod fragment_save {
             "keep_local".into(),
             "B".into(),
             Some("C\n".into()),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2435,6 +2438,7 @@ mod fragment_save {
             "take_disk".into(),
             String::new(),
             Some("外部\n".into()),
+            None,
         )
         .unwrap();
         let mutations::FragmentResolve::Resolved { body } = reply else {
@@ -2458,6 +2462,7 @@ mod fragment_save {
             "merge".into(),
             "合并".into(),
             Some("C\n".into()),
+            None,
         )
         .unwrap();
         assert!(matches!(reply, mutations::FragmentResolve::Conflict { disk } if disk == Some("D\n".into())));
@@ -2478,6 +2483,7 @@ mod fragment_save {
             "keep_local".into(),
             "我的稿".into(),
             None,
+            None,
         )
         .unwrap();
         let mutations::FragmentResolve::Resolved { body: Some(body) } = reply else {
@@ -2494,6 +2500,7 @@ mod fragment_save {
             None,
             "take_disk".into(),
             String::new(),
+            None,
             None,
         )
         .unwrap();
@@ -2518,6 +2525,7 @@ mod fragment_save {
             "keep_local".into(),
             "B".into(),
             Some("C\n".into()),
+            None,
         );
         assert!(reply.is_err());
         let after = get_scene(root, scene).unwrap();

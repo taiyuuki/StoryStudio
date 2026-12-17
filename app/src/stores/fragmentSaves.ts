@@ -14,6 +14,9 @@ export interface FragmentDraft {
 
     /** undefined 未冲突，null 已删除，空串是合法正文 */
     disk?: string | null
+
+    /** 第一次提交合并前的原稿，重试、再次冲突或刷新均保留。 */
+    originalLocal?: string
 }
 
 interface Flight {
@@ -203,9 +206,11 @@ export function useFragmentSaves(
         }
     }
 
+    // 同一片段保存后可立即产生新草稿，旧定时器和回执只属于原草稿。
     async function submit(d: FragmentDraft): Promise<boolean> {
         cancelTimer(d)
-        if (d.disk !== undefined || composing.has(d)) return false
+        const draftKey = key(d.root, d.fragmentId)
+        if (drafts.get(draftKey) !== d || d.disk !== undefined || composing.has(d)) return false
         const running = flights.get(d)
         if (running) {
             running.queued = true
@@ -218,7 +223,7 @@ export function useFragmentSaves(
         try {
             const result = await api.writeFragment(d.root, d.fragmentId, flight.text, d.base)
             revision++
-            if (d.disk !== undefined) return false
+            if (drafts.get(draftKey) !== d || d.disk !== undefined) return false
             if (result.status === 'conflict') {
                 pause(d, flight.observed !== undefined && flight.observed !== d.base ? flight.observed : result.disk)
 
@@ -238,7 +243,7 @@ export function useFragmentSaves(
                 return false
             }
             cancelTimer(d)
-            drafts.delete(key(d.root, d.fragmentId))
+            drafts.delete(draftKey)
             persist(d.root)
             if (root.value !== d.root) return false
             const f = scene.value?.fragments.find(x => x.id === d.fragmentId)
@@ -257,7 +262,7 @@ export function useFragmentSaves(
         }
         finally {
             flights.delete(d)
-            if (flight.queued && d.state === 'dirty') void submit(d)
+            if (flight.queued && d.state === 'dirty' && d.local !== flight.text) void submit(d)
         }
     }
 
@@ -271,8 +276,7 @@ export function useFragmentSaves(
     type ResolveResult = 'conflict' | 'failed' | 'resolved'
 
     /** 冲突决策。`seen` 是用户在对话框里据以决策的磁盘正文，与当前已知磁盘
-     * 不一致就不发请求、直接重回冲突。合并稿先成为本地稿：取消、再次冲突、
-     * 后端失败都不丢。 */
+     * 不一致就不发请求、直接重回冲突。合并稿作为当前草稿，原稿单独留存。 */
     async function resolveConflict(
         id: string,
         choice: ConflictChoice,
@@ -281,11 +285,14 @@ export function useFragmentSaves(
     ): Promise<ResolveResult> {
         const d = draftFor(id)
         if (!d || d.state !== 'conflict') return 'failed'
+        if (choice === 'merge') {
+            d.originalLocal ??= d.local
+            d.local = text
+            persist(d.root)
+        }
         if (seen !== d.disk) return 'conflict'
-        if (choice === 'merge') d.local = text
-        persist(d.root)
         try {
-            const result = await api.resolveFragmentConflict(d.root, id, d.sceneId, choice, text, seen)
+            const result = await api.resolveFragmentConflict(d.root, id, d.sceneId, choice, text, seen, d.originalLocal)
             revision++
             if (result.status === 'conflict') {
                 pause(d, result.disk)
