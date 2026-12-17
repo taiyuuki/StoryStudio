@@ -203,3 +203,88 @@ fn escalated_entry_is_listed_as_paused_not_active_and_still_restorable() {
     let restored = restore_ignore(dir, &list.entries[0].id).unwrap();
     assert!(restored.entries.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// F22：增删一条例外只改目标条目，其余条目的未知字段与批注原样保留
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restore_and_ignore_only_touch_the_target_entry() {
+    // 第一条：手写，带扩展字段与行内批注；第二条由面板写入后撤销
+    let handwritten = format!(
+        "# 作者批注\n[severity_overrides]\norphan_reference = \"warning\"\n\n[[ignored_diagnostics]]\nsource = \"compiler:orphan_reference\"\ncode = \"orphan_pov_target\"\nstructure = \"sc_01_02\"\nevidence = \"{}\"\nseverity = \"warning\"\nreason = \"回忆场景\"  # 回忆里出现的角色\nreviewer = \"甲\"\nignoredAt = 1700000000000\n",
+        "Scene sc_01_02 的 pov 引用了不存在的角色 c_other_missing"
+    );
+    let tmp = pov_project(&handwritten);
+    let dir = tmp.path();
+
+    // 经接口新增一条（sc_01_01）：既有条目的扩展字段与批注不得丢失
+    let d = compile_project(dir)
+        .unwrap()
+        .diagnostics
+        .0
+        .into_iter()
+        .find(|d| scene_of(&d) == "sc_01_01")
+        .unwrap();
+    let list = ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(&d, "开场")).unwrap();
+    let second_id = list
+        .entries
+        .iter()
+        .find(|e| e.entry.structure.as_deref() == Some("sc_01_01"))
+        .unwrap()
+        .id
+        .clone();
+    let after_add = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
+    for keep in [
+        "# 作者批注",
+        "# 回忆里出现的角色",
+        "reviewer = \"甲\"",
+        "sc_01_02",
+        "ignoredAt = 1700000000000",
+        "[[ignored_diagnostics]]\nsource = \"compiler:orphan_reference\"\ncode = \"orphan_pov_target\"\nstructure = \"sc_01_01\"",
+    ] {
+        assert!(after_add.contains(keep), "新增后应保留 {keep:?}: {after_add}");
+    }
+
+    // 撤销第二条：第一条仍分毫不动
+    let restored = restore_ignore(dir, &second_id).unwrap();
+    assert_eq!(restored.entries.len(), 1);
+    let after_remove = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
+    assert_eq!(
+        after_remove, handwritten,
+        "撤销第二条不得改写第一条的扩展字段与批注"
+    );
+    // 第一条仍生效（它是合法手写条目）
+    let result = compile_project(dir).unwrap();
+    assert_eq!(result.ignored_count, 1);
+    assert_eq!(orphan_povs(&result).len(), 1);
+}
+
+/// 作者把例外写成合法的内联数组时，增删同样只动目标条目
+#[test]
+fn inline_array_form_is_edited_in_place() {
+    let handwritten = format!(
+        "ignored_diagnostics = [ {{ source = \"compiler:orphan_reference\", code = \"orphan_pov_target\", structure = \"sc_01_02\", evidence = \"{}\", severity = \"warning\", reason = \"回忆场景\", reviewer = \"甲\" }} ]\n\n[severity_overrides]\norphan_reference = \"warning\"\n",
+        "Scene sc_01_02 的 pov 引用了不存在的角色 c_other_missing"
+    );
+    let tmp = pov_project(&handwritten);
+    let dir = tmp.path();
+    let d = compile_project(dir)
+        .unwrap()
+        .diagnostics
+        .0
+        .into_iter()
+        .find(|d| scene_of(&d) == "sc_01_01")
+        .unwrap();
+    let list = ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(&d, "开场")).unwrap();
+    assert_eq!(list.entries.len(), 2);
+    let added = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
+    assert!(added.contains("reviewer = \"甲\"") && added.contains("reason = \"回忆场景\""), "{added}");
+
+    let id = list.entries[1].id.clone();
+    assert_eq!(restore_ignore(dir, &id).unwrap().entries.len(), 1);
+    let after = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
+    assert!(after.contains("reviewer = \"甲\""), "撤销不得改写既有条目: {after}");
+    assert!(!after.contains("sc_01_01"), "{after}");
+    assert_eq!(compile_project(dir).unwrap().ignored_count, 1);
+}

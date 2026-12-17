@@ -326,13 +326,13 @@ pub fn ignore_diagnostic(dir: &Path, req: &IgnoreRequest) -> Result<IgnoreList, 
     entry.ignored_at = now_millis();
 
     // 读改写（格式保持）
-    let mut file = load_file(&paths)?;
+    let file = load_file(&paths)?;
     let id = entry_id(&entry);
     if file.ignored_diagnostics.iter().any(|e| entry_id(e) == id) {
         return list_ignores(dir); // 幂等
     }
-    file.ignored_diagnostics.push(entry);
-    write_ignores(&paths, &file.ignored_diagnostics)?;
+    // 读改写（格式保持）：只追加这一条，既有条目分毫不动
+    append_ignore(&paths, &entry)?;
     list_ignores(dir)
 }
 
@@ -369,48 +369,109 @@ pub fn restore_ignore(dir: &Path, id: &str) -> Result<IgnoreList, StudioError> {
         return Err(StudioError::NotFound(format!("忽略记录 {id} 不存在")));
     };
     file.ignored_diagnostics.remove(pos);
-    write_ignores(&paths, &file.ignored_diagnostics)?;
+    remove_ignore(&paths, pos)?;
     list_ignores(dir)
 }
 
-/// 格式保持地重写 `[[ignored_diagnostics]]` 数组：其余内容分毫不动
-fn write_ignores(paths: &ProjectPaths, ignores: &[IgnoredDiagnostic]) -> Result<(), StudioError> {
+/// 解析现有 compiler.toml 为格式保持文档（不存在 → 空文档）
+fn load_doc(paths: &ProjectPaths) -> Result<toml_edit::Document, StudioError> {
     let path = paths.config_dir().join("compiler.toml");
-    let mut doc: toml_edit::Document = match read_or_none(&path)? {
+    match read_or_none(&path)? {
         Some(content) => content
             .parse()
-            .map_err(|e| StudioError::Config(format!("解析 config/compiler.toml 失败：{e}")))?,
-        None => toml_edit::Document::new(),
-    };
-    if ignores.is_empty() {
-        doc.remove(TABLE);
-    } else {
-        let mut arr = toml_edit::ArrayOfTables::new();
-        for e in ignores {
-            let mut t = toml_edit::Table::new();
-            t["source"] = toml_edit::value(e.source.as_str());
-            t["code"] = toml_edit::value(e.code.as_str());
-            for (k, v) in [
-                ("entity", &e.entity),
-                ("fragment", &e.fragment),
-                ("structure", &e.structure),
-                ("assertion", &e.assertion),
-            ] {
-                if let Some(v) = v {
-                    t[k] = toml_edit::value(v.as_str());
-                }
-            }
-            t["evidence"] = toml_edit::value(e.evidence.as_str());
-            t["severity"] = toml_edit::value(e.severity.as_str());
-            t["reason"] = toml_edit::value(e.reason.as_str());
-            t["ignoredAt"] = toml_edit::value(e.ignored_at as i64);
-            arr.push(t);
-        }
-        doc[TABLE] = toml_edit::Item::ArrayOfTables(arr);
+            .map_err(|e| StudioError::Config(format!("解析 config/compiler.toml 失败：{e}"))),
+        None => Ok(toml_edit::Document::new()),
     }
+}
+
+fn write_doc(paths: &ProjectPaths, doc: &toml_edit::Document) -> Result<(), StudioError> {
+    let path = paths.config_dir().join("compiler.toml");
     std::fs::create_dir_all(paths.config_dir())?;
     story_project_format::atomic::write(&path, &doc.to_string())
         .map_err(|e| StudioError::Io(format!("写入 config/compiler.toml 失败：{e}")))
+}
+
+/// 新条目写成表：只含已知字段（手写扩展字段不会出现在新条目里）
+fn entry_table(e: &IgnoredDiagnostic) -> toml_edit::Table {
+    let mut t = toml_edit::Table::new();
+    t["source"] = toml_edit::value(e.source.as_str());
+    t["code"] = toml_edit::value(e.code.as_str());
+    for (k, v) in [
+        ("entity", &e.entity),
+        ("fragment", &e.fragment),
+        ("structure", &e.structure),
+        ("assertion", &e.assertion),
+    ] {
+        if let Some(v) = v {
+            t[k] = toml_edit::value(v.as_str());
+        }
+    }
+    t["evidence"] = toml_edit::value(e.evidence.as_str());
+    t["severity"] = toml_edit::value(e.severity.as_str());
+    t["reason"] = toml_edit::value(e.reason.as_str());
+    t["ignoredAt"] = toml_edit::value(e.ignored_at as i64);
+    t
+}
+
+/// 格式保持地追加一条例外：只动数组本身，既有条目（含扩展字段与批注）
+/// 原样保留。数组既可以是 `[[ignored_diagnostics]]` 表数组，也可以是作者
+/// 手写的内联数组 `ignored_diagnostics = [ {...} ]`。
+fn append_ignore(paths: &ProjectPaths, entry: &IgnoredDiagnostic) -> Result<(), StudioError> {
+    let mut doc = load_doc(paths)?;
+    let table = entry_table(entry);
+    match doc.entry(TABLE).or_insert(toml_edit::Item::None) {
+        toml_edit::Item::ArrayOfTables(arr) => arr.push(table),
+        toml_edit::Item::Value(toml_edit::Value::Array(arr)) => {
+            arr.push(table.into_inline_table())
+        }
+        other => {
+            let mut arr = toml_edit::ArrayOfTables::new();
+            arr.push(table);
+            *other = toml_edit::Item::ArrayOfTables(arr);
+        }
+    }
+    write_doc(paths, &doc)
+}
+
+/// 格式保持地摘除第 `pos` 条例外（下标来自同一文件的严格读取），其余条目
+/// 原样保留；摘空后移除整个数组键。
+fn remove_ignore(paths: &ProjectPaths, pos: usize) -> Result<(), StudioError> {
+    let mut doc = load_doc(paths)?;
+    let item = doc.entry(TABLE).or_insert(toml_edit::Item::None);
+    let removed = match item {
+        toml_edit::Item::ArrayOfTables(arr) => {
+            if pos < arr.len() {
+                arr.remove(pos);
+                true
+            } else {
+                false
+            }
+        }
+        toml_edit::Item::Value(toml_edit::Value::Array(arr)) => {
+            if pos < arr.len() {
+                arr.remove(pos);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if !removed {
+        return Err(StudioError::NotFound(format!(
+            "config/compiler.toml 的 {TABLE} 里没有第 {} 条记录",
+            pos + 1
+        )));
+    }
+    let empty = match doc.get(TABLE) {
+        Some(toml_edit::Item::ArrayOfTables(arr)) => arr.is_empty(),
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(arr))) => arr.is_empty(),
+        _ => true,
+    };
+    if empty {
+        doc.remove(TABLE);
+    }
+    write_doc(paths, &doc)
 }
 
 #[cfg(test)]
