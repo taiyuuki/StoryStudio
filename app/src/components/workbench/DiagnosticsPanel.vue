@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { ElMessageBox } from 'element-plus'
 import { useDiagReveal } from '@/composables/useDiagReveal'
 import { useWorkspaceStore } from '@/stores/workspace'
+import type { DiagDto } from '@/api/backend'
 import CompilerRulesPanel from './CompilerRulesPanel.vue'
 
 const store = useWorkspaceStore()
@@ -35,6 +37,39 @@ const stats = computed(() => result.value?.stats)
 /** 条目是否带有可定位目标（正文段落 / 实体档案） */
 function hasTarget(entity: string | null, fragment: string | null): boolean {
     return Boolean(entity || fragment)
+}
+
+/** 忽略这一条（RFC-0005 §6）：要求填写非空原因；取消不做事。
+ *  忽略是独立按钮，不触发定位/跳转；匹配与否全部由后端按稳定键裁定。 */
+async function askIgnore(d: DiagDto): Promise<void> {
+    if (!d.ignorable || store.ignoringBusy) return
+    let reason: string
+    try {
+        const { value } = await ElMessageBox.prompt(
+            `忽略后不再报告这一条（规则与其余问题不受影响）：${d.message}`,
+            '忽略这条诊断',
+            {
+                confirmButtonText: '忽略',
+                cancelButtonText:  '取消',
+                inputPlaceholder:  '必填：为什么可以忽略（例：长线伏笔，末卷统一回收）',
+                inputValue:        '',
+                inputValidator: (v: string) => (v?.trim() ? true : '请填写忽略原因'),
+            },
+        )
+        reason = value
+    }
+    catch {
+
+        // 用户取消：什么都不做
+        return
+    }
+    await store.ignoreDiagnostic(d, reason)
+}
+
+function fmtTime(ms: number): string {
+    const d = new Date(ms)
+
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 </script>
 
@@ -119,7 +154,7 @@ function hasTarget(entity: string | null, fragment: string | null): boolean {
           {{ d.message }}
         </div>
         <div
-          v-if="hasTarget(d.entity, d.fragment)"
+          v-if="hasTarget(d.entity, d.fragment) || d.ignorable"
           class="di-meta"
         >
           <!-- 独立小按钮而非整行包裹：给后续行内操作（忽略单条等）留空间 -->
@@ -141,7 +176,83 @@ function hasTarget(entity: string | null, fragment: string | null): boolean {
             <i class="fa-solid fa-user" />
             涉及：{{ store.entityName(d.entity) }}
           </button>
+
+          <!-- 单条忽略：独立按钮，不触发定位；可忽略性由后端判定（Error 永不可忽略） -->
+          <button
+            v-if="d.ignorable"
+            class="di-locate di-ignore"
+            title="仅忽略这一条（须填原因，规则与其余问题不受影响），不定位"
+            :disabled="store.ignoringBusy"
+            @click="askIgnore(d)"
+          >
+            <i class="fa-solid fa-eye-slash" />
+            忽略
+          </button>
         </div>
+      </div>
+    </div>
+
+    <!-- 已按项目要求忽略的非错误问题（RFC-0005 §6）：与规则开关分开，逐条可恢复 -->
+    <p
+      v-if="store.ignoredCount > 0"
+      class="dp-ignored-note"
+    >
+      另有 {{ store.ignoredCount }} 条非错误问题已按你的要求忽略，未计入上方列表
+    </p>
+
+    <!-- 例外表读取失败可见（列表保持旧值，修好后可重查） -->
+    <div
+      v-if="store.ignoredListError"
+      class="dp-ignore-error"
+    >
+      <i class="fa-solid fa-triangle-exclamation" />
+      <p>{{ store.ignoredListError }}</p>
+      <button
+        class="ink-btn ink-btn--sm"
+        @click="store.refreshIgnored()"
+      >
+        重查
+      </button>
+    </div>
+
+    <!-- 例外列表：原因审计可见，问题消失的条目标记但不自动清除 -->
+    <div
+      v-else-if="store.ignoredDiagnostics.length"
+      class="dp-ignored"
+    >
+      <div class="dp-ignored-head">
+        <i class="fa-solid fa-eye-slash" />
+        <span>已忽略的问题</span>
+        <span class="num">{{ store.ignoredDiagnostics.length }}</span>
+      </div>
+      <div
+        v-for="e in store.ignoredDiagnostics"
+        :key="e.id"
+        class="ig-item"
+        :class="{ 'is-gone': !e.active }"
+      >
+        <div class="ig-main">
+          <div class="ig-msg">
+            {{ e.evidence }}
+          </div>
+          <div class="ig-meta">
+            <span
+              class="ig-badge"
+              :class="{ 'is-gone': !e.active }"
+            >{{ e.active ? '生效中' : '问题已消失' }}</span>
+            <span class="ig-reason">原因：{{ e.reason }}</span>
+            <span class="ig-time">{{ fmtTime(e.ignoredAt) }}</span>
+          </div>
+        </div>
+        <button
+          class="ink-btn ink-btn--sm"
+          title="撤销这条例外，问题重新参与检查"
+          :disabled="store.ignoringBusy"
+          @click="store.restoreIgnoredDiagnostic(e.id)"
+        >
+          <i class="fa-solid fa-rotate-left" />
+          恢复
+        </button>
       </div>
     </div>
 
@@ -361,6 +472,121 @@ function hasTarget(entity: string | null, fragment: string | null): boolean {
   padding-top: 12px;
   border-top: 1px solid var(--divider);
 }
+
+// 已忽略计数提示（与过滤器计数分开：被吞的问题不进上方列表）
+.dp-ignored-note {
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--ink-muted);
+}
+
+.dp-ignore-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--state-warning) 10%, transparent);
+  color: var(--state-warning);
+  font-size: 12px;
+  line-height: 1.6;
+
+  i {
+    margin-top: 3px;
+    font-size: 13px;
+  }
+
+  p {
+    flex: 1;
+    min-width: 0;
+    word-break: break-all;
+  }
+}
+
+.dp-ignored {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dp-ignored-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+
+  i {
+    font-size: 11px;
+  }
+
+  .num {
+    padding: 0 6px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    font-size: 10.5px;
+  }
+}
+
+.ig-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--divider);
+  background: var(--surface-1);
+
+  &.is-gone {
+    opacity: 0.62;
+  }
+}
+
+.ig-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.ig-msg {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--ink-sec);
+  word-break: break-all;
+}
+
+.ig-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 3px;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+
+  .ig-reason {
+    color: var(--ink-main);
+  }
+}
+
+.ig-badge {
+  padding: 0 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink-accent) 12%, transparent);
+  color: var(--ink-accent);
+
+  &.is-gone {
+    background: var(--surface-2);
+    color: var(--ink-disabled);
+  }
+}
+
+// 忽略按钮：与定位按钮同款样式，但语义是“收起这一条”
+.di-ignore:hover,
+.di-ignore:focus-visible {
+  color: var(--state-warning);
+  border-color: var(--state-warning);
+  background: color-mix(in srgb, var(--state-warning) 8%, transparent);
+}
+
 
 .stat {
   display: flex;

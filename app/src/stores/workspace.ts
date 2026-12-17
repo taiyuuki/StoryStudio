@@ -1288,7 +1288,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
         catch(err) {
             if (root.value !== rootAtCall) return
-            ignoredListError.value = (err as Error).message   // 不清旧列表：可见但不假报成功
+            ignoredListError.value = (err as Error).message   // 面板据此显示错误；旧列表仅留作兜底数据
         }
     }
 
@@ -1497,6 +1497,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         runCompile,
         ignoredDiagnostics,
         ignoredListError,
+        ignoringBusy,
         refreshIgnored,
         ignoreDiagnostic,
         restoreIgnoredDiagnostic,

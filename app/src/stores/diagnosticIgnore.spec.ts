@@ -47,7 +47,9 @@ it('忽略一条诊断：按稳定键提交原因，成功后同步列表并重�
     const store = await open()
     const d = diag()
     ignoreDiag.mockResolvedValueOnce({ entries: [ignored()], suppressedCount: 1 })
-    compile.mockResolvedValueOnce({ ok: true, error: null, diagnostics: [], ignoredCount: 1, stats: {} })
+    compile.mockResolvedValueOnce({
+        ok: true, error: null, diagnostics: [], ignoredCount: 1, stats: {},
+    })
     listIgnores.mockResolvedValue({ entries: [ignored()], suppressedCount: 1 })
 
     expect(await store.ignoreDiagnostic(d, '长线伏笔，末卷统一回收')).toBe(true)
@@ -77,7 +79,9 @@ it('同码多目标：请求键带各自目标，忽略其中一条不吞另一�
     const first = diag({ fragment: 'f_0001' })
     const other = diag({ fragment: 'f_0009' })
     ignoreDiag.mockResolvedValueOnce({ entries: [ignored({ fragment: 'f_0001' })], suppressedCount: 1 })
-    compile.mockResolvedValueOnce({ ok: true, error: null, diagnostics: [other], ignoredCount: 1, stats: {} })
+    compile.mockResolvedValueOnce({
+        ok: true, error: null, diagnostics: [other], ignoredCount: 1, stats: {},
+    })
 
     expect(await store.ignoreDiagnostic(first, '只忽略这一条')).toBe(true)
     const request = ignoreDiag.mock.calls[0]![0]!.request
@@ -104,13 +108,16 @@ it('同码多目标：实体/结构/断言目标各入其键（不互串）', as
 it('恢复：按 id 撤销例外，列表同步且该问题重新进入诊断', async() => {
     const store = await open()
     listIgnores.mockResolvedValue({ entries: [ignored()], suppressedCount: 1 })
-    compile.mockResolvedValue({ ok: true, error: null, diagnostics: [], ignoredCount: 1, stats: {} })
+    compile.mockResolvedValue({
+        ok: true, error: null, diagnostics: [], ignoredCount: 1, stats: {},
+    })
     await store.refreshIgnored()
     expect(store.ignoredDiagnostics).toHaveLength(1)
 
     restoreDiag.mockResolvedValueOnce({ entries: [], suppressedCount: 0 })
     compile.mockResolvedValueOnce({
-        ok: true, error: null,
+        ok: true,
+        error: null,
         diagnostics: [diag()],
         ignoredCount: 0,
         stats: {},
@@ -125,12 +132,16 @@ it('恢复：按 id 撤销例外，列表同步且该问题重新进入诊断', 
 it('正文修改后重查并同步列表与计数：问题消失 → active=false、计数归零', async() => {
     const store = await open()
     listIgnores.mockResolvedValue({ entries: [ignored()], suppressedCount: 1 })
-    compile.mockResolvedValue({ ok: true, error: null, diagnostics: [diag()], ignoredCount: 1, stats: {} })
+    compile.mockResolvedValue({
+        ok: true, error: null, diagnostics: [diag()], ignoredCount: 1, stats: {},
+    })
     await store.refreshIgnored()
     expect(store.ignoredDiagnostics[0]!.active).toBe(true)
 
     // 正文修改 → 保存 → 防抖重编译（问题已修好，例外仍在但不再吞）
-    compile.mockResolvedValueOnce({ ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: {} })
+    compile.mockResolvedValueOnce({
+        ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: {},
+    })
     listIgnores.mockResolvedValueOnce({ entries: [ignored({ active: false })], suppressedCount: 0 })
     store.editFragment('f', '改好了')
     await store.saveFragment('f', '改好了')
@@ -150,6 +161,20 @@ it('失败不假报成功：列表与计数不变，错误可见', async() => {
     expect(await store.ignoreDiagnostic(d, '试试')).toBe(false)
     expect(store.ignoredDiagnostics).toEqual([])
     expect(compile).toHaveBeenCalledTimes(compilesBefore)
+})
+
+it('空原因直接拒绝：不发后端请求', async() => {
+    const store = await open()
+    expect(await store.ignoreDiagnostic(diag(), '   ')).toBe(false)
+    expect(await store.ignoreDiagnostic(diag(), '')).toBe(false)
+    expect(ignoreDiag).not.toHaveBeenCalled()
+})
+
+it('不可忽略（后端判定）不提交：给出后端原因', async() => {
+    const store = await open()
+    const blocked = diag({ ignorable: false, ignoreBlocker: 'Error 级诊断不可忽略', severity: 'error' })
+    expect(await store.ignoreDiagnostic(blocked, '想忽略')).toBe(false)
+    expect(ignoreDiag).not.toHaveBeenCalled()
 })
 
 it('项目隔离与重开：切书例外表随新书重载，旧书迟到响应不落地', async() => {
@@ -187,7 +212,9 @@ it('规则开关共存：关掉规则不删例外，恢复规则后例外继续�
     await store.refreshIgnored()
 
     // 规则关闭（CompilerRulesPanel 切换后立即 runCompile）：诊断全无
-    compile.mockResolvedValueOnce({ ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: {} })
+    compile.mockResolvedValueOnce({
+        ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: {},
+    })
     listIgnores.mockResolvedValueOnce({ entries: [ignored({ active: false })], suppressedCount: 0 })
     await store.runCompile()
     await vi.advanceTimersByTimeAsync(0)
@@ -196,7 +223,8 @@ it('规则开关共存：关掉规则不删例外，恢复规则后例外继续�
 
     // 规则恢复：同一条仍被吞（计数），其他同规则诊断照常报告
     compile.mockResolvedValueOnce({
-        ok: true, error: null,
+        ok: true,
+        error: null,
         diagnostics: [diag({ fragment: 'f_0009' })],
         ignoredCount: 1,
         stats: {},
