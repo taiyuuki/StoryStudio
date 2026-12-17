@@ -94,3 +94,112 @@ fn broken_ignored_table_does_not_drop_valid_severity_override() {
     let after = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
     assert_eq!(after, before, "损坏配置不得被覆盖");
 }
+
+// ---------------------------------------------------------------------------
+// F15：手写例外不得吞掉无具体目标 / 无原因的诊断（与写接口同一规则）
+// ---------------------------------------------------------------------------
+
+fn thread_project(ignored_toml: &str) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    story_project_format::init_project(dir, "t").unwrap();
+    let paths = story_project_format::ProjectPaths::new(dir);
+    std::fs::write(
+        paths.threads_toml(),
+        "[[thread]]\nid = \"th_letter\"\ntitle = \"神秘信\"\npriority = \"main\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(dir.join("config/compiler.toml"), ignored_toml).unwrap();
+    tmp
+}
+
+const UNUSED_THREAD_MSG: &str =
+    "线索 '神秘信' 仍为 Planned（全书长线暂缓；设 due_volume 可获得卷级提醒）";
+
+#[test]
+fn handwritten_entry_without_target_or_reason_never_hides_a_diagnostic() {
+    // 对照：没有例外表时 Hint 照常报出
+    let plain = thread_project("");
+    let hints = || {
+        compile_project(plain.path())
+            .unwrap()
+            .diagnostics
+            .0
+            .iter()
+            .filter(|d| d.code.as_str() == "unused_thread")
+            .count()
+    };
+    assert_eq!(hints(), 1, "夹具应产生 1 条 unused_thread Hint");
+
+    for (label, entry) in [
+        ("无目标无原因", format!(
+            "[[ignored_diagnostics]]\nsource = \"compiler:thread_checks\"\ncode = \"unused_thread\"\nevidence = \"{UNUSED_THREAD_MSG}\"\nseverity = \"hint\"\n"
+        )),
+        ("有目标无原因", format!(
+            "[[ignored_diagnostics]]\nsource = \"compiler:thread_checks\"\ncode = \"unused_thread\"\nevidence = \"{UNUSED_THREAD_MSG}\"\nseverity = \"hint\"\nreason = \"   \"\nentity = \"th_letter\"\n"
+        )),
+    ] {
+        let tmp = thread_project(&entry);
+        let dir = tmp.path();
+        let result = compile_project(dir).unwrap();
+        assert_eq!(
+            result
+                .diagnostics
+                .0
+                .iter()
+                .filter(|d| d.code.as_str() == "unused_thread")
+                .count(),
+            1,
+            "{label}：手写例外不得吞掉诊断"
+        );
+        assert_eq!(result.ignored_count, 0, "{label}");
+
+        // 列表保留审计记录但不计入生效，且仍可恢复
+        let list = list_ignores(dir).unwrap();
+        assert_eq!(list.entries.len(), 1, "{label}");
+        assert!(!list.entries[0].active, "{label}");
+        assert_eq!(list.suppressed_count, 0, "{label}");
+        let restored = restore_ignore(dir, &list.entries[0].id).unwrap();
+        assert!(restored.entries.is_empty(), "{label}：应能恢复");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F17：诊断升为 Error 后，列表不得仍显示「生效中」，计数与实际过滤一致
+// ---------------------------------------------------------------------------
+
+#[test]
+fn escalated_entry_is_listed_as_paused_not_active_and_still_restorable() {
+    use story_studio_lib::diagnostic_ignore::IgnoreState;
+    let tmp = pov_project(WARN_OVERRIDE);
+    let dir = tmp.path();
+    let d = compile_project(dir).unwrap().diagnostics.0[0].clone();
+    let list = ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(&d, "回忆场景")).unwrap();
+    assert_eq!(list.suppressed_count, 1);
+    assert_eq!(list.entries[0].state, IgnoreState::Active);
+    assert_eq!(compile_project_full(dir).unwrap().ignored_count, 1);
+
+    // 升级为 Error：实际过滤保留 Error、ignored_count=0
+    std::fs::write(
+        dir.join("config/compiler.toml"),
+        std::fs::read_to_string(dir.join("config/compiler.toml"))
+            .unwrap()
+            .replace("orphan_reference = \"warning\"", "orphan_reference = \"error\""),
+    )
+    .unwrap();
+    let escalated = compile_project(dir).unwrap();
+    assert_eq!(escalated.ignored_count, 0);
+    assert_eq!(orphan_povs(&escalated).len(), 2);
+
+    // 列表必须与之一致：记录保留供审计，但不再显示生效中
+    let list = list_ignores(dir).unwrap();
+    assert_eq!(list.entries.len(), 1, "升级不自动删例外（审计）");
+    assert!(!list.entries[0].active, "升级后不得显示生效中");
+    assert_eq!(list.entries[0].state, IgnoreState::Escalated);
+    assert_eq!(list.suppressed_count, 0, "计数应与实际过滤一致");
+
+    // 仍可恢复
+    let restored = restore_ignore(dir, &list.entries[0].id).unwrap();
+    assert!(restored.entries.is_empty());
+}

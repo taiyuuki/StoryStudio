@@ -77,6 +77,49 @@ fn key_matches(entry: &IgnoredDiagnostic, d: &Diagnostic) -> bool {
         && entry.evidence == d.message
 }
 
+/// 一条例外是否具备生效资格：有具体目标且原因非空。
+///
+/// 写接口（`ignore_diagnostic`）与磁盘读取（编译应用、列表状态）共用这一
+/// 规则——手写条目缺目标或原因时永远不吞诊断，但仍保留在列表里供恢复。
+pub fn is_effective(entry: &IgnoredDiagnostic) -> bool {
+    has_target(entry) && !entry.reason.trim().is_empty()
+}
+
+/// 这条例外此刻是否吞掉这条诊断。`apply_ignores`（实际过滤）与
+/// `status_list`（列表/计数）共用，保证三者一致：Error 与已修复的永不吞。
+fn suppresses(entry: &IgnoredDiagnostic, d: &Diagnostic) -> bool {
+    is_effective(entry)
+        && d.severity != Severity::Error
+        && d.lifecycle != Lifecycle::Resolved
+        && key_matches(entry, d)
+}
+
+/// 一条例外当前的状态（列表展示用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IgnoreState {
+    /// 正吞着一条诊断
+    Active,
+    /// 问题仍在，但级别已升为 Error：保留审计记录，不再吞
+    Escalated,
+    /// 问题已消失或已修复
+    Missing,
+    /// 手写条目缺具体目标或原因：从不生效，只待作者恢复
+    Invalid,
+}
+
+fn state_of(entry: &IgnoredDiagnostic, diagnostics: &Diagnostics) -> IgnoreState {
+    if !is_effective(entry) {
+        return IgnoreState::Invalid;
+    }
+    match diagnostics.0.iter().find(|d| key_matches(entry, d)) {
+        Some(d) if d.severity == Severity::Error => IgnoreState::Escalated,
+        Some(d) if d.lifecycle == Lifecycle::Resolved => IgnoreState::Missing,
+        Some(_) => IgnoreState::Active,
+        None => IgnoreState::Missing,
+    }
+}
+
 /// 当前能否忽略这条诊断；不能则返回原因
 pub fn ignorable_reason(d: &Diagnostic) -> Option<String> {
     if d.severity == Severity::Error {
@@ -130,17 +173,16 @@ pub(crate) fn load_ignores_for_compile(paths: &ProjectPaths) -> Vec<IgnoredDiagn
     load_file(paths).map(|f| f.ignored_diagnostics).unwrap_or_default()
 }
 
-/// 把忽略应用到诊断集合上，返回吞掉的条数。Error 永不吞。
+/// 把忽略应用到诊断集合上，返回吞掉的条数。Error 永不吞；缺目标/原因的
+/// 手写条目不生效（与写接口同一规则）。
 pub fn apply_ignores(diagnostics: &mut Diagnostics, ignores: &[IgnoredDiagnostic]) -> usize {
     if ignores.is_empty() {
         return 0;
     }
     let before = diagnostics.0.len();
-    diagnostics.0.retain(|d| {
-        d.severity == Severity::Error
-            || d.lifecycle == Lifecycle::Resolved
-            || !ignores.iter().any(|e| key_matches(e, d))
-    });
+    diagnostics
+        .0
+        .retain(|d| !ignores.iter().any(|e| suppresses(e, d)));
     before - diagnostics.0.len()
 }
 
@@ -207,8 +249,10 @@ pub struct IgnoreEntryStatus {
     pub id: String,
     #[serde(flatten)]
     pub entry: IgnoredDiagnostic,
-    /// 当前是否正吞着一条诊断（问题仍在）
+    /// 当前是否正吞着一条诊断（问题仍在、未升级、条目有效）
     pub active: bool,
+    /// 当前状态（`active` 的细分：升级为 Error 暂停 / 手写无效 / 问题消失）
+    pub state: IgnoreState,
 }
 
 /// 忽略列表 + 计数
@@ -216,7 +260,7 @@ pub struct IgnoreEntryStatus {
 #[serde(rename_all = "camelCase")]
 pub struct IgnoreList {
     pub entries: Vec<IgnoreEntryStatus>,
-    /// 当前被吞掉的总条数
+    /// 当前实际被吞掉的总条数（与 compile 的 ignored_count 同一口径）
     pub suppressed_count: usize,
 }
 
@@ -233,12 +277,13 @@ fn status_list(ignores: Vec<IgnoredDiagnostic>, diagnostics: &Diagnostics) -> Ig
     let entries = ignores
         .into_iter()
         .map(|entry| {
-            let active = diagnostics.0.iter().any(|d| key_matches(&entry, d));
+            let state = state_of(&entry, diagnostics);
+            let active = state == IgnoreState::Active;
             if active {
                 suppressed_count += 1;
             }
             let id = entry_id(&entry);
-            IgnoreEntryStatus { id, entry, active }
+            IgnoreEntryStatus { id, entry, active, state }
         })
         .collect();
     IgnoreList {
