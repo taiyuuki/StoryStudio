@@ -733,7 +733,10 @@ async function moveDown() {
   gap: 5px;
   transition: color 0.2s;
 
-  &.state-conflict { color: var(--state-danger); }
+  &.state-conflict {
+    color: var(--state-danger);
+    cursor: pointer;
+  }
   &.state-error {
     color: var(--state-danger);
     cursor: pointer;
