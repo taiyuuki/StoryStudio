@@ -456,6 +456,25 @@ export interface CompileDto {
     stats:       StatsDto
 }
 
+// ── 诊断规则管理（config/compiler.toml） ───────────────────
+
+export interface CompilerRuleDto {
+    /** 规则 ID（compiler.toml 的键） */
+    id: string
+
+    /** 中文显示名 */
+    name: string
+
+    /** 默认严重级别（error | warning | hint | info） */
+    defaultSeverity: string
+
+    /** 生效级别；null = 已关闭（全项目不再产出该规则诊断） */
+    severity: string | null
+
+    /** 生效级别是否来自配置覆盖（≠ 默认） */
+    overridden: boolean
+}
+
 export interface ProfileTestRecordDto {
     ok: boolean
 
@@ -1347,6 +1366,16 @@ export const api = {
     // ── 编译 / 导出 ───────────────────────────────────────
     compileProject(root: string) {
         return call<CompileDto>('compile_project', { root })
+    },
+
+    /** 诊断规则管理：全部可配规则的真实生效状态（读） */
+    compilerRules(root: string) {
+        return call<CompilerRuleDto[]>('compiler_rules', { root })
+    },
+
+    /** 诊断规则管理：关闭/恢复一条规则；返回落盘后的最新规则列表 */
+    setCompilerRule(root: string, ruleId: string, enabled: boolean) {
+        return call<CompilerRuleDto[]>('set_compiler_rule', { root, ruleId, enabled })
     },
     exportMarkdown(
         root: string,

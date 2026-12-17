@@ -1233,10 +1233,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     async function runCompile(): Promise<void> {
         if (!root.value) return
+        const rootAtCall = root.value
         try {
-            compileResult.value = await api.compileProject(root.value)
+            const result = await api.compileProject(rootAtCall)
+            // 旧项目响应不能污染新项目（编译在途切了项目就整组丢弃）
+            if (root.value !== rootAtCall) return
+            compileResult.value = result
         }
         catch(err) {
+            if (root.value !== rootAtCall) return
             ElMessage.error((err as Error).message)
         }
     }

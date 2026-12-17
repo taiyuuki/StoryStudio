@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useWorkspaceStore } from '@/stores/workspace'
+import CompilerRulesPanel from './CompilerRulesPanel.vue'
 
 const store = useWorkspaceStore()
 
 type Sev = 'all' | 'error' | 'warning'
 const filter = ref<Sev>('all')
+
+// 项目级规则管理入口（按需展开；展开即拉取当前生效状态）
+const rulesOpen = ref(false)
 
 const result = computed(() => store.compileResult)
 const visible = computed(() => {
@@ -58,15 +62,28 @@ function locText(entity: string | null, fragment: string | null): string {
           警告 <span class="num">{{ store.warningCount }}</span>
         </button>
       </div>
-      <button
-        class="ink-btn ink-btn--sm"
-        :disabled="store.loading"
-        @click="store.runCompile()"
-      >
-        <i class="fa-solid fa-rotate" />
-        重查
-      </button>
+      <div class="dp-tools">
+        <button
+          class="ink-btn ink-btn--sm"
+          :class="{ 'is-on': rulesOpen }"
+          @click="rulesOpen = !rulesOpen"
+        >
+          <i class="fa-solid fa-sliders" />
+          规则
+        </button>
+        <button
+          class="ink-btn ink-btn--sm"
+          :disabled="store.loading"
+          @click="store.runCompile()"
+        >
+          <i class="fa-solid fa-rotate" />
+          重查
+        </button>
+      </div>
     </div>
+
+    <!-- 项目级规则管理（独立组件，按需挂载） -->
+    <CompilerRulesPanel v-if="rulesOpen" />
 
     <!-- 解析失败 -->
     <div
@@ -152,6 +169,16 @@ function locText(entity: string | null, fragment: string | null): string {
   padding: 3px;
   border-radius: 8px;
   background: var(--surface-2);
+}
+
+.dp-tools {
+  display: flex;
+  gap: 6px;
+
+  .ink-btn.is-on {
+    color: var(--ink-accent);
+    border-color: color-mix(in srgb, var(--ink-accent) 40%, transparent);
+  }
 }
 
 .dp-filter {
