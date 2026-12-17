@@ -565,4 +565,59 @@ pov = "c_other_missing"
             Err(StudioError::NotFound(_))
         ));
     }
+
+    /// 与规则开关共存：关→开规则不丢例外，格式保持；增量与全量一致；无目标不可忽略
+    #[test]
+    fn coexists_with_rule_toggle_preserves_format_and_is_path_independent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        two_orphan_pov_scenes(dir);
+        std::fs::write(
+            dir.join("config/compiler.toml"),
+            "# 作者注释\n[plugins.weather_consistency]\nenabled = true\n\n[severity_overrides]\n# 回忆场景先降级\norphan_reference = \"warning\"\n\n[unknown_future_table]\nk = \"v\"\n",
+        )
+        .unwrap();
+
+        let result = crate::compile_project(dir).unwrap();
+        let d = first_orphan_pov(&result, "sc_01_01");
+        ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(d, "回忆场景")).unwrap();
+
+        let after = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
+        for keep in [
+            "# 作者注释",
+            "[plugins.weather_consistency]",
+            "# 回忆场景先降级",
+            "[unknown_future_table]",
+            "[[ignored_diagnostics]]",
+            "reason = \"回忆场景\"",
+        ] {
+            assert!(after.contains(keep), "应保留 {keep:?}: {after}");
+        }
+
+        // 规则开关关→开：例外仍在且仍生效（两者分开存放）
+        crate::compiler_config::set_rule_enabled(dir, "orphan_reference", false).unwrap();
+        assert_eq!(crate::compile_project(dir).unwrap().ignored_count, 0);
+        crate::compiler_config::set_rule_enabled(dir, "orphan_reference", true).unwrap();
+        let result = crate::compile_project(dir).unwrap();
+        assert_eq!(result.ignored_count, 1, "规则重开后例外应继续生效");
+        assert_eq!(list_ignores(dir).unwrap().entries.len(), 1);
+        let after = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
+        assert!(after.contains("# 作者注释") && after.contains("[unknown_future_table]"), "{after}");
+
+        // 增量与全量路径结果一致
+        let full = crate::compile_project_full(dir).unwrap();
+        assert_eq!(full.ignored_count, result.ignored_count);
+        assert_eq!(full.diagnostics.len(), result.diagnostics.len());
+
+        // 无具体目标的诊断不可忽略
+        let floating = Diagnostic::new(
+            story_compiler::DiagnosticSource::Parser,
+            Severity::Warning,
+            "x",
+            "m",
+            story_compiler::SourceLocation::none(),
+        );
+        assert!(ignorable_reason(&floating).unwrap().contains("具体目标"));
+        assert!(ignorable_reason(d).is_none());
+    }
 }
