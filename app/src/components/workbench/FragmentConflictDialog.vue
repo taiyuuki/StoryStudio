@@ -10,14 +10,16 @@ import { useWorkspaceStore } from '@/stores/workspace'
 // 看到的磁盘版本再次核对——变了就带着合并稿重回这里。
 const store = useWorkspaceStore()
 
-const open = ref(false)
 const busy = ref(false)
 const notice = ref('')
+let dialog = 0
 
+// 同路径重开可能复用草稿，关窗即让原来的确认失效。
 watch(() => store.conflictTarget, d => {
-    open.value = !!d
+    dialog++
+    busy.value = false
     if (d) notice.value = ''
-})
+}, { flush: 'sync' })
 
 function close() {
 
@@ -28,20 +30,23 @@ function close() {
 async function decide(choice: ConflictChoice, text: string, seen: string | null) {
     const d = store.conflictTarget
     if (!d || busy.value) return
-    const accepted = choice === 'take_disk'
-        && d.disk === null
-        && await ElMessageBox.confirm(
+    const request = dialog
+    if (choice === 'take_disk' && d.disk === null) {
+        const local = d.local
+        const accepted = await ElMessageBox.confirm(
             '接受后这个片段会从场景里移除。本地草稿先存进版本历史，之后可在版本历史里找回。接受删除吗？',
             '接受删除',
             { type: 'warning', confirmButtonText: '接受删除', cancelButtonText: '再想想' },
         ).then(() => true, () => false)
-    if (choice === 'take_disk' && d.disk === null && !accepted) return
+        if (!accepted || d.local !== local) return
+    }
+    if (request !== dialog || store.draftFor(d.fragmentId) !== d) return
 
     busy.value = true
     try {
         const result = await store.resolveConflict(d.fragmentId, choice, text, seen)
-        if (result === 'resolved') open.value = false
-        else if (result === 'conflict') {
+        if (request !== dialog || result === 'resolved') return
+        if (result === 'conflict') {
             notice.value = '磁盘正文在你决定期间又变了，下面已换成最新版本。你的合并稿保留为本地草稿，请重新决定。'
         }
         else {
@@ -49,14 +54,14 @@ async function decide(choice: ConflictChoice, text: string, seen: string | null)
         }
     }
     finally {
-        busy.value = false
+        if (request === dialog) busy.value = false
     }
 }
 </script>
 
 <template>
   <ElDialog
-    v-model="open"
+    :model-value="!!store.conflictTarget"
     title="解决保存冲突"
     width="760px"
     align-center
@@ -65,7 +70,7 @@ async function decide(choice: ConflictChoice, text: string, seen: string | null)
     :close-on-press-escape="!busy"
     :show-close="!busy"
     class="conflict-dialog"
-    @closed="close"
+    :before-close="close"
   >
     <FragmentConflictPanel
       v-if="store.conflictTarget"
@@ -73,7 +78,7 @@ async function decide(choice: ConflictChoice, text: string, seen: string | null)
       :notice="notice"
       :busy="busy"
       @decide="decide"
-      @cancel="open = false"
+      @cancel="close"
     />
   </ElDialog>
 </template>

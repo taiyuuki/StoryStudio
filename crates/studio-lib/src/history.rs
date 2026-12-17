@@ -101,23 +101,41 @@ pub fn read_version(
     timestamp: u64,
 ) -> Result<String, StudioError> {
     let dir = fragment_history_dir(paths, fragment_id)?;
-    // 先试精确文件名，再按 `<ts>-N` 前缀找同毫秒冲突版本
+    // 先试精确文件名，再按 `<ts>-N` 前缀找同毫秒冲突版本。
+    // 单个条目读不出（例如被外部建成了目录）不整体失败：换下一个候选；
+    // 全都读不出才把错误交给调用方。
     let exact = dir.join(format!("{timestamp}.md"));
+    let mut first_err = None;
     if exact.exists() {
-        return std::fs::read_to_string(&exact).map_err(StudioError::from);
+        match std::fs::read_to_string(&exact) {
+            Ok(content) => return Ok(content),
+            Err(e) => first_err = Some(e),
+        }
     }
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
+            let path = entry.path();
+            if path == exact {
+                continue;
+            }
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if parse_version_ts(&name) == Some(timestamp) {
-                return std::fs::read_to_string(entry.path()).map_err(StudioError::from);
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => return Ok(content),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
             }
         }
     }
-    Err(StudioError::NotFound(format!(
-        "片段 '{fragment_id}' 的版本 {timestamp} 不存在"
-    )))
+    match first_err {
+        Some(e) => Err(StudioError::from(e)),
+        None => Err(StudioError::NotFound(format!(
+            "片段 '{fragment_id}' 的版本 {timestamp} 不存在"
+        ))),
+    }
 }
 
 /// 恢复结果：正文 + 结构挂回情况（供回执向用户说明）
@@ -341,10 +359,10 @@ pub fn snapshot_content(
             dir.display()
         )));
     }
-    let ts = next_snapshot_ts();
+    let ts = next_snapshot_ts(&dir);
     let target = dir.join(format!("{ts}.md"));
     journal::write_verified(paths.root(), "conflict_snapshot", &target, content)?;
-    prune(paths, &dir);
+    prune(paths, &dir, &target);
     Ok(())
 }
 
@@ -627,7 +645,7 @@ fn write_snapshot(paths: &ProjectPaths, fragment_id: &str, content: &str) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let ts = next_snapshot_ts();
+    let ts = next_snapshot_ts(&dir);
     let mut target = dir.join(format!("{ts}.md"));
     let mut n = 1u32;
     while target.exists() {
@@ -646,22 +664,42 @@ fn write_snapshot(paths: &ProjectPaths, fragment_id: &str, content: &str) {
             None,
         );
     }
-    prune(paths, &dir);
+    prune(paths, &dir, &target);
 }
 
-/// 分配单调递增的快照时间戳。
+/// 分配单调递增的快照时间戳，且严格大于目录中已有快照的时间戳。
 ///
 /// 连续两次快照可能落在同一毫秒内：文件名靠 `-2` 后缀区分，但解析回的
 /// 时间戳会相同，导致「按时间戳恢复」无法区分这两版。这里保证进程内
 /// 每次快照的毫秒时间戳严格递增（撞上一次就 +1），版本身份唯一。
-fn next_snapshot_ts() -> u64 {
+/// 已有快照来自快时钟机器时（全部晚于本机时间），新快照也会排在其后，
+/// 不会被 [`prune`] 当成最旧的一版。
+fn next_snapshot_ts(dir: &std::path::Path) -> u64 {
     static LAST: std::sync::OnceLock<std::sync::Mutex<u64>> = std::sync::OnceLock::new();
     let lock = LAST.get_or_init(|| std::sync::Mutex::new(0u64));
     let mut last = lock.lock().unwrap();
-    let now = journal::now_ms();
+    // 严格大于目录中任何已有快照：snapshot_content 直接写 `<ts>.md`，不查重名，
+    // 与已有时间戳相等会覆盖别人的快照
+    let floor = max_snapshot_ts(dir).saturating_add(1);
+    let now = journal::now_ms().max(floor);
     let ts = if now > *last { now } else { *last + 1 };
     *last = ts;
     ts
+}
+
+/// 目录中已有快照的最大时间戳（无目录 / 无快照 → 0）。
+///
+/// 项目可能从时钟更快的机器复制而来，已有快照全部"来自未来"；新快照若只按
+/// 本机时钟分配，会排在它们之前而被 [`prune`] 当成最旧的一版立即删掉。
+fn max_snapshot_ts(dir: &std::path::Path) -> u64 {
+    let entries = std::fs::read_dir(dir).ok();
+    entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| parse_version_ts(&e.file_name().to_string_lossy()))
+        .max()
+        .unwrap_or(0)
 }
 
 /// 目录中最新的快照（时间戳, 路径）
@@ -679,8 +717,11 @@ fn latest_snapshot(dir: &PathBuf) -> Option<(u64, PathBuf)> {
     latest
 }
 
-/// 只保留最近 [`KEEP_VERSIONS`] 版
-fn prune(paths: &ProjectPaths, dir: &PathBuf) {
+/// 只保留最近 [`KEEP_VERSIONS`] 版。
+///
+/// `protect` 是刚写入的快照：无论时间戳排序如何都不修剪——调用方可能
+/// 已凭成功回执清掉本地稿，这份留档必须留下来。
+fn prune(paths: &ProjectPaths, dir: &PathBuf, protect: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -693,6 +734,9 @@ fn prune(paths: &ProjectPaths, dir: &PathBuf) {
     }
     snaps.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts)); // 新 → 旧
     for (_, path) in snaps.iter().skip(KEEP_VERSIONS) {
+        if path == protect {
+            continue;
+        }
         let bytes = std::fs::metadata(path)
             .map(|m| m.len() as usize)
             .unwrap_or(0);

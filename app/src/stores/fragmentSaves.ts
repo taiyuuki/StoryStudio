@@ -282,17 +282,23 @@ export function useFragmentSaves(
         choice: ConflictChoice,
         text: string,
         seen: string | null,
+        valid: () => boolean,
     ): Promise<ResolveResult> {
         const d = draftFor(id)
-        if (!d || d.state !== 'conflict') return 'failed'
+        if (!d || d.state !== 'conflict' || !valid()) return 'failed'
         if (choice === 'merge') {
             d.originalLocal ??= d.local
             d.local = text
             persist(d.root)
         }
+        const local = d.local
+        const currentDraft = () => valid() && draftFor(id) === d && d.local === local
         if (seen !== d.disk) return 'conflict'
         try {
             const result = await api.resolveFragmentConflict(d.root, id, d.sceneId, choice, text, seen, d.originalLocal)
+
+            // IPC 已作出的决定仍如实返回，过期回执不能清理或暂停新会话的草稿。
+            if (!currentDraft()) return result.status
             revision++
             if (result.status === 'conflict') {
                 pause(d, result.disk)
@@ -304,7 +310,6 @@ export function useFragmentSaves(
             cancelTimer(d)
             drafts.delete(key(d.root, id))
             persist(d.root)
-            if (root.value !== d.root) return 'resolved'
             if (result.body === null) {
                 if (scene.value?.id === d.sceneId) {
                     scene.value.fragments = scene.value.fragments.filter(f => f.id !== id)
@@ -326,7 +331,7 @@ export function useFragmentSaves(
             return 'resolved'
         }
         catch(err) {
-            ElMessage.error((err as Error).message)
+            if (currentDraft()) ElMessage.error((err as Error).message)
 
             return 'failed'
         }
