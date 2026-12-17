@@ -9,6 +9,7 @@ import type {
     ChapterDto,
     CompileDto,
     ConflictChoice,
+    DeletedFragmentDto,
     DiagDto,
     EntityDto,
     EntityKind,
