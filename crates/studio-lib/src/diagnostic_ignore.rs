@@ -170,7 +170,9 @@ fn read_or_none(path: &Path) -> Result<Option<String>, StudioError> {
 
 /// 编译侧只读：忽略列表（损坏文件静默退回空，不阻断编译——与规则配置同口径）
 pub(crate) fn load_ignores_for_compile(paths: &ProjectPaths) -> Vec<IgnoredDiagnostic> {
-    load_file(paths).map(|f| f.ignored_diagnostics).unwrap_or_default()
+    load_file(paths)
+        .map(|f| f.ignored_diagnostics)
+        .unwrap_or_default()
 }
 
 /// 把忽略应用到诊断集合上，返回吞掉的条数。Error 永不吞；缺目标/原因的
@@ -283,7 +285,12 @@ fn status_list(ignores: Vec<IgnoredDiagnostic>, diagnostics: &Diagnostics) -> Ig
                 suppressed_count += 1;
             }
             let id = entry_id(&entry);
-            IgnoreEntryStatus { id, entry, active, state }
+            IgnoreEntryStatus {
+                id,
+                entry,
+                active,
+                state,
+            }
         })
         .collect();
     IgnoreList {
@@ -337,10 +344,7 @@ pub fn ignore_diagnostic(dir: &Path, req: &IgnoreRequest) -> Result<IgnoreList, 
 }
 
 /// 未应用忽略的当前诊断集合里找匹配项
-fn find_current(
-    dir: &Path,
-    entry: &IgnoredDiagnostic,
-) -> Result<Option<Diagnostic>, StudioError> {
+fn find_current(dir: &Path, entry: &IgnoredDiagnostic) -> Result<Option<Diagnostic>, StudioError> {
     let result = crate::compile::compile_project_full_unfiltered(dir)?;
     Ok(result
         .diagnostics
@@ -421,9 +425,7 @@ fn append_ignore(paths: &ProjectPaths, entry: &IgnoredDiagnostic) -> Result<(), 
     let table = entry_table(entry);
     match doc.entry(TABLE).or_insert(toml_edit::Item::None) {
         toml_edit::Item::ArrayOfTables(arr) => arr.push(table),
-        toml_edit::Item::Value(toml_edit::Value::Array(arr)) => {
-            arr.push(table.into_inline_table())
-        }
+        toml_edit::Item::Value(toml_edit::Value::Array(arr)) => arr.push(table.into_inline_table()),
         other => {
             let mut arr = toml_edit::ArrayOfTables::new();
             arr.push(table);
@@ -472,9 +474,9 @@ fn remove_ignore(paths: &ProjectPaths, pos: usize) -> Result<(), StudioError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::StudioError;
     use story_compiler::{Diagnostic, Severity};
     use story_project_format::init::init_project;
-    use crate::error::StudioError;
 
     /// 两个场景各自引用了不存在的 POV 角色：同码（orphan_pov_target）、不同目标
     fn two_orphan_pov_scenes(dir: &Path) {
@@ -585,7 +587,10 @@ pov = "c_other_missing"
         assert!(err.to_string().contains("Error"), "{err}");
 
         let toml = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
-        assert!(!toml.contains("ignored_diagnostics"), "拒绝的请求不得落盘: {toml}");
+        assert!(
+            !toml.contains("ignored_diagnostics"),
+            "拒绝的请求不得落盘: {toml}"
+        );
     }
 
     /// 重开仍生效、升级为 Error 不再吞、撤销（恢复）后问题回来
@@ -609,7 +614,10 @@ pov = "c_other_missing"
         let reopened = list_ignores(dir).unwrap();
         assert_eq!(reopened.entries.len(), 1);
         assert!(reopened.entries[0].active);
-        assert_eq!(reopened.entries[0].id, list.entries[0].id, "id 由内容派生，重算恒等");
+        assert_eq!(
+            reopened.entries[0].id, list.entries[0].id,
+            "id 由内容派生，重算恒等"
+        );
         let after = crate::compile_project_full(dir).unwrap();
         assert_eq!(after.ignored_count, 1);
         assert_eq!(
@@ -626,7 +634,10 @@ pov = "c_other_missing"
             dir.join("config/compiler.toml"),
             std::fs::read_to_string(dir.join("config/compiler.toml"))
                 .unwrap()
-                .replace("orphan_reference = \"warning\"", "orphan_reference = \"error\""),
+                .replace(
+                    "orphan_reference = \"warning\"",
+                    "orphan_reference = \"error\"",
+                ),
         )
         .unwrap();
         let escalated = crate::compile_project(dir).unwrap();
@@ -640,7 +651,10 @@ pov = "c_other_missing"
             2,
             "升级为 Error 的诊断不能被吞掉"
         );
-        assert!(!escalated.diagnostics.iter().any(|d| scene_of(d) == "sc_01_01" && d.severity != Severity::Error));
+        assert!(!escalated
+            .diagnostics
+            .iter()
+            .any(|d| scene_of(d) == "sc_01_01" && d.severity != Severity::Error));
 
         // 撤销：问题回来，列表清空
         let restored = restore_ignore(dir, &list.entries[0].id).unwrap();
@@ -703,7 +717,10 @@ pov = "c_other_missing"
         assert_eq!(result.ignored_count, 1, "规则重开后例外应继续生效");
         assert_eq!(list_ignores(dir).unwrap().entries.len(), 1);
         let after = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
-        assert!(after.contains("# 作者注释") && after.contains("[unknown_future_table]"), "{after}");
+        assert!(
+            after.contains("# 作者注释") && after.contains("[unknown_future_table]"),
+            "{after}"
+        );
 
         // 增量与全量路径结果一致
         let full = crate::compile_project_full(dir).unwrap();
@@ -754,7 +771,10 @@ pov = "c_other_missing"
             restore_ignore(dir, &entry_id(&d_entry(d))),
             Err(StudioError::Config(_))
         ));
-        assert_eq!(std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap(), broken);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap(),
+            broken
+        );
     }
 
     fn d_entry(d: &Diagnostic) -> story_project_format::IgnoredDiagnostic {

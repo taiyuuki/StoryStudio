@@ -875,7 +875,11 @@ pub fn compiler_rules(root: String) -> R<Vec<lib::compiler_config::RuleStatus>> 
 /// 诊断规则管理：关闭/恢复一条规则（写闸内读改写 + 原子落盘，失败返回
 /// 中文错误给前端）。返回落盘后的最新规则列表。
 #[tauri::command]
-pub fn set_compiler_rule(root: String, rule_id: String, enabled: bool) -> R<Vec<lib::compiler_config::RuleStatus>> {
+pub fn set_compiler_rule(
+    root: String,
+    rule_id: String,
+    enabled: bool,
+) -> R<Vec<lib::compiler_config::RuleStatus>> {
     let _gate = write_gate(&root);
     lib::compiler_config::set_rule_enabled(Path::new(&root), &rule_id, enabled).map_err(e)?;
     lib::compiler_config::list_rules(Path::new(&root)).map_err(e)
@@ -2413,10 +2417,7 @@ mod fragment_save {
             None,
         )
         .unwrap();
-        assert_eq!(
-            serde_json::to_value(&reply).unwrap()["status"],
-            "resolved"
-        );
+        assert_eq!(serde_json::to_value(&reply).unwrap()["status"], "resolved");
         let after = get_scene(root.clone(), scene).unwrap();
         assert_eq!(after.fragments[0].text, "B\n");
         // 本地与磁盘两稿都可恢复，同毫秒也不互相覆盖
@@ -2445,9 +2446,16 @@ mod fragment_save {
             panic!()
         };
         assert_eq!(body.as_deref(), Some("外部\n"));
-        assert_eq!(std::fs::read_to_string(p.file_for_id(&id).unwrap()).unwrap(), before);
+        assert_eq!(
+            std::fs::read_to_string(p.file_for_id(&id).unwrap()).unwrap(),
+            before
+        );
         assert_eq!(bodies(&p, &id), vec!["", "外部\n"], "本地稿留底");
-        assert_eq!(lib::stats::summary(p.root(), 7).today.manual, 1, "只有建段时的记账");
+        assert_eq!(
+            lib::stats::summary(p.root(), 7).today.manual,
+            1,
+            "只有建段时的记账"
+        );
     }
 
     #[test]
@@ -2465,9 +2473,21 @@ mod fragment_save {
             None,
         )
         .unwrap();
-        assert!(matches!(reply, mutations::FragmentResolve::Conflict { disk } if disk == Some("D\n".into())));
-        assert_eq!(story_project_format::FragmentFile::parse(&std::fs::read_to_string(p.file_for_id(&id).unwrap()).unwrap()).unwrap().text, "D\n");
-        assert!(lib::history::list_versions(&p, &id).unwrap().is_empty(), "未决策不留底");
+        assert!(
+            matches!(reply, mutations::FragmentResolve::Conflict { disk } if disk == Some("D\n".into()))
+        );
+        assert_eq!(
+            story_project_format::FragmentFile::parse(
+                &std::fs::read_to_string(p.file_for_id(&id).unwrap()).unwrap()
+            )
+            .unwrap()
+            .text,
+            "D\n"
+        );
+        assert!(
+            lib::history::list_versions(&p, &id).unwrap().is_empty(),
+            "未决策不留底"
+        );
     }
 
     #[test]
@@ -2490,7 +2510,10 @@ mod fragment_save {
             panic!()
         };
         assert_eq!(body, "我的稿\n");
-        assert_eq!(get_scene(root.clone(), scene.clone()).unwrap().fragments[0].text, "我的稿\n");
+        assert_eq!(
+            get_scene(root.clone(), scene.clone()).unwrap().fragments[0].text,
+            "我的稿\n"
+        );
 
         // 再次被删，接受删除：不重建孤儿，本地稿在历史里
         std::fs::remove_file(&frag).unwrap();
@@ -2504,7 +2527,10 @@ mod fragment_save {
             None,
         )
         .unwrap();
-        assert!(matches!(reply, mutations::FragmentResolve::Resolved { body: None }));
+        assert!(matches!(
+            reply,
+            mutations::FragmentResolve::Resolved { body: None }
+        ));
         assert!(!frag.exists());
         assert!(get_scene(root.clone(), scene).unwrap().fragments.is_empty());
         assert!(bodies(&p, &id).contains(&"我的稿\n".to_string()));

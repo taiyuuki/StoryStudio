@@ -185,7 +185,10 @@ fn escalated_entry_is_listed_as_paused_not_active_and_still_restorable() {
         dir.join("config/compiler.toml"),
         std::fs::read_to_string(dir.join("config/compiler.toml"))
             .unwrap()
-            .replace("orphan_reference = \"warning\"", "orphan_reference = \"error\""),
+            .replace(
+                "orphan_reference = \"warning\"",
+                "orphan_reference = \"error\"",
+            ),
     )
     .unwrap();
     let escalated = compile_project(dir).unwrap();
@@ -279,12 +282,18 @@ fn inline_array_form_is_edited_in_place() {
     let list = ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(&d, "开场")).unwrap();
     assert_eq!(list.entries.len(), 2);
     let added = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
-    assert!(added.contains("reviewer = \"甲\"") && added.contains("reason = \"回忆场景\""), "{added}");
+    assert!(
+        added.contains("reviewer = \"甲\"") && added.contains("reason = \"回忆场景\""),
+        "{added}"
+    );
 
     let id = list.entries[1].id.clone();
     assert_eq!(restore_ignore(dir, &id).unwrap().entries.len(), 1);
     let after = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
-    assert!(after.contains("reviewer = \"甲\""), "撤销不得改写既有条目: {after}");
+    assert!(
+        after.contains("reviewer = \"甲\""),
+        "撤销不得改写既有条目: {after}"
+    );
     assert!(!after.contains("sc_01_01"), "{after}");
     assert_eq!(compile_project(dir).unwrap().ignored_count, 1);
 }

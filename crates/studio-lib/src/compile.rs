@@ -78,7 +78,11 @@ fn compile_impl(dir: &Path, force_full: bool) -> Result<CompileResult, StudioErr
 }
 
 /// `apply_ignore` = false 时返回未应用单条忽略的集合（校验忽略请求用）
-fn compile_with(dir: &Path, force_full: bool, apply_ignore: bool) -> Result<CompileResult, StudioError> {
+fn compile_with(
+    dir: &Path,
+    force_full: bool,
+    apply_ignore: bool,
+) -> Result<CompileResult, StudioError> {
     let paths = ProjectPaths::new(dir);
 
     // 1. 解析
@@ -175,8 +179,10 @@ pub(crate) fn load_compiler_config(paths: &ProjectPaths) -> CompilerConfig {
     let Ok(content) = std::fs::read_to_string(&path) else {
         return CompilerConfig::default();
     };
-    let Ok(file) = story_project_format::CompilerConfigFile::from_toml_str(&content)
-        .or_else(|_| story_project_format::CompilerConfigFile::rule_sections_from_toml_str(&content))
+    let Ok(file) =
+        story_project_format::CompilerConfigFile::from_toml_str(&content).or_else(|_| {
+            story_project_format::CompilerConfigFile::rule_sections_from_toml_str(&content)
+        })
     else {
         return CompilerConfig::default();
     };
@@ -209,7 +215,8 @@ fn apply_orchestration_severity(
         return;
     };
     for d in &mut diagnostics.0 {
-        if matches!(&d.source, DiagnosticSource::Compiler { rule_id: rid } if rid.as_str() == rule_id) {
+        if matches!(&d.source, DiagnosticSource::Compiler { rule_id: rid } if rid.as_str() == rule_id)
+        {
             d.severity = *effective;
         }
     }

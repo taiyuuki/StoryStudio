@@ -507,7 +507,10 @@ fn cmd_compile(dir: &str, force_full: bool) -> Result<(), StudioError> {
     }
     println!("  诊断:     {} 条", result.diagnostics.len());
     if result.ignored_count > 0 {
-        println!("  已忽略:   {} 条（config/compiler.toml 的单条例外，仅非 Error）", result.ignored_count);
+        println!(
+            "  已忽略:   {} 条（config/compiler.toml 的单条例外，仅非 Error）",
+            result.ignored_count
+        );
     }
     println!();
 
