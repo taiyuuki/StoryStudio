@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { useDiagReveal } from '@/composables/useDiagReveal'
 import { useWorkspaceStore } from '@/stores/workspace'
-import type { DiagDto } from '@/api/backend'
+import type { DiagDto, IgnoreEntryState, IgnoredDiagnosticDto } from '@/api/backend'
 import CompilerRulesPanel from './CompilerRulesPanel.vue'
 
 const store = useWorkspaceStore()
@@ -33,6 +33,30 @@ const sevMeta: Record<string, { label: string; cls: string; icon: string }> = {
 }
 
 const stats = computed(() => result.value?.stats)
+
+/** 后端未给出细分状态时按 active 回退（生效中 / 问题已消失） */
+function stateOf(e: IgnoredDiagnosticDto): IgnoreEntryState {
+    return e.state ?? (e.active ? 'active' : 'missing')
+}
+
+/** 例外状态徽标：与后端列表状态同口径（生效 = 当前真的吞着一条诊断） */
+function stateLabel(state: IgnoreEntryState): string {
+    switch (state) {
+        case 'escalated': return '已升为 Error，暂停生效'
+        case 'invalid': return '无效：缺具体目标或原因'
+        case 'missing': return '问题已消失'
+        default: return '生效中'
+    }
+}
+
+function stateHint(state: IgnoreEntryState): string {
+    switch (state) {
+        case 'escalated': return '问题仍在，但级别已升为 Error：记录保留供审计，诊断照常报出；降回原级别后自动恢复生效'
+        case 'invalid': return '手写配置缺少具体目标或原因，这条例外从不生效；可点「恢复」移除'
+        case 'missing': return '对应的问题已不存在，记录保留供审计'
+        default: return ''
+    }
+}
 
 /** 条目是否带有可定位目标（正文段落 / 实体档案） */
 function hasTarget(entity: string | null, fragment: string | null): boolean {
@@ -238,8 +262,9 @@ function fmtTime(ms: number): string {
           <div class="ig-meta">
             <span
               class="ig-badge"
-              :class="{ 'is-gone': !e.active }"
-            >{{ e.active ? '生效中' : '问题已消失' }}</span>
+              :class="{ 'is-gone': !e.active, 'is-paused': stateOf(e) === 'escalated' }"
+              :title="stateHint(stateOf(e))"
+            >{{ stateLabel(stateOf(e)) }}</span>
             <span class="ig-reason">原因：{{ e.reason }}</span>
             <span class="ig-time">{{ fmtTime(e.ignoredAt) }}</span>
           </div>
@@ -576,6 +601,11 @@ function fmtTime(ms: number): string {
   &.is-gone {
     background: var(--surface-2);
     color: var(--ink-disabled);
+  }
+
+  &.is-paused {
+    background: color-mix(in srgb, var(--state-error) 10%, transparent);
+    color: var(--state-error);
   }
 }
 

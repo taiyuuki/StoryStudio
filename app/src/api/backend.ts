@@ -511,9 +511,15 @@ export interface IgnoredDiagnosticDto {
     /** 忽略时间（Unix 毫秒） */
     ignoredAt: number
 
-    /** 问题仍在（当前正吞着一条诊断） */
+    /** 问题仍在（当前正吞着一条诊断）；等于 state === 'active' */
     active: boolean
+
+    /** 当前状态（与编译的实际过滤同口径）；缺省时按 active 回退 */
+    state?: IgnoreEntryState
 }
+
+/** 一条例外的状态：生效中 / 已升为 Error 暂停（记录保留）/ 问题已消失 / 手写缺目标或原因从不生效 */
+export type IgnoreEntryState = 'active' | 'escalated' | 'invalid' | 'missing'
 
 export interface IgnoreListDto {
     entries:        IgnoredDiagnosticDto[]

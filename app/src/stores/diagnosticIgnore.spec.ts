@@ -39,6 +39,7 @@ function ignored(over: Record<string, unknown> = {}) {
         reason: '长线伏笔，末卷统一回收',
         ignoredAt: 1700000000000,
         active: true,
+        state:     'active',
         ...over,
     }
 }
