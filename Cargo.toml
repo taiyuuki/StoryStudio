@@ -25,6 +25,7 @@ authors = ["Taiyuuki"]
 serde = { version = "1.0.229", features = ["derive"] }
 serde_yaml = "0.9"
 toml = "0.8"
+toml_edit = "0.20.2"
 
 # 中文 → 拼音（项目目录名 slug 化，RFC-0003）
 pinyin = "0.11"

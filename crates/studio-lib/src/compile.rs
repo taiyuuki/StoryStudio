@@ -138,7 +138,7 @@ fn parse_full(dir: &Path) -> Result<ParseOutput, StudioError> {
 /// 值为 "off" 时禁用整条规则，其余按 Severity 解析。非法值静默忽略——
 /// 配置是作者手改的文件，写错不该阻断编译。文件不存在/解析失败 → 默认配置
 /// （全部内置规则按默认级别）。
-fn load_compiler_config(paths: &ProjectPaths) -> CompilerConfig {
+pub(crate) fn load_compiler_config(paths: &ProjectPaths) -> CompilerConfig {
     let path = paths.config_dir().join("compiler.toml");
     let Ok(content) = std::fs::read_to_string(&path) else {
         return CompilerConfig::default();

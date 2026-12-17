@@ -13,6 +13,7 @@ pub mod ai_check;
 pub mod ai_ledger;
 pub mod book_studio;
 pub mod compile;
+pub mod compiler_config;
 pub mod error;
 pub mod export;
 pub mod fragment;
