@@ -78,6 +78,32 @@ impl CompilerConfigFile {
     pub fn to_toml_string(&self) -> Result<String, toml::ser::Error> {
         toml::to_string_pretty(self)
     }
+
+    /// 只读规则相关部分（`rules` / `plugins` / `severity_overrides`），例外表
+    /// 一律视为空。
+    ///
+    /// 例外表 `ignored_diagnostics` 类型错误时整个文档的严格反序列化会失败
+    /// （新增的 Vec 字段不该拖垮可读的规则覆盖——编译用它保留作者写下的
+    /// 级别，避免悄悄发布降级结果）。例外表自身的读写仍走严格口径
+    /// [`Self::from_toml_str`]：损坏即 Err，不覆盖。
+    pub fn rule_sections_from_toml_str(s: &str) -> Result<Self, toml::de::Error> {
+        #[derive(Deserialize)]
+        struct RuleSections {
+            #[serde(default)]
+            rules: BTreeMap<String, String>,
+            #[serde(default)]
+            plugins: BTreeMap<String, PluginRuleConfig>,
+            #[serde(default)]
+            severity_overrides: BTreeMap<String, String>,
+        }
+        let sections: RuleSections = toml::from_str(s)?;
+        Ok(Self {
+            rules: sections.rules,
+            plugins: sections.plugins,
+            severity_overrides: sections.severity_overrides,
+            ignored_diagnostics: Vec::new(),
+        })
+    }
 }
 
 #[cfg(test)]

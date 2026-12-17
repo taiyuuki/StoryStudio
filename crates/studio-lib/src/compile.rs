@@ -165,12 +165,19 @@ fn parse_full(dir: &Path) -> Result<ParseOutput, StudioError> {
 /// `[severity_overrides] x = "error"` 的实际语义是关闭，规则面板同样显示关闭）。
 /// 其余按 Severity 解析；非法值静默忽略——配置是作者手改的文件，写错不该
 /// 阻断编译。文件不存在/解析失败 → 默认配置（全部内置规则按默认级别）。
+///
+/// 例外表 `[[ignored_diagnostics]]` 类型错误时严格反序列化会整体失败；这里
+/// 退一步只读规则部分（`rule_sections_from_toml_str`），不让坏例外表把作者
+/// 写下的 Error 覆盖悄悄降回默认级别。例外表的读写另有严格口径（损坏即
+/// Err、不覆盖），与这里无关。
 pub(crate) fn load_compiler_config(paths: &ProjectPaths) -> CompilerConfig {
     let path = paths.config_dir().join("compiler.toml");
     let Ok(content) = std::fs::read_to_string(&path) else {
         return CompilerConfig::default();
     };
-    let Ok(file) = story_project_format::CompilerConfigFile::from_toml_str(&content) else {
+    let Ok(file) = story_project_format::CompilerConfigFile::from_toml_str(&content)
+        .or_else(|_| story_project_format::CompilerConfigFile::rule_sections_from_toml_str(&content))
+    else {
         return CompilerConfig::default();
     };
     let mut config = CompilerConfig::default();
