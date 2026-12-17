@@ -40,9 +40,11 @@ function hasTarget(entity: string | null, fragment: string | null): boolean {
 }
 
 /** 忽略这一条（RFC-0005 §6）：要求填写非空原因；取消不做事。
- *  忽略是独立按钮，不触发定位/跳转；匹配与否全部由后端按稳定键裁定。 */
+ *  忽略是独立按钮，不触发定位/跳转；匹配与否全部由后端按稳定键裁定。
+ *  原因弹窗跨 await：发起时绑定项目，确认时项目已切换则不提交（不写向别的书）。 */
 async function askIgnore(d: DiagDto): Promise<void> {
     if (!d.ignorable || store.ignoringBusy) return
+    const boundRoot = store.root
     let reason: string
     try {
         const { value } = await ElMessageBox.prompt(
@@ -63,7 +65,7 @@ async function askIgnore(d: DiagDto): Promise<void> {
         // 用户取消：什么都不做
         return
     }
-    await store.ignoreDiagnostic(d, reason)
+    await store.ignoreDiagnostic(d, reason, boundRoot)
 }
 
 function fmtTime(ms: number): string {
