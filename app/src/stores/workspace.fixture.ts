@@ -17,6 +17,10 @@ import { useWorkspaceStore } from './workspace'
 export const write = vi.fn()
 export const read = vi.fn()
 export const resolve = vi.fn()
+export const compile = vi.fn()
+export const listIgnores = vi.fn()
+export const ignoreDiag = vi.fn()
+export const restoreDiag = vi.fn()
 export function scene(text: string | null = 'A\n', id = 's') {
     return {
         id,
@@ -53,11 +57,19 @@ beforeEach(() => {
     read.mockReset().mockImplementation(({ sceneId }) => scene('A\n', sceneId))
     write.mockReset().mockResolvedValue({ status: 'saved', text: 'B\n' })
     resolve.mockReset()
+    compile.mockReset().mockResolvedValue({ ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: {} })
+    listIgnores.mockReset().mockResolvedValue({ entries: [], suppressedCount: 0 })
+    ignoreDiag.mockReset()
+    restoreDiag.mockReset()
     bridge.invoke.mockImplementation(async(cmd, args) => {
         if (cmd === 'open_project') return { root: args.root, chapters: [{ scenes: [{ id: 's' }] }] }
         if (cmd === 'get_scene') return read(args)
         if (cmd === 'write_fragment') return write(args)
         if (cmd === 'resolve_fragment_conflict') return resolve(args)
+        if (cmd === 'compile_project') return compile(args)
+        if (cmd === 'list_ignored_diagnostics') return listIgnores(args)
+        if (cmd === 'ignore_diagnostic') return ignoreDiag(args)
+        if (cmd === 'restore_ignored_diagnostic') return restoreDiag(args)
         if (cmd === 'mcp_server_status') return { running: false }
     })
 })

@@ -449,6 +449,19 @@ export interface DiagDto {
     rule:     string | null
     entity:   string | null
     fragment: string | null
+
+    /** 稳定来源："parser" / "compiler:<rule_id>" / "validator:<name>"（单条忽略的键） */
+    source: string
+
+    /** 具体目标（稳定 ID；忽略键的一部分） */
+    structure:  string | null
+    assertion:  string | null
+
+    /** 是否可被单条忽略（非 Error、有具体目标、未修复）；由后端判定，前端不自行推断 */
+    ignorable: boolean
+
+    /** 不可忽略的原因（ignorable = false 时有值） */
+    ignoreBlocker: string | null
 }
 
 export interface StatsDto {
@@ -463,7 +476,71 @@ export interface CompileDto {
     ok:          boolean
     error:       string | null
     diagnostics: DiagDto[]
-    stats:       StatsDto
+
+    /** 被项目级单条忽略吞掉的非 Error 诊断数（RFC-0005 §6） */
+    ignoredCount: number
+    stats:        StatsDto
+}
+
+// ── 单条诊断忽略（RFC-0005 §6；config/compiler.toml 的例外表） ──
+
+/** 一条被忽略的诊断（含当前是否仍在吞着该问题） */
+export interface IgnoredDiagnosticDto {
+    /** 稳定键的内容哈希（restore 用） */
+    id: string
+
+    /** 稳定来源："parser" / "compiler:<rule_id>" / "validator:<name>" */
+    source:   string
+    code:     string
+
+    /** 具体目标（忽略时的键，至少一项非空） */
+    entity:     string | null
+    fragment:   string | null
+    structure:  string | null
+    assertion:  string | null
+
+    /** 忽略时的诊断消息（键的一部分：消息变了视为新问题，不再吞） */
+    evidence: string
+
+    /** 忽略时的级别（Error 永不可忽略；升级为 Error 后不再吞） */
+    severity: string
+
+    /** 作者填写的原因（非空） */
+    reason: string
+
+    /** 忽略时间（Unix 毫秒） */
+    ignoredAt: number
+
+    /** 问题仍在（当前正吞着一条诊断） */
+    active: boolean
+}
+
+export interface IgnoreListDto {
+    entries:        IgnoredDiagnosticDto[]
+
+    /** 当前被吞掉的总条数 */
+    suppressedCount: number
+}
+
+/** ignore_diagnostic 的请求体：完整稳定键 + 当前级别 + 非空原因 */
+export interface IgnoreDiagnosticRequest {
+    source: string
+    code:   string
+
+    /** 具体目标（与忽略时一致，全部可选但须有非 undefined 项） */
+    entity?:     string | null
+    fragment?:   string | null
+    structure?:  string | null
+    assertion?:  string | null
+
+    /** 忽略时的诊断消息 */
+    evidence: string
+
+    /** 调用方看到的级别（须与当前编译结果一致） */
+    severity: string
+
+    /** 作者填写的原因（后端校验非空） */
+    reason: string
 }
 
 // ── 诊断规则管理（config/compiler.toml） ───────────────────
@@ -1398,6 +1475,21 @@ export const api = {
     /** 诊断规则管理：关闭/恢复一条规则；返回落盘后的最新规则列表 */
     setCompilerRule(root: string, ruleId: string, enabled: boolean) {
         return call<CompilerRuleDto[]>('set_compiler_rule', { root, ruleId, enabled })
+    },
+
+    /** 单条诊断忽略：全部例外及当前状态（读；问题消失的条目 active=false） */
+    listIgnoredDiagnostics(root: string) {
+        return call<IgnoreListDto>('list_ignored_diagnostics', { root })
+    },
+
+    /** 单条诊断忽略：按稳定键忽略一条非 Error 诊断（须填非空原因）；成功返回最新列表 */
+    ignoreDiagnostic(root: string, request: IgnoreDiagnosticRequest) {
+        return call<IgnoreListDto>('ignore_diagnostic', { root, request })
+    },
+
+    /** 单条诊断忽略：撤销一条例外；成功返回最新列表 */
+    restoreIgnoredDiagnostic(root: string, id: string) {
+        return call<IgnoreListDto>('restore_ignored_diagnostic', { root, id })
     },
     exportMarkdown(
         root: string,
