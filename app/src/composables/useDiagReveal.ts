@@ -65,6 +65,9 @@ export function useDiagReveal() {
             await store.selectScene(sceneId)
             await nextTick()
         }
+        // 就在当前场景：更早的在途切换（含连点前一次定位发起的）不得随后落地，
+        // 否则高亮留在本场景、编辑器却被旧读带走
+        else store.cancelNavigation()
         if (stale(mine, rootAtStart)) return
         if (store.scene?.id !== sceneId) return
 

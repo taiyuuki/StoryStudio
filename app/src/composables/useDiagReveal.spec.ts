@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
     sceneOfFragment: vi.fn(),
     selectScene:     vi.fn(),
+    cancelNavigation: vi.fn(),
     error:           vi.fn(),
     warning:         vi.fn(),
 }))
@@ -26,6 +27,7 @@ const wsState = {
         ],
     },
     selectScene: mocks.selectScene,
+    cancelNavigation: mocks.cancelNavigation,
 }
 
 const uiState = { activePanel: null as string | null }
