@@ -31,16 +31,19 @@ it('接受删除后找回列表可达：重开项目仍列出，恢复后片段�
     const reopened = await open()
     expect(reopened.deletedFragments).toEqual([entry('f')])
 
-    // 恢复：按当前项目根发出，场景重读后片段回到场景
-    let restored = false
-    read.mockImplementation(({ sceneId }) => scene(restored ? '历史稿\n' : 'A\n', sceneId))
-    restoreVer.mockResolvedValue({ id: 'f', text: '历史稿\n', anchors: [], wordCount: 3 })
+    // 恢复前磁盘上没有该片段（场景里只有 g）；restoreVer 落地即写盘，
+    // 场景重读才见恢复后的正文
+    restoreVer.mockImplementation(async() => {
+        read.mockImplementation(({ sceneId }) => scene('历史稿\n', sceneId))
+
+        return { id: 'f', text: '历史稿\n', anchors: [], wordCount: 3 }
+    })
     deletedList.mockResolvedValue([])
     expect(await reopened.restoreVersion('f', 42)).toBe(true)
-    restored = true
     await vi.advanceTimersByTimeAsync(0)
     expect(restoreVer).toHaveBeenCalledWith({ root: '/book', fragmentId: 'f', timestamp: 42 })
     expect(reopened.scene?.fragments.map(f => f.id)).toEqual(['f', 'g'])
+    expect(reopened.scene?.fragments[0].text).toBe('历史稿\n') // 恢复后重读到的正文
     expect(reopened.deletedFragments).toEqual([])
 })
 

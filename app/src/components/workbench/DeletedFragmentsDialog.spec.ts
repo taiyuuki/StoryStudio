@@ -64,7 +64,7 @@ const renderer = createRenderer<ElementNode, ElementNode>({
 
 it('接受删除后场景页仍可找回：入口列出已删段落，从版本历史恢复', async() => {
     const { ElMessageBox } = await import('element-plus/es')
-    expect((ElMessageBox as Record<string, unknown>).confirm).toBeTypeOf('function')
+    expect((ElMessageBox as unknown as Record<string, unknown>).confirm).toBeTypeOf('function')
 
     deletedList.mockResolvedValue([{
         fragmentId: 'f', sceneId: 's', position: 0,
