@@ -288,7 +288,7 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
                 if stash
                     .decor()
                     .prefix()
-                    .map_or(true, |p| p.as_str().unwrap_or("").is_empty())
+                    .is_none_or(|p| p.as_str().unwrap_or("").is_empty())
                 {
                     stash
                         .decor_mut()
@@ -429,9 +429,9 @@ fn is_blank_table(doc: &toml_edit::Document, key: &str) -> bool {
     let blank = |d: &toml_edit::Decor| {
         // 纯空白（含 toml_edit 新建表自带的 "\n" 前缀）视作无批注
         d.prefix()
-            .map_or(true, |p| p.as_str().unwrap_or("").trim().is_empty())
+            .is_none_or(|p| p.as_str().unwrap_or("").trim().is_empty())
             && d.suffix()
-                .map_or(true, |p| p.as_str().unwrap_or("").trim().is_empty())
+                .is_none_or(|p| p.as_str().unwrap_or("").trim().is_empty())
     };
     let key_decor = doc.as_table().key_decor(key).map(blank).unwrap_or(true);
     t.is_empty() && blank(t.decor()) && key_decor
