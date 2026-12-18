@@ -46,7 +46,8 @@ fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-/// 条目 ID：由全部稳定键字段派生，同一条问题重算恒等
+/// 条目 ID：由全部稳定键字段派生，同一条问题重算恒等（只用于判定「同一个问题」；
+/// 列表里每条记录的标识见 `record_ids`）
 pub fn entry_id(entry: &IgnoredDiagnostic) -> String {
     let material = format!(
         "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
@@ -64,6 +65,32 @@ pub fn entry_id(entry: &IgnoredDiagnostic) -> String {
         fnv1a(0xcbf29ce484222325, bytes),
         fnv1a(0x9e3779b97f4a7c15, bytes)
     )
+}
+
+/// 列表里每条记录的标识：`<记录内容哈希>#<同内容记录中的序号>`。内容 = 稳定键
+/// 加上原因、忽略时级别与时间（稳定键之外作者真正写下的东西）。同一条记录重算
+/// 恒等，且与它在数组里的位置无关；同稳定键但原因不同的手写记录标识不同，
+/// 面板点哪行就恢复哪行。逐字相同的重复记录靠序号区分。
+fn record_ids(ignores: &[IgnoredDiagnostic]) -> Vec<String> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    ignores
+        .iter()
+        .map(|entry| {
+            let material = format!(
+                "{}\u{1}{}\u{1}{}\u{1}{}",
+                entry_id(entry),
+                entry.reason,
+                entry.severity,
+                entry.ignored_at
+            );
+            let content = format!("{:016x}", fnv1a(0xcbf29ce484222325, material.as_bytes()));
+            let ordinal = *seen
+                .entry(content.clone())
+                .and_modify(|n| *n += 1)
+                .or_insert(0);
+            format!("{content}#{ordinal}")
+        })
+        .collect()
 }
 
 /// 稳定键是否与一条诊断完全吻合（来源、code、四个定位、证据消息）
@@ -248,6 +275,7 @@ impl IgnoreRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IgnoreEntryStatus {
+    /// 记录标识（`record_ids`）：restore 原样回传，按它精确定位这一条记录
     pub id: String,
     #[serde(flatten)]
     pub entry: IgnoredDiagnostic,
@@ -275,16 +303,16 @@ pub fn list_ignores(dir: &Path) -> Result<IgnoreList, StudioError> {
 }
 
 fn status_list(ignores: Vec<IgnoredDiagnostic>, diagnostics: &Diagnostics) -> IgnoreList {
-    let mut suppressed_count = 0;
+    // 计数单位 = 实际被过滤的诊断条数（与 compile 的 ignored_count 同一段代码）；
+    // 重复的手写记录不会把同一条诊断数两次。
+    let suppressed_count = apply_ignores(&mut diagnostics.clone(), &ignores);
+    let ids = record_ids(&ignores);
     let entries = ignores
         .into_iter()
-        .map(|entry| {
+        .zip(ids)
+        .map(|(entry, id)| {
             let state = state_of(&entry, diagnostics);
             let active = state == IgnoreState::Active;
-            if active {
-                suppressed_count += 1;
-            }
-            let id = entry_id(&entry);
             IgnoreEntryStatus {
                 id,
                 entry,
@@ -332,14 +360,14 @@ pub fn ignore_diagnostic(dir: &Path, req: &IgnoreRequest) -> Result<IgnoreList, 
     entry.severity = actual.to_string();
     entry.ignored_at = now_millis();
 
-    // 读改写（格式保持）
-    let file = load_file(&paths)?;
+    // 读改写（格式保持）：只读一次、只追加这一条，既有条目分毫不动
+    let (entries, mut doc) = load_checked_doc(&paths)?;
     let id = entry_id(&entry);
-    if file.ignored_diagnostics.iter().any(|e| entry_id(e) == id) {
+    if entries.iter().any(|e| entry_id(e) == id) {
         return list_ignores(dir); // 幂等
     }
-    // 读改写（格式保持）：只追加这一条，既有条目分毫不动
-    append_ignore(&paths, &entry)?;
+    append_to_doc(&mut doc, &entry)?;
+    write_doc(&paths, &doc)?;
     list_ignores(dir)
 }
 
@@ -361,31 +389,103 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// 恢复一条忽略（写闸内调用）：按 id 摘除条目，返回列表
+/// 恢复一条忽略（写闸内调用）：按列表给的记录标识摘除条目，返回列表。
+///
+/// 只读一次：目标按内容（标识）在这份已校验的文档上定位，不用另一次读取算出的
+/// 下标。找不到 → NotFound；旧面板回传的裸稳定键命中多条 → Config（冲突，
+/// 不删第一条）；任何失败都不写入。
 pub fn restore_ignore(dir: &Path, id: &str) -> Result<IgnoreList, StudioError> {
     let paths = ProjectPaths::new(dir);
-    let mut file = load_file(&paths)?;
-    let Some(pos) = file
-        .ignored_diagnostics
-        .iter()
-        .position(|e| entry_id(e) == id)
-    else {
-        return Err(StudioError::NotFound(format!("忽略记录 {id} 不存在")));
-    };
-    file.ignored_diagnostics.remove(pos);
-    remove_ignore(&paths, pos)?;
+    let (entries, mut doc) = load_checked_doc(&paths)?;
+    let pos = locate_record(&entries, id)?;
+    if doc_len(&doc) != Some(entries.len()) {
+        return Err(StudioError::Config(format!(
+            "config/compiler.toml 的 {TABLE} 形态不符，无法定位记录，未写入"
+        )));
+    }
+    remove_at(&mut doc, pos)?;
+    write_doc(&paths, &doc)?;
     list_ignores(dir)
 }
 
-/// 解析现有 compiler.toml 为格式保持文档（不存在 → 空文档）
-fn load_doc(paths: &ProjectPaths) -> Result<toml_edit::Document, StudioError> {
-    let path = paths.config_dir().join("compiler.toml");
-    match read_or_none(&path)? {
-        Some(content) => content
-            .parse()
-            .map_err(|e| StudioError::Config(format!("解析 config/compiler.toml 失败：{e}"))),
-        None => Ok(toml_edit::Document::new()),
+/// 记录标识 → 数组下标。裸稳定键（无 `#序号`）只在该稳定键恰好一条时接受。
+fn locate_record(entries: &[IgnoredDiagnostic], id: &str) -> Result<usize, StudioError> {
+    let mut hits = record_ids(entries)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, rid)| rid == id)
+        .map(|(pos, _)| pos);
+    if let Some(pos) = hits.next() {
+        return if hits.next().is_none() {
+            Ok(pos)
+        } else {
+            Err(conflict_error(id, hits.count() + 2))
+        };
     }
+    let mut same_key = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| entry_id(e) == id)
+        .map(|(pos, _)| pos);
+    match (same_key.next(), same_key.next()) {
+        (Some(pos), None) => Ok(pos),
+        (Some(_), Some(_)) => Err(conflict_error(id, 2 + same_key.count())),
+        (None, _) => Err(StudioError::NotFound(format!("忽略记录 {id} 不存在"))),
+    }
+}
+
+fn conflict_error(id: &str, n: usize) -> StudioError {
+    StudioError::Config(format!(
+        "有 {n} 条记录对应 {id}，无法确定恢复哪一条；请刷新例外列表后重试"
+    ))
+}
+
+/// 测试缝（不出现在文档里）：写路径读取「将被编辑的那份文档」之前调用一次。
+/// 只供集成测试确定性地模拟外部编辑器在两次读取之间改写 compiler.toml；
+/// 生产环境从不设置，调用为空操作。
+#[doc(hidden)]
+pub mod test_hooks {
+    thread_local! {
+        static BEFORE_EDIT_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// 安装 / 卸载钩子（线程局部；测试结束须置回 None）
+    pub fn set_before_edit_read(hook: Option<Box<dyn FnMut()>>) {
+        BEFORE_EDIT_READ.with(|h| *h.borrow_mut() = hook);
+    }
+
+    pub(super) fn before_edit_read() {
+        BEFORE_EDIT_READ.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f();
+            }
+        });
+    }
+}
+
+/// 写路径只读一次 compiler.toml：同一份内容既做严格校验（损坏 → Err，绝不改写），
+/// 又解析为格式保持文档。目标按内容在这份文档上定位——不存在「第一份算下标、
+/// 第二份按下标改」的窗口。不存在 → 空条目 + 空文档。
+fn load_checked_doc(
+    paths: &ProjectPaths,
+) -> Result<(Vec<IgnoredDiagnostic>, toml_edit::Document), StudioError> {
+    test_hooks::before_edit_read();
+    let path = paths.config_dir().join("compiler.toml");
+    let Some(content) = read_or_none(&path)? else {
+        return Ok((Vec::new(), toml_edit::Document::new()));
+    };
+    let entries = CompilerConfigFile::from_toml_str(&content)
+        .map_err(|e| {
+            StudioError::Config(format!(
+                "config/compiler.toml 已损坏，为避免覆盖不会修改它：{e}"
+            ))
+        })?
+        .ignored_diagnostics;
+    let doc = content
+        .parse()
+        .map_err(|e| StudioError::Config(format!("解析 config/compiler.toml 失败：{e}")))?;
+    Ok((entries, doc))
 }
 
 fn write_doc(paths: &ProjectPaths, doc: &toml_edit::Document) -> Result<(), StudioError> {
@@ -419,20 +519,28 @@ fn entry_table(e: &IgnoredDiagnostic) -> toml_edit::Table {
 
 /// 格式保持地追加一条例外：只动数组本身，既有条目（含扩展字段与批注）
 /// 原样保留。数组既可以是 `[[ignored_diagnostics]]` 表数组，也可以是作者
-/// 手写的内联数组 `ignored_diagnostics = [ {...} ]`。
-fn append_ignore(paths: &ProjectPaths, entry: &IgnoredDiagnostic) -> Result<(), StudioError> {
-    let mut doc = load_doc(paths)?;
+/// 手写的内联数组 `ignored_diagnostics = [ {...} ]`；其他形态 → Err，不覆盖。
+fn append_to_doc(
+    doc: &mut toml_edit::Document,
+    entry: &IgnoredDiagnostic,
+) -> Result<(), StudioError> {
     let table = entry_table(entry);
-    match doc.entry(TABLE).or_insert(toml_edit::Item::None) {
+    let item = doc.entry(TABLE).or_insert(toml_edit::Item::None);
+    match item {
         toml_edit::Item::ArrayOfTables(arr) => arr.push(table),
         toml_edit::Item::Value(toml_edit::Value::Array(arr)) => arr.push(table.into_inline_table()),
-        other => {
+        toml_edit::Item::None => {
             let mut arr = toml_edit::ArrayOfTables::new();
             arr.push(table);
-            *other = toml_edit::Item::ArrayOfTables(arr);
+            *item = toml_edit::Item::ArrayOfTables(arr);
+        }
+        _ => {
+            return Err(StudioError::Config(format!(
+                "config/compiler.toml 的 {TABLE} 不是例外表数组，不会覆盖它"
+            )))
         }
     }
-    write_doc(paths, &doc)
+    Ok(())
 }
 
 /// 例外数组当前的条目数（表数组或内联数组；其他形式 → None）
@@ -444,31 +552,39 @@ fn doc_len(doc: &toml_edit::Document) -> Option<usize> {
     }
 }
 
-/// 格式保持地摘除第 `pos` 条例外（下标来自同一文件的严格读取），其余条目
-/// 原样保留；摘空后移除整个数组键。
-fn remove_ignore(paths: &ProjectPaths, pos: usize) -> Result<(), StudioError> {
-    let mut doc = load_doc(paths)?;
-    let before = doc_len(&doc);
-    if before.is_some_and(|n| n > pos) {
-        match doc.entry(TABLE).or_insert(toml_edit::Item::None) {
-            toml_edit::Item::ArrayOfTables(arr) => arr.remove(pos),
-            toml_edit::Item::Value(toml_edit::Value::Array(arr)) => {
-                arr.remove(pos);
-            }
-            _ => unreachable!("doc_len 只对两种数组形式返回 Some"),
-        }
-    }
-    let after = doc_len(&doc);
-    if before.is_none() || after != before.map(|n| n - 1) {
+/// 格式保持地摘除已校验文档里的第 `pos` 条例外，其余条目原样保留；摘空后移除
+/// 整个数组键。`pos` 必须来自同一份文档的条目列表，越界或形态不符 → Err。
+fn remove_at(doc: &mut toml_edit::Document, pos: usize) -> Result<(), StudioError> {
+    let Some(before) = doc_len(doc) else {
+        return Err(StudioError::Config(format!(
+            "config/compiler.toml 的 {TABLE} 不是例外表数组，无法摘除记录"
+        )));
+    };
+    if pos >= before {
         return Err(StudioError::NotFound(format!(
             "config/compiler.toml 的 {TABLE} 里没有第 {} 条记录",
             pos + 1
         )));
     }
-    if after == Some(0) {
+    match doc.entry(TABLE).or_insert(toml_edit::Item::None) {
+        toml_edit::Item::ArrayOfTables(arr) => {
+            arr.remove(pos);
+        }
+        toml_edit::Item::Value(toml_edit::Value::Array(arr)) => {
+            arr.remove(pos);
+        }
+        _ => unreachable!("doc_len 只对两种数组形式返回 Some"),
+    }
+    if doc_len(doc) != Some(before - 1) {
+        return Err(StudioError::Config(format!(
+            "config/compiler.toml 的 {TABLE} 摘除第 {} 条后长度不符，未写入",
+            pos + 1
+        )));
+    }
+    if before == 1 {
         doc.remove(TABLE);
     }
-    write_doc(paths, &doc)
+    Ok(())
 }
 
 #[cfg(test)]
