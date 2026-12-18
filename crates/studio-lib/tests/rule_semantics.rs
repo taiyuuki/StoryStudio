@@ -349,6 +349,124 @@ fn f23_disable_restore_keeps_both_layers() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// F1：恢复前校验暂存条目——冲突时明确报错、不改盘
+// ---------------------------------------------------------------------------
+
+fn read_config(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap()
+}
+
+/// 暂存条目不是字符串（整数 7）→ 恢复报错，文件逐字不动，盘面配置仍可读
+#[test]
+fn f1_restore_rejects_non_string_stash_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path(), "t").unwrap();
+    let dir = tmp.path();
+    let before =
+        "[severity_overrides]\norphan_reference = \"off\"\n\n[rule_stash]\norphan_reference = 7\n";
+    write_config(dir, before);
+
+    let err = set_rule_enabled(dir, "orphan_reference", true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rule_stash"), "应指出暂存条目有问题：{err}");
+    assert_eq!(read_config(dir), before, "冲突时不得改盘");
+    assert_eq!(severity_of(dir, "orphan_reference"), None, "off 仍在");
+}
+
+/// 暂存有该规则、但覆盖层目标位置已有作者输入 → 恢复报错，文件逐字不动
+#[test]
+fn f1_restore_rejects_occupied_override_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path(), "t").unwrap();
+    let dir = tmp.path();
+    let before = "[rules]\norphan_reference = \"off\"\n\n[severity_overrides]\norphan_reference = \"warning\"\n\n[rule_stash]\norphan_reference = \"hint\"\n";
+    write_config(dir, before);
+
+    let err = set_rule_enabled(dir, "orphan_reference", true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rule_stash"), "应指出暂存冲突：{err}");
+    assert_eq!(read_config(dir), before, "冲突时不得改盘");
+    assert_eq!(severity_of(dir, "orphan_reference"), None);
+}
+
+/// 关闭时 [rule_stash] 已有同键暂存值 → 报错且不覆盖既有暂存，文件不动
+#[test]
+fn f1_disable_does_not_overwrite_existing_stash() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path(), "t").unwrap();
+    let dir = tmp.path();
+    let before = "[rules]\norphan_reference = \"error\"\n\n[severity_overrides]\norphan_reference = \"warning\"\n\n[rule_stash]\norphan_reference = \"hint\" # 既有暂存\n";
+    write_config(dir, before);
+
+    let err = set_rule_enabled(dir, "orphan_reference", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rule_stash"), "应指出暂存冲突：{err}");
+    assert_eq!(read_config(dir), before, "冲突时不得改盘");
+    assert_eq!(
+        severity_of(dir, "orphan_reference").as_deref(),
+        Some("warning"),
+        "规则应保持原生效状态"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F6：覆盖键的前置批注与原顺序在往返中不丢
+// ---------------------------------------------------------------------------
+
+/// 关闭时未改动的键不移动，目标键留在原位并带着前置批注；恢复后逐字回到原样
+#[test]
+fn f6_disable_restore_keeps_override_key_decor_and_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path(), "t").unwrap();
+    let dir = tmp.path();
+    orphan_fixture(dir);
+    let before = "[rules]\norphan_reference = \"error\" # 基础\n\n[severity_overrides]\ndead_character_revived = \"hint\"\n# 覆盖缘由\norphan_reference = \"warning\"\nthread_checks = \"hint\"\n";
+    write_config(dir, before);
+
+    set_rule_enabled(dir, "orphan_reference", false).unwrap();
+    let off = read_config(dir);
+    let pos_dead = off.find("dead_character_revived").unwrap();
+    let pos_off = off.find("orphan_reference = \"off\"").unwrap();
+    let pos_thread = off.find("thread_checks").unwrap();
+    assert!(
+        pos_dead < pos_off && pos_off < pos_thread,
+        "键顺序应保持: {off}"
+    );
+    assert!(
+        off.contains("# 覆盖缘由\norphan_reference = \"off\""),
+        "目标键的前置批注应留在键上: {off}"
+    );
+
+    set_rule_enabled(dir, "orphan_reference", true).unwrap();
+    assert_eq!(read_config(dir), before, "恢复后覆盖层应逐字回来");
+}
+
+/// 内联覆盖表同理：off 原位换值，键顺序不变，恢复后逐字回到原样
+#[test]
+fn f6_inline_override_keeps_key_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path(), "t").unwrap();
+    let dir = tmp.path();
+    let before = "rules = { orphan_reference = \"error\" }\nseverity_overrides = { dead_character_revived = \"hint\", orphan_reference = \"warning\", thread_checks = \"hint\" }\n";
+    write_config(dir, before);
+
+    set_rule_enabled(dir, "orphan_reference", false).unwrap();
+    let off = read_config(dir);
+    assert!(
+        off.contains(
+            "severity_overrides = { dead_character_revived = \"hint\", orphan_reference = \"off\", thread_checks = \"hint\" }"
+        ),
+        "内联表键顺序应保持: {off}"
+    );
+
+    set_rule_enabled(dir, "orphan_reference", true).unwrap();
+    assert_eq!(read_config(dir), before, "恢复后内联表应逐字回来");
+}
+
 #[test]
 fn f23_restore_only_rules_layer_keeps_override_level() {
     let tmp = tempfile::tempdir().unwrap();
