@@ -654,6 +654,7 @@ pov = "c_missing"
     }
 
     /// 写失败可见：目录不可写 → Err 返回，原文件不被破坏
+    #[cfg(unix)]
     #[test]
     fn write_failure_visible_and_file_intact() {
         let tmp = tempfile::tempdir().unwrap();
