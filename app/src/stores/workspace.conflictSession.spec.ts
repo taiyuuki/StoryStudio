@@ -70,8 +70,10 @@ function mountDialog() {
     const app = renderer.createApp(FragmentConflictDialog)
     app.provide(ssrContextKey, {})
     app.component('ElDialog', defineComponent({
-        props: { modelValue: Boolean },
-        setup: (props, { slots }) => () => h('dialog', props.modelValue ? slots.default?.() : []),
+        props:        { modelValue: Boolean },
+        inheritAttrs: false,
+        setup:        (props, { attrs, slots }) => () =>
+            h('dialog', { ...attrs }, props.modelValue ? slots.default?.() : []),
     }))
     app.mount(root)
     onTestFinished(() => app.unmount())
@@ -257,11 +259,22 @@ it('F5：旧弹框的退出动画结束不能关闭新书的冲突框', async() 
     const root = mountDialog()
     await deleted(store, 'A-local')
     const old = { ...root.find('dialog')!.props }
+
+    // mock 透传 attrs：捕获到的就是组件真正绑定的回调集合。关窗通道只有
+    // before-close；退出动画尾的 closed / update:modelValue 没有监听者，
+    // 迟到事件无处可去——补绑 @closed="close" 一类改动会让本用例变红。
+    expect(typeof old['before-close']).toBe('function')
+    expect(old.onClosed).toBeUndefined()
+    expect(old['onUpdate:modelValue']).toBeUndefined()
     root.click('取消')
+    expect(store.conflictTarget).toBeNull();
+    (old['before-close'] as () => void)() // 旧实例的关窗回调迟到：此刻已无目标，安全返回
+    expect(store.conflictTarget).toBeNull()
+
     await store.openRoot('/B')
     await deleted(store, 'B-local')
     const closed = old.onClosed as (() => void) | undefined
-    closed?.()
+    closed?.() // 旧实例的退出动画结束事件迟到
     const update = old['onUpdate:modelValue'] as ((value: boolean) => void) | undefined
     update?.(false)
     await nextTick()

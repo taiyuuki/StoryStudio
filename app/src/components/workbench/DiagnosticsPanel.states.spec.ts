@@ -61,8 +61,13 @@ it('升级为 Error 的例外显示暂停生效而不是生效中，记录与恢
     ])
     expect(out).toContain('已升为 Error，暂停生效')
     expect(out.match(/生效中/g)).toHaveLength(1) // 「暂停生效」不含「生效中」；另一条正常生效
-    expect(out).toContain('原因：回忆场景')
-    expect(out).toContain('恢复')
+    // 按行取容器再断言（SSR 把动态 class 排在前：is-gone ig-item / ig-item）：
+    // 两行原因相同，普通行满足不了暂停行自己的记录与恢复入口
+    const rows = out.split('ig-item"').slice(1)
+    expect(rows).toHaveLength(2)
+    const paused = rows.find(row => row.includes('已升为 Error，暂停生效'))!
+    expect(paused).toContain('原因：回忆场景')
+    expect(paused).toContain('恢复')
 })
 
 it('手写缺目标或原因的例外显示无效，不计入生效', async() => {
