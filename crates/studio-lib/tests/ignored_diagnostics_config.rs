@@ -5,6 +5,7 @@
 //! 夹具：两个场景各自引用了不存在的 POV 角色（同码 orphan_pov_target、不同目标）。
 //! 默认级别为 error；用 severity_overrides 降为 warning 才可忽略。
 
+use story_studio_lib::diagnostic_ignore::test_hooks;
 use story_studio_lib::diagnostic_ignore::{
     ignore_diagnostic, list_ignores, restore_ignore, IgnoreRequest,
 };
@@ -296,4 +297,189 @@ fn inline_array_form_is_edited_in_place() {
     );
     assert!(!after.contains("sc_01_01"), "{after}");
     assert_eq!(compile_project(dir).unwrap().ignored_count, 1);
+}
+
+// ---------------------------------------------------------------------------
+// #23/F2：两次读取之间文件被外部改写时，必须按内容在将编辑的那份文档上重新定位
+// ---------------------------------------------------------------------------
+
+fn entry_toml(scene: &str, target: &str, reason: &str, reviewer: &str) -> String {
+    format!(
+        "[[ignored_diagnostics]]\nsource = \"compiler:orphan_reference\"\ncode = \"orphan_pov_target\"\nstructure = \"{scene}\"\nevidence = \"Scene {scene} 的 pov 引用了不存在的角色 {target}\"\nseverity = \"warning\"\nreason = \"{reason}\"\nreviewer = \"{reviewer}\"\nignoredAt = 1700000000000\n",
+    )
+}
+
+const A_ENTRY: &str = "sc_01_01";
+const B_ENTRY: &str = "sc_01_02";
+
+fn two_entry_file() -> String {
+    format!(
+        "# 作者批注\n[severity_overrides]\norphan_reference = \"warning\"\n\n{}\n{}",
+        entry_toml(A_ENTRY, "c_missing", "开场", "甲"),
+        entry_toml(B_ENTRY, "c_other_missing", "回忆场景", "乙"),
+    )
+}
+
+/// 钩子：写路径读取将编辑的文档之前，把 compiler.toml 改成 `content`
+fn rewrite_before_edit(dir: &std::path::Path, content: String) {
+    let path = dir.join("config/compiler.toml");
+    test_hooks::set_before_edit_read(Some(Box::new(move || {
+        std::fs::write(&path, &content).unwrap();
+    })));
+}
+
+fn id_of(list: &story_studio_lib::diagnostic_ignore::IgnoreList, scene: &str) -> String {
+    list.entries
+        .iter()
+        .find(|e| e.entry.structure.as_deref() == Some(scene))
+        .unwrap()
+        .id
+        .clone()
+}
+
+/// 读取 [A,B] 后外部把顺序改成 [B,A]：撤销 B 仍必须删 B，而不是旧下标上的 A
+#[test]
+fn restore_relocates_by_content_when_reordered_between_reads() {
+    let tmp = pov_project(&two_entry_file());
+    let dir = tmp.path();
+    let b_id = id_of(&list_ignores(dir).unwrap(), B_ENTRY);
+
+    let reordered = format!(
+        "# 作者批注\n[severity_overrides]\norphan_reference = \"warning\"\n\n{}\n{}",
+        entry_toml(B_ENTRY, "c_other_missing", "回忆场景", "乙"),
+        entry_toml(A_ENTRY, "c_missing", "开场", "甲"),
+    );
+    rewrite_before_edit(dir, reordered);
+    let restored = restore_ignore(dir, &b_id);
+    test_hooks::set_before_edit_read(None);
+    restored.unwrap();
+
+    let after = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
+    assert!(after.contains(A_ENTRY), "应保留 A：{after}");
+    assert!(
+        !after.contains(B_ENTRY),
+        "应删 B 而不是旧下标上的 A：{after}"
+    );
+    assert_eq!(compile_project(dir).unwrap().ignored_count, 1);
+}
+
+/// 读取 [A,B] 后外部清空为 `ignored_diagnostics = []`：明确报错、不写入、不下溢
+#[test]
+fn restore_refuses_when_cleared_between_reads() {
+    let tmp = pov_project(&two_entry_file());
+    let dir = tmp.path();
+    let b_id = id_of(&list_ignores(dir).unwrap(), B_ENTRY);
+
+    let cleared = format!("ignored_diagnostics = []\n{WARN_OVERRIDE}");
+    rewrite_before_edit(dir, cleared.clone());
+    let result = restore_ignore(dir, &b_id);
+    test_hooks::set_before_edit_read(None);
+    assert!(result.is_err(), "目标已不存在必须报错：{result:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap(),
+        cleared,
+        "失败不得写入"
+    );
+}
+
+/// 新增前外部把例外表改成字符串：追加不得覆盖它，报错且不写入
+#[test]
+fn ignore_refuses_when_table_shape_changed_between_reads() {
+    let tmp = pov_project(&format!(
+        "{WARN_OVERRIDE}\n{}",
+        entry_toml(B_ENTRY, "c_other_missing", "回忆场景", "乙")
+    ));
+    let dir = tmp.path();
+    let d = compile_project(dir)
+        .unwrap()
+        .diagnostics
+        .0
+        .into_iter()
+        .find(|d| scene_of(d) == A_ENTRY)
+        .unwrap();
+
+    let broken = format!("ignored_diagnostics = \"坏值\"\n{WARN_OVERRIDE}");
+    rewrite_before_edit(dir, broken.clone());
+    let result = ignore_diagnostic(dir, &IgnoreRequest::for_diagnostic(&d, "开场"));
+    test_hooks::set_before_edit_read(None);
+    assert!(
+        matches!(result, Err(StudioError::Config(_))),
+        "形态不符应报配置错误：{result:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap(),
+        broken,
+        "失败不得覆盖外部的改写"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #23/F3：同稳定键、不同原因的两条手写记录必须能各按所点的那条恢复
+// ---------------------------------------------------------------------------
+
+fn same_key_two_reasons() -> String {
+    format!(
+        "# 作者批注\n[severity_overrides]\norphan_reference = \"warning\"\n\n{}\n{}",
+        entry_toml(B_ENTRY, "c_other_missing", "回忆场景", "乙"),
+        entry_toml(B_ENTRY, "c_other_missing", "已与作者确认", "丙"),
+    )
+}
+
+#[test]
+fn same_key_records_get_distinct_ids_and_restore_the_clicked_one() {
+    use story_studio_lib::diagnostic_ignore::entry_id;
+    let file = same_key_two_reasons();
+    let tmp = pov_project(&file);
+    let dir = tmp.path();
+    let list = list_ignores(dir).unwrap();
+    assert_eq!(list.entries.len(), 2);
+    assert_ne!(
+        list.entries[0].id, list.entries[1].id,
+        "同键不同原因的两条记录必须有不同的标识"
+    );
+
+    // 只给稳定键（旧面板的裸 id）且命中多条：冲突报错，不删第一条
+    let bare = entry_id(&list.entries[0].entry);
+    let err = restore_ignore(dir, &bare).unwrap_err();
+    assert!(matches!(err, StudioError::Config(_)), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap(),
+        file
+    );
+
+    // 点第二行：删掉的是第二行，第一行分毫不动
+    let restored = restore_ignore(dir, &list.entries[1].id).unwrap();
+    assert_eq!(restored.entries.len(), 1);
+    assert_eq!(restored.entries[0].entry.reason, "回忆场景");
+    let after = std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap();
+    assert_eq!(
+        after,
+        format!(
+            "# 作者批注\n[severity_overrides]\norphan_reference = \"warning\"\n\n{}",
+            entry_toml(B_ENTRY, "c_other_missing", "回忆场景", "乙")
+        ),
+        "应只删所点的第二条"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #23/F5：列表的吞掉数与编译的 ignored_count 同单位（实际被过滤的诊断条数）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn duplicate_entries_count_suppressed_diagnostics_not_entries() {
+    let single = entry_toml(B_ENTRY, "c_other_missing", "回忆场景", "乙");
+    let tmp = pov_project(&format!("{WARN_OVERRIDE}\n{single}\n{single}"));
+    let dir = tmp.path();
+
+    let list = list_ignores(dir).unwrap();
+    assert_eq!(list.entries.len(), 2, "重复记录都保留在列表里");
+    let full = compile_project_full(dir).unwrap().ignored_count;
+    let incr = compile_project(dir).unwrap().ignored_count;
+    assert_eq!((full, incr), (1, 1), "同一条 Warning 只被过滤一次");
+    assert_eq!(
+        list.suppressed_count, full,
+        "列表计数应与编译按同一单位（被过滤的诊断条数）"
+    );
+    assert_eq!(orphan_povs(&compile_project(dir).unwrap()).len(), 1);
 }

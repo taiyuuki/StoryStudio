@@ -271,6 +271,7 @@ function fmtTime(ms: number): string {
             <span class="ig-time">{{ fmtTime(e.ignoredAt) }}</span>
           </div>
         </div>
+        <!-- e.id 是后端给的记录标识（内容哈希#序号）：同键不同原因的多条记录各不相同，原样回传 -->
         <button
           class="ink-btn ink-btn--sm"
           title="撤销这条例外，问题重新参与检查"
