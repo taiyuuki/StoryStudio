@@ -118,12 +118,14 @@ pub fn list_deleted(paths: &ProjectPaths) -> Vec<DeletedFragment> {
     };
     let structure = crate::mutations::load_structure(paths).ok();
     let registered = |id: &str| {
-        structure.as_ref().map(|s| {
-            s.scene
-                .values()
-                .any(|sc| sc.fragments.iter().any(|f| f == id))
-        })
-        .unwrap_or(false)
+        structure
+            .as_ref()
+            .map(|s| {
+                s.scene
+                    .values()
+                    .any(|sc| sc.fragments.iter().any(|f| f == id))
+            })
+            .unwrap_or(false)
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
