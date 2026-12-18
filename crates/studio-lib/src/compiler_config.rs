@@ -217,31 +217,36 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
         // （覆盖表要求 String），目标位置（摘掉 off 之后）不能已有作者输入；
         // 任一冲突 → 明确报错、不落盘
         let restoring = so_off || rules_off;
+        let stashed = if restoring {
+            entry(doc.get(STASH_TABLE), rule_id).cloned()
+        } else {
+            None
+        };
         // 暂存条目挪回前，先在同一份已解析文档上校验：类型必须是字符串
         // （覆盖表要求 String），目标位置（摘掉 off 之后）不能已有作者输入；
         // 任一冲突 → 明确报错、不落盘
         let slot_taken = entry(doc.get("severity_overrides"), rule_id).is_some_and(|_| !so_off);
-        if restoring {
-            if let Some(stashed) = entry(doc.get(STASH_TABLE), rule_id) {
-                if stashed.as_str().is_none() {
-                    return Err(stash_conflict(rule_id, "暂存条目不是字符串"));
-                }
-                if slot_taken {
-                    return Err(stash_conflict(
-                        rule_id,
-                        "而 [severity_overrides] 同键已有作者输入",
-                    ));
-                }
+        if let Some(stashed) = &stashed {
+            if stashed.as_str().is_none() {
+                return Err(stash_conflict(rule_id, "暂存条目不是字符串"));
+            }
+            if slot_taken {
+                return Err(stash_conflict(
+                    rule_id,
+                    "而 [severity_overrides] 同键已有作者输入",
+                ));
             }
         }
-        if so_off {
-            remove_entry(&mut doc, "severity_overrides", rule_id)?;
-        }
-        // 被关闭顶替的覆盖条目挪回原位（没有则该层本来就没有覆盖）
-        if restoring {
-            if let Some(item) = remove_entry(&mut doc, STASH_TABLE, rule_id)? {
+        if let Some(item) = stashed {
+            // 被关闭顶替的覆盖条目挪回原位：原位换值，键的装饰与位置不动
+            remove_entry(&mut doc, STASH_TABLE, rule_id)?;
+            if so_off {
+                replace_entry(&mut doc, "severity_overrides", rule_id, item)?;
+            } else {
                 insert_entry(&mut doc, "severity_overrides", rule_id, item)?;
             }
+        } else if so_off {
+            remove_entry(&mut doc, "severity_overrides", rule_id)?;
         }
         if rules_off {
             remove_entry(&mut doc, "rules", rule_id)?;
@@ -278,7 +283,7 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
                 if entry(doc.get(STASH_TABLE), rule_id).is_some() {
                     return Err(stash_conflict(rule_id, "已有同键暂存值，不覆盖"));
                 }
-                let displaced = remove_entry(&mut doc, "severity_overrides", rule_id)?;
+                let displaced = replace_entry(&mut doc, "severity_overrides", rule_id, off_item())?;
                 let stash = ensure_table(&mut doc, STASH_TABLE)?;
                 if stash
                     .decor()
@@ -291,8 +296,10 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
                 }
                 if let Some(item) = displaced {
                     stash.insert(rule_id, item);
+                } else {
+                    // 键本就不在（理论不可达）：退回追加写入
+                    insert_entry(&mut doc, "severity_overrides", rule_id, off_item())?;
                 }
-                insert_entry(&mut doc, "severity_overrides", rule_id, off_item())?;
             }
         }
     }
@@ -385,6 +392,28 @@ fn remove_entry(
         Some(toml_edit::Item::Table(t)) => t.remove(rule_id),
         Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(t))) => {
             t.remove(rule_id).map(toml_edit::Item::Value)
+        }
+        Some(_) => return Err(not_a_table(table_key)),
+        None => None,
+    })
+}
+
+/// 原位替换顶层表某键的值——键的装饰与位置都不动——返回被换下的整项；
+/// 表或键不存在 → None（调用方决定是否追加）
+fn replace_entry(
+    doc: &mut toml_edit::Document,
+    table_key: &str,
+    rule_id: &str,
+    item: toml_edit::Item,
+) -> Result<Option<toml_edit::Item>, StudioError> {
+    Ok(match doc.get_mut(table_key) {
+        Some(toml_edit::Item::Table(t)) => {
+            t.get_mut(rule_id).map(|old| std::mem::replace(old, item))
+        }
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(t))) => {
+            let value = item.into_value().map_err(|_| not_a_table(table_key))?;
+            t.get_mut(rule_id)
+                .map(|old| toml_edit::Item::Value(std::mem::replace(old, value)))
         }
         Some(_) => return Err(not_a_table(table_key)),
         None => None,

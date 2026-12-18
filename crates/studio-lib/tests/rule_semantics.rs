@@ -413,6 +413,60 @@ fn f1_disable_does_not_overwrite_existing_stash() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// F6：覆盖键的前置批注与原顺序在往返中不丢
+// ---------------------------------------------------------------------------
+
+/// 关闭时未改动的键不移动，目标键留在原位并带着前置批注；恢复后逐字回到原样
+#[test]
+fn f6_disable_restore_keeps_override_key_decor_and_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path(), "t").unwrap();
+    let dir = tmp.path();
+    orphan_fixture(dir);
+    let before = "[rules]\norphan_reference = \"error\" # 基础\n\n[severity_overrides]\ndead_character_revived = \"hint\"\n# 覆盖缘由\norphan_reference = \"warning\"\nthread_checks = \"hint\"\n";
+    write_config(dir, before);
+
+    set_rule_enabled(dir, "orphan_reference", false).unwrap();
+    let off = read_config(dir);
+    let pos_dead = off.find("dead_character_revived").unwrap();
+    let pos_off = off.find("orphan_reference = \"off\"").unwrap();
+    let pos_thread = off.find("thread_checks").unwrap();
+    assert!(
+        pos_dead < pos_off && pos_off < pos_thread,
+        "键顺序应保持: {off}"
+    );
+    assert!(
+        off.contains("# 覆盖缘由\norphan_reference = \"off\""),
+        "目标键的前置批注应留在键上: {off}"
+    );
+
+    set_rule_enabled(dir, "orphan_reference", true).unwrap();
+    assert_eq!(read_config(dir), before, "恢复后覆盖层应逐字回来");
+}
+
+/// 内联覆盖表同理：off 原位换值，键顺序不变，恢复后逐字回到原样
+#[test]
+fn f6_inline_override_keeps_key_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path(), "t").unwrap();
+    let dir = tmp.path();
+    let before = "rules = { orphan_reference = \"error\" }\nseverity_overrides = { dead_character_revived = \"hint\", orphan_reference = \"warning\", thread_checks = \"hint\" }\n";
+    write_config(dir, before);
+
+    set_rule_enabled(dir, "orphan_reference", false).unwrap();
+    let off = read_config(dir);
+    assert!(
+        off.contains(
+            "severity_overrides = { dead_character_revived = \"hint\", orphan_reference = \"off\", thread_checks = \"hint\" }"
+        ),
+        "内联表键顺序应保持: {off}"
+    );
+
+    set_rule_enabled(dir, "orphan_reference", true).unwrap();
+    assert_eq!(read_config(dir), before, "恢复后内联表应逐字回来");
+}
+
 #[test]
 fn f23_restore_only_rules_layer_keeps_override_level() {
     let tmp = tempfile::tempdir().unwrap();
