@@ -83,7 +83,10 @@ it('解决冲突后自动重查：诊断与例外表随新盘面更新', async()
     const store = await open()
     await vi.advanceTimersByTimeAsync(0) // openRoot 的首查先落地
     const compileCalls = compile.mock.calls.length
-    listIgnores.mockResolvedValue({ entries: [], suppressedCount: 0 })
+    const listCalls = listIgnores.mock.calls.length
+
+    // 决策后的盘面带一条首读没有的新例外：列表断言只有这次重读才能满足
+    listIgnores.mockResolvedValue({ entries: [{ id: 'kk77', active: true }], suppressedCount: 1 })
 
     write.mockResolvedValueOnce({ status: 'conflict', disk: 'C\n' })
     await store.saveFragment('f', 'B')
@@ -103,7 +106,9 @@ it('解决冲突后自动重查：诊断与例外表随新盘面更新', async()
     expect(compile.mock.calls.length).toBeGreaterThan(compileCalls)
     expect(compile).toHaveBeenLastCalledWith({ root: '/book' })
     expect(store.warningCount).toBe(1) // 面板列表随重查刷新
-    expect(listIgnores).toHaveBeenCalledWith({ root: '/book' })
+    expect(listIgnores.mock.calls.length).toBe(listCalls + 1) // 决策后的重查带动一次例外表重读
+    expect(listIgnores).toHaveBeenLastCalledWith({ root: '/book' })
+    expect(store.ignoredDiagnostics.map(e => e.id)).toEqual(['kk77']) // 首读没有的新记录随这次重读进入列表
 })
 
 it('冲突解除后历史恢复重新可用：换稿成功并触发重查；脏稿期仍被拦下', async() => {
@@ -184,6 +189,19 @@ const rootOf = (call: unknown[]) => (call[0] as { root: string }).root
 const compilesFor = (r: string) => compile.mock.calls.filter(c => rootOf(c) === r).length
 
 it('切书后的重查只认当前书：旧书挂起的防抖到期落在新书，旧书重查计数不再增长', async() => {
+
+    // 新书盘面上预置一条可恢复例外：恢复子步骤操作的是真实存在的记录
+    let restored = false
+    listIgnores.mockImplementation(({ root }) => Promise.resolve(root === '/other' && !restored
+        ? { entries: [{ id: 'x1', active: true }], suppressedCount: 1 }
+        : { entries: [], suppressedCount: 0 }))
+    compile.mockImplementation(({ root }) => Promise.resolve({
+        ok:           true,
+        error:        null,
+        diagnostics:  [],
+        ignoredCount: root === '/other' ? 2 : 0,
+        stats:        {},
+    }))
     const store = await open()
     await vi.advanceTimersByTimeAsync(0) // 开书首查先落地
     const oldBook = compilesFor('/book')
@@ -201,9 +219,16 @@ it('切书后的重查只认当前书：旧书挂起的防抖到期落在新书�
     expect(compilesFor('/book')).toBe(oldBook) // 旧书重查不再增长
     expect(compile).toHaveBeenLastCalledWith({ root: '/other' }) // 读的是当前书
     expect(compilesFor('/other')).toBe(newBookFirst + 1) // 相对新书首查新增这一次
+    expect(store.ignoredDiagnostics.map(e => e.id)).toEqual(['x1']) // 预置的例外随新书首读可见
 
-    restoreDiag.mockResolvedValueOnce({ entries: [], suppressedCount: 0 })
+    restoreDiag.mockImplementation(async() => {
+        restored = true // 恢复 = 例外摘出盘面
+
+        return { entries: [], suppressedCount: 0 }
+    })
     expect(await store.restoreIgnoredDiagnostic('x1')).toBe(true)
+    expect(restoreDiag).toHaveBeenLastCalledWith({ root: '/other', id: 'x1' })
+    expect(store.ignoredDiagnostics).toEqual([]) // 恢复的是盘面上真实存在的记录：摘除后列表为空
     expect(compilesFor('/other')).toBe(newBookFirst + 2) // 新书内动作的重查同样落在新书
 })
 
@@ -227,39 +252,42 @@ it('解决冲突后场景延迟回读：重查不等回读照常发出，回读�
     finishRead(scene('回读稿\n'))
     await vi.advanceTimersByTimeAsync(0) // 延迟的回读落地
     expect(store.scene?.fragments[0].text).toBe('回读稿\n') // 锚点与基线随盘面对齐
-    expect(compile.mock.calls.length).toBe(compileCalls + 1) // 回读自身不追加编译
+
+    await vi.advanceTimersByTimeAsync(1300) // 跨过第二个完整防抖窗口
+    expect(compile.mock.calls.length).toBe(compileCalls + 1) // 回读落地没有再挂起一次重查
 })
 
-it('异常配置下的 Error：失败横幅可见且不虚报吞掉数，例外表照常重读，恢复仍立即重查', async() => {
-    compile.mockResolvedValue({
-        ok:           false,
-        error:        'config/compiler.toml 无法解析',
-        diagnostics:  [],
-        ignoredCount: 0,
-        stats:        {},
-    })
-    let restored = false
+it('例外配置损坏：编译不阻断但吞掉数随盘面归零，例外表重读与恢复都被拒绝且横幅可见', async() => {
 
-    listIgnores.mockImplementation(() => Promise.resolve(restored
-        ? { entries: [], suppressedCount: 0 }
-        : { entries: [{ id: 'zz90', active: true }], suppressedCount: 1 })) // 例外在盘上，恢复后摘出
+    // 有效表起步：盘面上的一条例外确实吞掉了 1 条 warning（真实后端口径）
+    compile.mockResolvedValue({ ok: true, error: null, diagnostics: [], ignoredCount: 1, stats: {} })
+    listIgnores.mockResolvedValue({ entries: [{ id: 'zz90', active: true }], suppressedCount: 1 })
     const store = await open()
     await vi.advanceTimersByTimeAsync(0) // 开书首查先落地
+    expect(store.ignoredCount).toBe(1)
+    expect(store.warningCount).toBe(0)
     const compileCalls = compile.mock.calls.length
+    const listCalls = listIgnores.mock.calls.length
 
-    expect(store.compileResult).toMatchObject({ ok: false, error: 'config/compiler.toml 无法解析' })
-    expect(store.ignoredCount).toBe(0) // 编译失败不虚报单条忽略吞掉数
-    expect(store.ignoredDiagnostics.map(e => e.id)).toEqual(['zz90']) // 失败也重读例外表（错误横幅的例外侧）
+    // 用户手改配置把例外表写坏（ignored_diagnostics = "坏值"）：真实后端
+    // 编译仍 ok（回退默认、诊断照报、吞掉数归零），例外表读/写均拒绝
+    const broken = 'config/compiler.toml 已损坏，为避免覆盖不会修改它：x'
+    compile.mockResolvedValue({ ok: true, error: null, diagnostics: [diag()], ignoredCount: 0, stats: {} })
+    listIgnores.mockRejectedValue(new Error(broken))
+    restoreDiag.mockRejectedValue(new Error(broken))
+    await store.runCompile()
+    await vi.advanceTimersByTimeAsync(0) // 重查与随之的重读落地
 
-    restoreDiag.mockImplementation(async() => {
-        restored = true // 恢复 = 例外摘出盘面
+    expect(store.compileResult).toMatchObject({ ok: true }) // 坏表不阻断编译
+    expect(store.warningCount).toBe(1) // 被吞的 warning 重现：吞掉数真的归零，而非恒 0 常量
+    expect(store.ignoredCount).toBe(0)
+    expect(listIgnores.mock.calls.length).toBe(listCalls + 1) // 重查仍带例外表重读，但被拒绝
+    expect(store.ignoredListError).toContain('已损坏') // 失败横幅可见
+    expect(store.ignoredDiagnostics.map(e => e.id)).toEqual(['zz90']) // 旧列表留作兜底数据
 
-        return { entries: [], suppressedCount: 0 }
-    })
-    expect(await store.restoreIgnoredDiagnostic('zz90')).toBe(true)
+    expect(await store.restoreIgnoredDiagnostic('zz90')).toBe(false) // 坏表上的恢复同样被拒绝
     expect(restoreDiag).toHaveBeenLastCalledWith({ root: '/book', id: 'zz90' })
-    expect(store.ignoredDiagnostics).toEqual([]) // 列表随摘除同步；重查后的重读也以盘面为准
-    expect(compile.mock.calls.length).toBe(compileCalls + 1) // 恢复立即重查，不等防抖
-    expect(compile).toHaveBeenLastCalledWith({ root: '/book' })
-    expect(store.compileResult).toMatchObject({ ok: false }) // 配置仍坏：失败横幅不消失
+    expect(compile.mock.calls.length).toBe(compileCalls + 1) // 失败的恢复不触发立即重查
+    expect(listIgnores.mock.calls.length).toBe(listCalls + 1) // 也不追加例外表读
+    expect(store.ignoredListError).toContain('已损坏') // 横幅不消失
 })
