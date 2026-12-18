@@ -363,7 +363,8 @@ fn f1_restore_rejects_non_string_stash_entry() {
     let tmp = tempfile::tempdir().unwrap();
     init_project(tmp.path(), "t").unwrap();
     let dir = tmp.path();
-    let before = "[severity_overrides]\norphan_reference = \"off\"\n\n[rule_stash]\norphan_reference = 7\n";
+    let before =
+        "[severity_overrides]\norphan_reference = \"off\"\n\n[rule_stash]\norphan_reference = 7\n";
     write_config(dir, before);
 
     let err = set_rule_enabled(dir, "orphan_reference", true)

@@ -227,7 +227,10 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
                     return Err(stash_conflict(rule_id, "暂存条目不是字符串"));
                 }
                 if slot_taken {
-                    return Err(stash_conflict(rule_id, "而 [severity_overrides] 同键已有作者输入"));
+                    return Err(stash_conflict(
+                        rule_id,
+                        "而 [severity_overrides] 同键已有作者输入",
+                    ));
                 }
             }
         }
