@@ -1212,12 +1212,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     /** 已确认从原场景移走的草稿（归属查询结果），重读到新场景时按现归属挂接 */
     const movedAway = new WeakSet<FragmentDraft>()
 
+    /** 片段已从草稿所属场景消失、现归属待定。归属查询可能已被随后的导航作废
+     * （watching++），迟到回执不再落地；之后在哪个场景重读到它，哪里就是现归属。 */
+    const absentFromOwner = new WeakSet<FragmentDraft>()
+
     // RFC-0019 §8：脏稿不回写 text。监听可提前暂停，但保存必在写闸内再次校验。
     function observeDrafts(fresh: SceneDetailDto, valid: () => boolean) {
         for (const d of saves.current.value) {
             const f = fresh.fragments.find(x => x.id === d.fragmentId)
             if (f) {
-                if (d.disk === null || movedAway.has(d)) saves.relocate(d.fragmentId, fresh.id, f.text)
+                if (d.disk === null || movedAway.has(d) || absentFromOwner.has(d)) saves.relocate(d.fragmentId, fresh.id, f.text)
                 else if (d.sceneId === fresh.id) saves.observe(d.fragmentId, f.text)
                 continue
             }
@@ -1234,6 +1238,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     async function observeMovedOrDeleted(d: FragmentDraft, valid: () => boolean) {
         const project = root.value
         const live = () => root.value === project && valid() && saves.current.value.includes(d)
+        absentFromOwner.add(d)
         try {
             const owner = await api.sceneOfFragment(project, d.fragmentId)
             if (!live() || typeof owner !== 'string' || !owner) return
