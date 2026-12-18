@@ -69,6 +69,50 @@ it('移动伴随正文变化仍保护冲突：归属更新为 s2、磁盘稿是�
     expect(resolve).toHaveBeenLastCalledWith({ root: '/book', fragmentId: 'f', sceneId: 's2', choice: 'keep_local', text: 'B', expectedDisk: 'C\n' })
 })
 
+it('归属查询还没返回就切到目的场景：按已读盘面挂接并报告外改，迟到查询不再处理', async() => {
+    const store = await open()
+    store.editFragment('f', 'B')
+    moved('C\n')
+    let answer!: (owner: string) => void
+    sceneOfFragment.mockImplementation(() => new Promise<string>(r => { answer = r }))
+
+    await notify() // 重读 s：f 不在 → 查归属，挂起
+    expect(sceneOfFragment).toHaveBeenCalledTimes(1)
+    expect(store.conflicts.f).toBeUndefined()
+
+    await store.selectScene('s2') // 读到的 s2 已含 f（正文 C）
+    expect(store.conflicts.f).toMatchObject({ sceneId: 's2', local: 'B', base: 'A\n', disk: 'C\n' })
+    expect(store.pausedDrafts).toHaveLength(1)
+    expect(store.scene?.id).toBe('s2')
+
+    answer('s2') // 旧查询迟到：已被导航作废
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(write).not.toHaveBeenCalled()
+    expect(store.conflicts.f).toMatchObject({ sceneId: 's2', disk: 'C\n' })
+    expect(sceneOfFragment).toHaveBeenCalledTimes(1)
+
+    resolve.mockResolvedValueOnce({ status: 'resolved', body: 'B\n' })
+    expect(await store.resolveConflict('f', 'keep_local', 'B', 'C\n')).toBe('resolved')
+    expect(resolve).toHaveBeenLastCalledWith({ root: '/book', fragmentId: 'f', sceneId: 's2', choice: 'keep_local', text: 'B', expectedDisk: 'C\n' })
+})
+
+it('归属查询还没返回就切到目的场景且正文未变：归属到当前场景并照常保存', async() => {
+    const store = await open()
+    store.editFragment('f', 'B')
+    moved()
+    sceneOfFragment.mockImplementation(() => new Promise<string>(() => {}))
+
+    await notify()
+    expect(sceneOfFragment).toHaveBeenCalledTimes(1)
+    await store.selectScene('s2')
+    expect(store.conflicts.f).toBeUndefined()
+    expect(store.draftFor('f')).toMatchObject({ sceneId: 's2', local: 'B' })
+    expect(store.draftFor('f')?.disk).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(800)
+    expect(write).toHaveBeenLastCalledWith({ root: '/book', fragmentId: 'f', text: 'B', expected: 'A\n' })
+    expect(store.fragmentSave.f).toBe('saved')
+})
+
 it('归属查询失败或原场景读不到时不按删除处理，草稿原样保留', async() => {
     const store = await open()
     store.editFragment('f', 'B')
