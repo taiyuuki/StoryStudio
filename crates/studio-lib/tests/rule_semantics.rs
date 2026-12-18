@@ -349,6 +349,69 @@ fn f23_disable_restore_keeps_both_layers() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// F1：恢复前校验暂存条目——冲突时明确报错、不改盘
+// ---------------------------------------------------------------------------
+
+fn read_config(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join("config/compiler.toml")).unwrap()
+}
+
+/// 暂存条目不是字符串（整数 7）→ 恢复报错，文件逐字不动，盘面配置仍可读
+#[test]
+fn f1_restore_rejects_non_string_stash_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path(), "t").unwrap();
+    let dir = tmp.path();
+    let before = "[severity_overrides]\norphan_reference = \"off\"\n\n[rule_stash]\norphan_reference = 7\n";
+    write_config(dir, before);
+
+    let err = set_rule_enabled(dir, "orphan_reference", true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rule_stash"), "应指出暂存条目有问题：{err}");
+    assert_eq!(read_config(dir), before, "冲突时不得改盘");
+    assert_eq!(severity_of(dir, "orphan_reference"), None, "off 仍在");
+}
+
+/// 暂存有该规则、但覆盖层目标位置已有作者输入 → 恢复报错，文件逐字不动
+#[test]
+fn f1_restore_rejects_occupied_override_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path(), "t").unwrap();
+    let dir = tmp.path();
+    let before = "[rules]\norphan_reference = \"off\"\n\n[severity_overrides]\norphan_reference = \"warning\"\n\n[rule_stash]\norphan_reference = \"hint\"\n";
+    write_config(dir, before);
+
+    let err = set_rule_enabled(dir, "orphan_reference", true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rule_stash"), "应指出暂存冲突：{err}");
+    assert_eq!(read_config(dir), before, "冲突时不得改盘");
+    assert_eq!(severity_of(dir, "orphan_reference"), None);
+}
+
+/// 关闭时 [rule_stash] 已有同键暂存值 → 报错且不覆盖既有暂存，文件不动
+#[test]
+fn f1_disable_does_not_overwrite_existing_stash() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_project(tmp.path(), "t").unwrap();
+    let dir = tmp.path();
+    let before = "[rules]\norphan_reference = \"error\"\n\n[severity_overrides]\norphan_reference = \"warning\"\n\n[rule_stash]\norphan_reference = \"hint\" # 既有暂存\n";
+    write_config(dir, before);
+
+    let err = set_rule_enabled(dir, "orphan_reference", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rule_stash"), "应指出暂存冲突：{err}");
+    assert_eq!(read_config(dir), before, "冲突时不得改盘");
+    assert_eq!(
+        severity_of(dir, "orphan_reference").as_deref(),
+        Some("warning"),
+        "规则应保持原生效状态"
+    );
+}
+
 #[test]
 fn f23_restore_only_rules_layer_keeps_override_level() {
     let tmp = tempfile::tempdir().unwrap();

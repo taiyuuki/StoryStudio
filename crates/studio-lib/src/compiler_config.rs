@@ -213,9 +213,29 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
             entry_str(doc.get("rules"), rule_id).map(classify),
             Some(SevValue::Off)
         );
+        // 暂存条目挪回前，先在同一份已解析文档上校验：类型必须是字符串
+        // （覆盖表要求 String），目标位置（摘掉 off 之后）不能已有作者输入；
+        // 任一冲突 → 明确报错、不落盘
+        let restoring = so_off || rules_off;
+        // 暂存条目挪回前，先在同一份已解析文档上校验：类型必须是字符串
+        // （覆盖表要求 String），目标位置（摘掉 off 之后）不能已有作者输入；
+        // 任一冲突 → 明确报错、不落盘
+        let slot_taken = entry(doc.get("severity_overrides"), rule_id).is_some_and(|_| !so_off);
+        if restoring {
+            if let Some(stashed) = entry(doc.get(STASH_TABLE), rule_id) {
+                if stashed.as_str().is_none() {
+                    return Err(stash_conflict(rule_id, "暂存条目不是字符串"));
+                }
+                if slot_taken {
+                    return Err(stash_conflict(rule_id, "而 [severity_overrides] 同键已有作者输入"));
+                }
+            }
+        }
         if so_off {
             remove_entry(&mut doc, "severity_overrides", rule_id)?;
-            // 被关闭顶替的覆盖条目挪回原位（没有则该层本来就没有覆盖）
+        }
+        // 被关闭顶替的覆盖条目挪回原位（没有则该层本来就没有覆盖）
+        if restoring {
             if let Some(item) = remove_entry(&mut doc, STASH_TABLE, rule_id)? {
                 insert_entry(&mut doc, "severity_overrides", rule_id, item)?;
             }
@@ -250,7 +270,11 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
             } else if !rules_taken {
                 insert_entry(&mut doc, "rules", rule_id, off_item())?;
             } else {
-                // 两层都已有作者输入：覆盖条目整项挪进暂存表，保住批注与原值
+                // 两层都已有作者输入：覆盖条目整项挪进暂存表，保住批注与原值。
+                // 暂存表已有同键 → 冲突，不覆盖既有暂存、不落盘
+                if entry(doc.get(STASH_TABLE), rule_id).is_some() {
+                    return Err(stash_conflict(rule_id, "已有同键暂存值，不覆盖"));
+                }
                 let displaced = remove_entry(&mut doc, "severity_overrides", rule_id)?;
                 let stash = ensure_table(&mut doc, STASH_TABLE)?;
                 if stash
@@ -270,10 +294,24 @@ pub fn set_rule_enabled(dir: &Path, rule_id: &str, enabled: bool) -> Result<(), 
         }
     }
 
+    // 落盘前把结果按严格口径重新解析一次：不通过就放弃写入，保留原文件
+    let out = doc.to_string();
+    story_project_format::CompilerConfigFile::from_toml_str(&out).map_err(|e| {
+        StudioError::Config(format!(
+            "修改后的 config/compiler.toml 未通过校验，已放弃写入、保留原文件：{e}"
+        ))
+    })?;
     // 原子落盘（先建目录再写：项目可能从未生成过 config/）
     std::fs::create_dir_all(paths.config_dir())?;
-    story_project_format::atomic::write(&path, &doc.to_string())
+    story_project_format::atomic::write(&path, &out)
         .map_err(|e| StudioError::Io(format!("写入 config/compiler.toml 失败：{e}")))
+}
+
+/// `[rule_stash]` 与本次修改冲突：文件未改动，由作者决定如何处置
+fn stash_conflict(rule_id: &str, why: &str) -> StudioError {
+    StudioError::Config(format!(
+        "config/compiler.toml 的 [rule_stash] 与规则 {rule_id} 冲突（{why}），未修改文件"
+    ))
 }
 
 /// 顶层表某键的条目；普通表 `[table]` 与内联表 `key = { .. }` 都支持。
