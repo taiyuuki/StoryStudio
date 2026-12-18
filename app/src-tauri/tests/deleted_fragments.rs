@@ -58,7 +58,10 @@ fn accepted_delete_is_listed_and_restorable() {
     assert_eq!(restored.fragments.len(), 1);
     assert_eq!(restored.fragments[0].id, id);
     let relisted = story_studio_app_lib::commands::deleted_fragments(root).unwrap();
-    assert!(relisted.is_empty(), "恢复后不再出现在找回列表: {relisted:?}");
+    assert!(
+        relisted.is_empty(),
+        "恢复后不再出现在找回列表: {relisted:?}"
+    );
 }
 
 /// 列表按项目根隔离：A 书的已删片段不会出现在 B 书的找回列表；
@@ -86,7 +89,10 @@ fn listing_is_project_scoped_and_skips_live_fragments() {
     let a = story_studio_app_lib::commands::deleted_fragments(root).unwrap();
     assert_eq!(a.iter().map(|d| &d.fragment_id).collect::<Vec<_>>(), [&id]);
     let b = story_studio_app_lib::commands::deleted_fragments(root_b.clone()).unwrap();
-    assert!(b.iter().all(|d| d.fragment_id != id), "A 书片段不落进 B 书列表: {b:?}");
+    assert!(
+        b.iter().all(|d| d.fragment_id != id),
+        "A 书片段不落进 B 书列表: {b:?}"
+    );
 
     // 片段仍在阅读序（B 书自己新建的）＋ 有版本 ＋ 残留 tombstone：不列出
     let pb = ProjectPaths::new(&root_b);
