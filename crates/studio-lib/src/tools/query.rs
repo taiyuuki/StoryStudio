@@ -25,10 +25,7 @@ use story_project_format::{
     ValidityDef,
 };
 
-use super::{
-    format_brief, get_str, get_str_opt, get_u32_opt, no_args, object_schema, Page, Prop,
-    ToolContext,
-};
+use super::{format_brief, get_str, get_str_opt, no_args, object_schema, Page, Prop, ToolContext};
 use crate::scene_index::{
     restrict_story_groups, GroupKind, TimeKind, TimeState, TimelineFilter, TimelineOverview,
 };
@@ -1895,13 +1892,14 @@ pub fn format_timeline_text(
     }
     let total = display.len();
     let page: &[usize] = display.get(window.start..window.end).unwrap_or(&[]);
-    if page.is_empty() {
+    // 这一页一条都落不到（offset 越界）：按实际 offset 说明情况，问题列表照常给出
+    let beyond = page.is_empty();
+    if beyond {
         out.push_str(&format!(
-            "共 {total} 条场景；offset={} 已超出范围（可用 0–{}），本页没有内容",
+            "共 {total} 条场景；offset={} 已超出范围（可用 0–{}），本页没有内容\n",
             window.start,
             total - 1
         ));
-        return out;
     }
 
     // 实体名录：ID → 显示名 / 类型；查不到名字时回退 ID（如未建档的 POV）
@@ -1994,50 +1992,59 @@ pub fn format_timeline_text(
         line
     };
 
-    match order {
-        TimelineOrder::Story => {
-            // 裁剪分组复用核心层：组序与组内顺序不变，间隔按留下的相邻时间组重算
-            let keep: BTreeSet<usize> = display.iter().copied().collect();
-            let shown: BTreeSet<usize> = page.iter().copied().collect();
-            for group in restrict_story_groups(&overview.story, &keep) {
-                let in_page: Vec<usize> = group
-                    .scenes
-                    .iter()
-                    .filter(|idx| shown.contains(idx))
-                    .copied()
-                    .collect();
-                if in_page.is_empty() {
-                    continue;
-                }
-                match group.kind {
-                    GroupKind::Dated => {
-                        let label = group
-                            .time
-                            .as_ref()
-                            .map(|t| t.label.as_str())
-                            .unwrap_or_default();
-                        out.push_str(&format!("[{label}]"));
-                        if group.scenes.len() > 1 {
-                            out.push_str(&format!("  {} 个场景同时发生", group.scenes.len()));
+    if !beyond {
+        match order {
+            TimelineOrder::Story => {
+                // 裁剪分组复用核心层：组序与组内顺序不变，间隔按留下的相邻时间组重算
+                let keep: BTreeSet<usize> = display.iter().copied().collect();
+                let shown: BTreeSet<usize> = page.iter().copied().collect();
+                for group in restrict_story_groups(&overview.story, &keep) {
+                    let in_page: Vec<usize> = group
+                        .scenes
+                        .iter()
+                        .filter(|idx| shown.contains(idx))
+                        .copied()
+                        .collect();
+                    if in_page.is_empty() {
+                        continue;
+                    }
+                    match group.kind {
+                        GroupKind::Dated => {
+                            let label = group
+                                .time
+                                .as_ref()
+                                .map(|t| t.label.as_str())
+                                .unwrap_or_default();
+                            out.push_str(&format!("[{label}]"));
+                            // 同一时间成组；跨页时组内只有一部分落在这一页，计数要分开说
+                            if in_page.len() == group.scenes.len() && group.scenes.len() > 1 {
+                                out.push_str(&format!("  {} 个场景同时发生", group.scenes.len()));
+                            } else if in_page.len() < group.scenes.len() {
+                                out.push_str(&format!(
+                                    "  共 {} 个场景同时发生（本页 {} 个）",
+                                    group.scenes.len(),
+                                    in_page.len()
+                                ));
+                            }
+                            if let Some(gap) = group.gap_days {
+                                out.push_str(&format!("  距上一时间点{}", format_span(gap)));
+                            }
+                            out.push('\n');
                         }
-                        if let Some(gap) = group.gap_days {
-                            out.push_str(&format!("  距上一时间点{}", format_span(gap)));
-                        }
+                        GroupKind::Unplaced => out.push_str("[时间无法定位]\n"),
+                        GroupKind::Unset => out.push_str("[未设置时间]\n"),
+                    }
+                    for idx in in_page {
+                        out.push_str(&scene_line(idx));
                         out.push('\n');
                     }
-                    GroupKind::Unplaced => out.push_str("[时间无法定位]\n"),
-                    GroupKind::Unset => out.push_str("[未设置时间]\n"),
-                }
-                for idx in in_page {
-                    out.push_str(&scene_line(idx));
-                    out.push('\n');
                 }
             }
-        }
-        TimelineOrder::Reading => {
-            for idx in page {
-                out.push_str(&scene_line(*idx));
-                out.push('\n');
+            TimelineOrder::Reading => {
+                for idx in page {
+                    out.push_str(&scene_line(*idx));
+                    out.push('\n');
+                }
             }
         }
     }
@@ -2045,7 +2052,8 @@ pub fn format_timeline_text(
     if with_issues {
         if !issues.is_empty() {
             out.push_str(&format!("\n时间问题 {} 条：\n", issues.len()));
-            for issue in issues {
+            // 问题行不受分页约束，封顶防止整条回执被长度闸截掉：超出部分提示缩小范围
+            for issue in issues.iter().take(MAX_ISSUE_LINES) {
                 let scene = if issue.scene.is_empty() {
                     "全书"
                 } else {
@@ -2058,26 +2066,78 @@ pub fn format_timeline_text(
                     format_brief(&issue.message, 120),
                 ));
             }
+            if issues.len() > MAX_ISSUE_LINES {
+                out.push_str(&format!(
+                    "- ……另有 {} 条未列出（用 has_issues / chapter / character 缩小范围）\n",
+                    issues.len() - MAX_ISSUE_LINES
+                ));
+            }
         } else if issue_note.is_none() {
             out.push_str("时间问题：无\n");
         }
         // 编译不可用已在头部注明（issue_note），不重复
     }
 
-    out.push_str(&format!(
-        "显示 {}–{} / 共 {} 条",
-        window.start + 1,
-        window.start + page.len(),
-        total
-    ));
-    let end = window.start + page.len();
-    if end < total {
+    if !beyond {
         out.push_str(&format!(
-            "；还有 {} 条未列出，传 offset={end} 查看后续",
-            total - end
+            "显示 {}–{} / 共 {} 条",
+            window.start + 1,
+            window.start + page.len(),
+            total
         ));
+        let end = window.start + page.len();
+        if end < total {
+            out.push_str(&format!(
+                "；还有 {} 条未列出，下一页从 offset={end} 开始",
+                total - end
+            ));
+        }
     }
     out
+}
+
+/// 时间线文本输出里最多列出的问题行数（其余给计数与缩小范围的提示）
+const MAX_ISSUE_LINES: usize = 50;
+
+/// 布尔参数：缺省 false；接受 true / false，也接受字符串 "true" / "false"
+/// （模型偶尔把布尔写成字符串）。其它类型报错而不是静默当成 false——`has_issues`
+/// 被吞掉时，「只看有问题的场景」会变成全书，模型却以为没有问题。
+fn bool_arg(arguments: &serde_json::Value, key: &str) -> Result<bool, String> {
+    let invalid =
+        |got: std::fmt::Arguments<'_>| format!("参数 {key} 须为布尔值（true / false），收到 {got}");
+    match arguments.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(value)) => Ok(*value),
+        Some(serde_json::Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(invalid(format_args!("「{text}」"))),
+        },
+        Some(other) => Err(invalid(format_args!("{other}"))),
+    }
+}
+
+/// 卷序号参数：缺省不限；须为 1 起的整数（字符串形式的整数同样接受）。
+/// 解析不了就报错——静默当成「不限」会把筛选结果悄悄换成全书。
+fn volume_arg(arguments: &serde_json::Value) -> Result<Option<u32>, String> {
+    let invalid =
+        |got: std::fmt::Arguments<'_>| format!("参数 volume 须为 1 起的卷序号，收到 {got}");
+    match arguments.get("volume") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(number)) => number
+            .as_u64()
+            .filter(|value| (1..=u32::MAX as u64).contains(value))
+            .map(|value| Some(value as u32))
+            .ok_or_else(|| invalid(format_args!("{number}"))),
+        Some(serde_json::Value::String(text)) => text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value >= 1)
+            .map(Some)
+            .ok_or_else(|| invalid(format_args!("「{text}」"))),
+        Some(other) => Err(invalid(format_args!("{other}"))),
+    }
 }
 
 pub struct GetStoryTimelineTool {
@@ -2168,14 +2228,8 @@ impl Tool for GetStoryTimelineTool {
                 ))
             }
         };
-        let include_issues = arguments
-            .get("include_issues")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let has_issues = arguments
-            .get("has_issues")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let include_issues = bool_arg(arguments, "include_issues")?;
+        let has_issues = bool_arg(arguments, "has_issues")?;
 
         let paths = self.ctx.paths();
         let index = crate::scene_index::build_scene_index(&paths)
@@ -2205,13 +2259,10 @@ impl Tool for GetStoryTimelineTool {
             .collect();
 
         let filter = TimelineFilter {
-            volume: get_u32_opt(arguments, "volume"),
+            volume: volume_arg(arguments)?,
             chapter: get_str_opt(arguments, "chapter"),
             character: get_str_opt(arguments, "character"),
-            character_confirmed_only: arguments
-                .get("character_confirmed_only")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            character_confirmed_only: bool_arg(arguments, "character_confirmed_only")?,
             pov: get_str_opt(arguments, "pov"),
             time_state,
             keyword: get_str_opt(arguments, "keyword"),
@@ -2225,19 +2276,13 @@ impl Tool for GetStoryTimelineTool {
 
         let paging = Page::from_args(arguments, 50, 200);
         let total = display.len();
-        if paging.is_beyond(total) {
-            // 头部统计之外明确说明越界，口径与其它列表工具一致
-            return Ok(format_timeline_text(
-                &overview,
-                order,
-                &display,
-                0..0,
-                false,
-                &[],
-                issue_note.as_deref(),
-            ));
-        }
-        let window = paging.window(total);
+        // 越界时窗口取在真实 offset 上的空页：回执据此报出实际的 offset，
+        // 且问题列表照常带上（编译已经跑过，没有理由丢掉）
+        let window = if paging.is_beyond(total) {
+            paging.offset..paging.offset
+        } else {
+            paging.window(total)
+        };
         Ok(format_timeline_text(
             &overview,
             order,
@@ -3521,8 +3566,79 @@ fragments = []
         assert!(out.contains("显示 8–8 / 共 8 条"), "{out}");
         assert!(out.contains("sc_06"), "{out}");
 
+        // 越界：报出调用方实际传的 offset，没有分页尾注
         let out = tool.execute(&serde_json::json!({"offset": 8})).unwrap();
-        assert!(out.contains("已超出范围"), "{out}");
+        assert!(out.contains("offset=8 已超出范围"), "{out}");
+        assert!(!out.contains("显示 "), "{out}");
+
+        // 跨页时同一时间组的计数分开说：共 2 个、本页 1 个
+        let out = tool
+            .execute(&serde_json::json!({"offset": 2, "limit": 1}))
+            .unwrap();
+        assert!(out.contains("共 2 个场景同时发生（本页 1 个）"), "{out}");
+        let out = tool
+            .execute(&serde_json::json!({"offset": 2, "limit": 2}))
+            .unwrap();
+        assert!(out.contains("  2 个场景同时发生"), "{out}");
+        assert!(!out.contains("本页"), "{out}");
+    }
+
+    /// 类型不对的参数报错，不再静默按缺省处理（`has_issues` 被吞掉会把「只看有
+    /// 问题的场景」变成全书）；字符串形式的 true / false 与卷序号宽容接受
+    #[test]
+    fn story_timeline_rejects_malformed_args_instead_of_ignoring() {
+        let tmp = setup_test_project();
+        write_timeline_fixture(tmp.path());
+        let tool = GetStoryTimelineTool::new(ToolContext::new(tmp.path().to_path_buf()));
+
+        let out = tool
+            .execute(&serde_json::json!({"has_issues": "true"}))
+            .unwrap();
+        assert!(out.contains("筛选命中 1 条"), "{out}");
+        assert!(out.contains("sc_05") && !out.contains("sc_03"), "{out}");
+        let out = tool
+            .execute(&serde_json::json!({"include_issues": "TRUE"}))
+            .unwrap();
+        assert!(out.contains("时间问题 1 条"), "{out}");
+        let out = tool
+            .execute(&serde_json::json!({"include_issues": "false"}))
+            .unwrap();
+        assert!(!out.contains("时间问题"), "{out}");
+
+        for (args, key) in [
+            (serde_json::json!({"has_issues": "yes"}), "has_issues"),
+            (serde_json::json!({"include_issues": 1}), "include_issues"),
+            (
+                serde_json::json!({"character_confirmed_only": []}),
+                "character_confirmed_only",
+            ),
+        ] {
+            let err = tool.execute(&args).unwrap_err();
+            assert!(err.contains(key) && err.contains("布尔"), "{args}: {err}");
+        }
+
+        for bad in [
+            serde_json::json!(-1),
+            serde_json::json!(0),
+            serde_json::json!(1.5),
+            serde_json::json!("abc"),
+            serde_json::json!(true),
+        ] {
+            let err = tool
+                .execute(&serde_json::json!({ "volume": bad }))
+                .unwrap_err();
+            assert!(err.contains("volume"), "{bad}: {err}");
+        }
+        // 夹具没有分卷：任何卷序号都筛不到场景，但参数本身合法
+        let out = tool.execute(&serde_json::json!({"volume": "1"})).unwrap();
+        assert!(out.contains("筛选命中 0 条"), "{out}");
+
+        // 越界页照样带上问题列表（编译已经跑过，没有理由丢掉）
+        let out = tool
+            .execute(&serde_json::json!({"offset": 8, "include_issues": true}))
+            .unwrap();
+        assert!(out.contains("offset=8 已超出范围"), "{out}");
+        assert!(out.contains("- sc_05 提示 scene_time_regression"), "{out}");
     }
 
     #[test]

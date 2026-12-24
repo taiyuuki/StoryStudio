@@ -1,5 +1,6 @@
 //! 编译编排 — parse → load KB → compile → 结构化结果
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -143,10 +144,11 @@ fn compile_with(
     };
 
     // 组装结果（诊断 → 场景的映射在忽略生效之后算，才与最终列表逐条对齐）
+    let reading_order = parse_output.ir.document.reading_index_map();
     let diag_scenes = diagnostics
         .0
         .iter()
-        .map(|d| diagnostic_scenes(d, &parse_output.ir, kb.as_ref()))
+        .map(|d| diagnostic_scenes(d, &parse_output.ir, kb.as_ref(), &reading_order))
         .collect();
     let stats = CompileStats {
         fragment_count: parse_output.ir.document.all_fragments().count(),
@@ -175,38 +177,41 @@ fn compile_with(
 ///   只有写下它的正文）。
 ///
 /// 只做确定性的归属，不推测：定位不到任何场景时返回空，调用方按「全书级问题」展示。
+/// `reading_order` 是调用方一次建好的阅读序索引表（逐键查 `reading_index` 是 O(n²)）。
 pub(crate) fn diagnostic_scenes(
     d: &story_compiler::Diagnostic,
     ir: &StoryIR,
     kb: Option<&KnowledgeBase>,
+    reading_order: &BTreeMap<story_ir::StableId, u32>,
 ) -> Vec<String> {
-    let reading_index = |id: &str| {
-        let id = story_ir::StableId::new_unchecked(id);
-        ir.document.reading_index(&id).unwrap_or(u32::MAX)
-    };
-    let mut scenes: Vec<String> = Vec::new();
+    let mut scenes: Vec<&str> = Vec::new();
     if let Some(id) = &d.loc.structure {
         if ir.document.get_scene(id).is_some() {
-            scenes.push(id.as_str().to_string());
+            scenes.push(id.as_str());
         }
     }
     if let Some(fragment) = &d.loc.fragment {
         if let Some(scene) = ir.document.scene_of_fragment(fragment) {
-            scenes.push(scene.as_str().to_string());
+            scenes.push(scene.as_str());
         }
     }
     if let (Some(assertion_id), Some(kb)) = (&d.loc.assertion, kb) {
         if let Some(assertion) = kb.get_assertion(assertion_id) {
             for evidence in kb.evidence_for(assertion) {
                 if let Some(scene) = ir.document.scene_of_fragment(&evidence.loc) {
-                    scenes.push(scene.as_str().to_string());
+                    scenes.push(scene.as_str());
                 }
             }
         }
     }
-    scenes.sort_by_key(|id| reading_index(id));
+    scenes.sort_by_key(|id| {
+        reading_order
+            .get(&story_ir::StableId::new_unchecked(*id))
+            .copied()
+            .unwrap_or(u32::MAX)
+    });
     scenes.dedup();
-    scenes
+    scenes.into_iter().map(str::to_string).collect()
 }
 
 /// 全量解析（错误归一化为 StudioError）
@@ -376,9 +381,10 @@ where
 /// 场景时间线的三类静态冲突（RFC-0009 时间坐标系的编排层检查）：
 ///
 /// - `scene_time_regression`：阅读序靠后的场景，可比时间反而更早。
-///   闪回/倒叙是合法叙事手段——回退场景的标题/功能含「回忆/闪回/倒叙/
-///   往事/当年」等标记时豁免（判定见 [`crate::timeline::is_flashback_scene`]，
-///   与时间线视图的叙事结构提示共用），其余报 Hint 提示核对。
+///   闪回/倒叙是合法叙事手段——回退场景或它的参照场景带倒叙 / 插叙标记
+///   （标题或叙事功能含回忆、闪回、倒叙、插叙等字样，判定见
+///   [`crate::timeline::is_flashback_scene`]，与时间线视图的叙事结构提示
+///   共用）时豁免，其余报 Hint 提示核对。
 ///   挂在时间回退的那个场景上。
 /// - `time_anchor_mismatch`：同一场景的数值时间（story_time）与历法标签锚
 ///   （story_time_anchor）折算后相差超过 1 年（仅单纪元可比；多纪元项目
@@ -399,6 +405,8 @@ fn check_timeline_conflicts(
     use story_compiler::{Diagnostic, DiagnosticSource, Severity, SourceLocation};
 
     let eras = crate::timeline::load_eras(paths);
+    // 阅读序索引一次建好：下面排序与定位都查它（逐键调 reading_index 是 O(n²)）
+    let reading_order = ir.document.reading_index_map();
 
     // 阅读序场景序列（含时间标注）
     let mut scenes: Vec<&story_ir::SceneNode> = ir
@@ -409,7 +417,7 @@ fn check_timeline_conflicts(
             _ => None,
         })
         .collect();
-    scenes.sort_by_key(|s| ir.document.reading_index(&s.id).unwrap_or(0));
+    scenes.sort_by_key(|s| reading_order.get(&s.id).copied().unwrap_or(0));
 
     let report = |diagnostics: &mut Diagnostics,
                   scene: &story_ir::SceneNode,

@@ -95,7 +95,7 @@ fn empty_project_has_an_empty_timeline() {
     story_project_format::init_project(dir.path(), "空书").unwrap();
     let root = dir.path().display().to_string();
 
-    let overview = commands::timeline_overview(root).unwrap();
+    let overview = tauri::async_runtime::block_on(commands::timeline_overview(root)).unwrap();
     assert!(overview.scenes.is_empty(), "{:?}", overview.scenes);
     assert!(overview.story.is_empty());
     assert_eq!(overview.stats.total, 0);
@@ -109,7 +109,7 @@ fn empty_project_has_an_empty_timeline() {
 fn overview_orders_reading_and_story() {
     let (_dir, root) = structure_project("雨夜行", SAME_TIME);
 
-    let overview = commands::timeline_overview(root).unwrap();
+    let overview = tauri::async_runtime::block_on(commands::timeline_overview(root)).unwrap();
     let ids: Vec<&str> = overview.scenes.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, ["sc_a", "sc_b", "sc_c"], "scenes 按阅读序");
     for (i, s) in overview.scenes.iter().enumerate() {
@@ -169,7 +169,7 @@ fn set_scene_story_time_round_trips_through_get_and_overview() {
     let detail = commands::get_scene(root.clone(), scene.clone()).unwrap();
     assert_eq!(detail.story_time, set, "get_scene 读到的 story_time 一致");
 
-    let overview = commands::timeline_overview(root).unwrap();
+    let overview = tauri::async_runtime::block_on(commands::timeline_overview(root)).unwrap();
     let entry = overview
         .scenes
         .iter()

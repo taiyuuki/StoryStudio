@@ -66,7 +66,7 @@ enum Commands {
         /// 只看指定时间状态的场景：dated=时间可比 / unplaced=无法定位 / unset=未设置
         #[arg(long, value_parser = ["dated", "unplaced", "unset"])]
         time_state: Option<String>,
-        /// 只看带时间相关诊断的场景（需要编译）
+        /// 只看带时间相关诊断的场景（需要编译；不能与 --no-check 同用）
         #[arg(long)]
         issues: bool,
         /// 标题 / 摘要 / ID 的关键词过滤（不区分大小写）
@@ -75,10 +75,15 @@ enum Commands {
         /// 跳过编译，不标注时间问题（默认会跑一次全书编译）
         #[arg(long)]
         no_check: bool,
-        /// 最多显示的场景数（省略 = 全部）
-        #[arg(long)]
-        limit: Option<usize>,
-        /// 输出 JSON：{ overview, indices, issues }
+        /// 最多显示的场景数（≥ 1；省略 = 全部）
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
+        /// 跳过前多少条场景（配合 --limit 翻页；文本输出的尾注会给出下一页的 offset）
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// 输出 JSON：{ overview, indices, issues, checked, note }。
+        /// indices 是当前顺序的展示序（阅读序下标；故事顺序下不是升序）；
+        /// --limit / --offset 只影响文本输出，JSON 始终给出完整结果
         #[arg(long)]
         json: bool,
     },
@@ -249,6 +254,7 @@ fn main() {
             keyword,
             no_check,
             limit,
+            offset,
             json,
         } => cmd_timeline(TimelineArgs {
             dir,
@@ -263,6 +269,7 @@ fn main() {
             keyword,
             no_check,
             limit,
+            offset,
             json,
         }),
         Commands::Export {
@@ -634,12 +641,19 @@ struct TimelineArgs {
     issues: bool,
     keyword: Option<String>,
     no_check: bool,
-    limit: Option<usize>,
+    limit: Option<u64>,
+    offset: usize,
     json: bool,
 }
 
 fn cmd_timeline(args: TimelineArgs) -> Result<(), StudioError> {
     use std::collections::BTreeSet;
+
+    if args.issues && args.no_check {
+        return Err(StudioError::Config(
+            "--issues 要靠编译判断时间问题，不能与 --no-check 同用".to_string(),
+        ));
+    }
 
     let timeline_order = match args.order.as_str() {
         "reading" => story_studio_lib::tools::TimelineOrder::Reading,
@@ -686,7 +700,7 @@ fn cmd_timeline(args: TimelineArgs) -> Result<(), StudioError> {
         pov: args.pov,
         time_state: timeline_state,
         keyword: args.keyword,
-        issues_only: args.issues && !args.no_check,
+        issues_only: args.issues,
     };
     let keep: BTreeSet<usize> = filter
         .matching_indices(&overview, &issue_scenes)
@@ -695,20 +709,32 @@ fn cmd_timeline(args: TimelineArgs) -> Result<(), StudioError> {
     let display = story_studio_lib::tools::timeline_display_order(&overview, timeline_order, &keep);
 
     if args.json {
+        // checked=false 时 issues 为空不代表「没有问题」：调用方据此区分
         let payload = serde_json::json!({
             "overview": overview,
             "indices": display,
             "issues": issues,
+            "checked": !args.no_check,
+            "note": issue_note,
         });
         let text = serde_json::to_string_pretty(&payload)
-            .map_err(|e| StudioError::Export(format!("JSON 序列化失败: {e}")))?;
+            .map_err(|e| StudioError::Config(format!("JSON 序列化失败: {e}")))?;
         println!("{text}");
         return Ok(());
     }
 
-    // 文本输出与 `get_story_timeline` 工具同一套排版；--limit 只影响展示窗口
-    let limit = args.limit.filter(|&n| n > 0);
-    let window = 0..display.len().min(limit.unwrap_or(display.len()));
+    // 文本输出与 `get_story_timeline` 工具同一套排版；--limit / --offset 只影响展示窗口
+    let total = display.len();
+    let limit = usize::try_from(args.limit.unwrap_or(u64::MAX))
+        .unwrap_or(usize::MAX)
+        .min(total);
+    let window = if args.offset >= total {
+        // 越界：空窗口落在调用方实际传的 offset 上，回执据此报出真实值
+        args.offset..args.offset
+    } else {
+        let start = args.offset;
+        start..start.saturating_add(limit).min(total)
+    };
     let text = story_studio_lib::tools::format_timeline_text(
         &overview,
         timeline_order,

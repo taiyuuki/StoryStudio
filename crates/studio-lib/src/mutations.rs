@@ -2014,6 +2014,9 @@ pub fn update_scene(
 /// 桌面端时间线视图的快捷编辑入口。只改 `structure.toml` 里该场景的
 /// `story_time`：不动章节顺序、不动正文；写入走 [`update_scene`] 的原子落盘，
 /// 调用方（Tauri 命令 / 工具闸门）负责持项目写锁。返回落盘后的故事时间。
+///
+/// 值没变就不落盘（表单原样点一次保存是常态）：重写 structure.toml 既会惊动
+/// 文件监听、让整棵树白刷新一轮，也会抹掉作者在这个文件里手写的注释。
 pub fn set_scene_story_time(
     paths: &ProjectPaths,
     scene_id: &str,
@@ -2027,11 +2030,17 @@ pub fn set_scene_story_time(
     }
     let resolved =
         resolve_story_time(paths, scene_id, anchor_raw, gap_raw).map_err(StudioError::Config)?;
-    let update = SceneUpdate {
-        story_time: Some(resolved.clone()),
-        ..SceneUpdate::default()
+    let Some(scene) = load_structure(paths)?.scene.remove(scene_id) else {
+        return Err(StudioError::NotFound(format!("场景 '{scene_id}' 不存在")));
     };
-    update_scene(paths, scene_id, &update)?;
+    let current = scene.story_time.filter(|def| !is_empty_story_time(def));
+    if current != resolved {
+        let update = SceneUpdate {
+            story_time: Some(resolved.clone()),
+            ..SceneUpdate::default()
+        };
+        update_scene(paths, scene_id, &update)?;
+    }
     Ok(resolved)
 }
 

@@ -340,8 +340,98 @@ impl DocumentGraph {
         None
     }
 
+    /// 全体场景与片段的阅读序拓扑索引表，一次遍历建好。
+    ///
+    /// 与 [`reading_index`](Self::reading_index) 同一序号口径；要反复查多个节点时
+    /// 用它——`reading_index` 每次调用都重走一遍全树，逐键调用是 O(n²)。
+    pub fn reading_index_map(&self) -> BTreeMap<StableId, u32> {
+        let mut map = BTreeMap::new();
+        let Some(book_id) = self
+            .nodes
+            .iter()
+            .find_map(|(bid, n)| matches!(n, DocNode::Book(_)).then_some(bid))
+        else {
+            return map;
+        };
+        let mut idx = 0u32;
+        for ch_id in self.children_of(book_id) {
+            for sc_id in self.scenes_of_chapter(ch_id) {
+                map.insert(sc_id.clone(), idx);
+                idx += 1;
+                for fr_id in self.fragments_of_scene(sc_id) {
+                    map.insert(fr_id.clone(), idx);
+                    idx += 1;
+                }
+            }
+        }
+        map
+    }
+
     /// 获取某 Scene 下的所有 Fragment
     pub fn fragments_of_scene(&self, scene_id: &StableId) -> &[StableId] {
         self.children_of(scene_id)
+    }
+}
+
+#[cfg(test)]
+mod reading_order_tests {
+    use super::*;
+
+    fn id(s: &str) -> StableId {
+        StableId::new_unchecked(s)
+    }
+
+    /// 索引表与逐个查询同一序号：章 → 场景 → 片段展平，场景排在自己的片段之前
+    #[test]
+    fn index_map_matches_single_lookups() {
+        let mut doc = DocumentGraph::new();
+        doc.insert(DocNode::Book(BookNode {
+            id: id("b_root"),
+            title: "t".into(),
+            symbol: None,
+        }));
+        doc.insert(DocNode::Chapter(ChapterNode {
+            id: id("ch_01"),
+            title: "一".into(),
+            symbol: None,
+            prev: None,
+            next: None,
+            story_time_span: None,
+        }));
+        doc.set_children(id("b_root"), vec![id("ch_01")]);
+        doc.set_children(id("ch_01"), vec![id("sc_01"), id("sc_02")]);
+        for (sid, frags) in [("sc_01", vec!["f_01", "f_02"]), ("sc_02", vec![])] {
+            doc.insert(DocNode::Scene(SceneNode {
+                id: id(sid),
+                chapter: id("ch_01"),
+                title: None,
+                symbol: None,
+                prev: None,
+                next: None,
+                pov: None,
+                story_time: None,
+                story_time_anchor: None,
+                story_time_gap: None,
+                mood: None,
+                function: None,
+                summary: None,
+            }));
+            doc.set_children(id(sid), frags.iter().map(|f| id(f)).collect());
+            for f in frags {
+                doc.insert(DocNode::Fragment(FragmentNode::new(id(f), String::new())));
+            }
+        }
+
+        let map = doc.reading_index_map();
+        assert_eq!(map.len(), 4, "两个场景 + 两个片段；章节不占阅读序号");
+        for (node_id, index) in &map {
+            assert_eq!(doc.reading_index(node_id), Some(*index));
+        }
+        assert_eq!(map[&id("sc_01")], 0);
+        assert_eq!(map[&id("f_01")], 1);
+        assert_eq!(map[&id("f_02")], 2);
+        assert_eq!(map[&id("sc_02")], 3);
+        assert!(!map.contains_key(&id("ch_01")), "章节不占阅读序号");
+        assert!(doc.reading_index(&id("ch_01")).is_none());
     }
 }

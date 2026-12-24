@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use story_project_format::structure_toml::StoryTimeDef;
@@ -264,16 +265,23 @@ fn format_numeric(year: i32, month: Option<u8>, day: Option<u8>) -> String {
 // 构建
 // ============================================================================
 
-/// 构建全书场景索引。structure.toml 缺失或损坏才失败；其余数据源缺失按空处理
-/// 并记入 warnings（索引是只读的概览，不该被单个坏文件拖垮）。
+/// 构建全书场景索引。structure.toml 缺失或损坏才失败；其余数据源不存在按空处理，
+/// 存在但解析不了则按空处理并记入 warnings（卷 / 纪元悄悄失效必须让作者看得见；
+/// 索引是只读的概览，不该被单个坏文件拖垮）。
 pub fn build_scene_index(paths: &ProjectPaths) -> Result<SceneIndex, StudioError> {
     let structure = crate::mutations::load_structure(paths)?;
-    let eras = timeline::load_eras(paths);
-    let (volumes, chapter_volumes) = load_volumes(paths);
+    let mut warnings = Vec::new();
+    let eras = read_optional_toml::<story_project_format::TimelineFile>(
+        &paths.worldview_timeline_toml(),
+        "worldview/timeline.toml",
+        &mut warnings,
+    )
+    .map(|t| t.eras)
+    .unwrap_or_default();
+    let (volumes, chapter_volumes) = load_volumes(paths, &mut warnings);
     let entities = load_entities(paths);
     let lookup = EntityLookup::new(&entities);
 
-    let mut warnings = Vec::new();
     let anchor_roles = collect_anchor_roles(paths, &structure, &lookup, &mut warnings);
 
     let mut chapters = Vec::new();
@@ -344,21 +352,39 @@ pub fn build_scene_index(paths: &ProjectPaths) -> Result<SceneIndex, StudioError
     })
 }
 
+/// 读一个可选的 TOML 数据源：文件不存在或为空 = 没有这项数据（静默）；
+/// 存在但解析不了 → 记 warning 后按空处理。
+fn read_optional_toml<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> Option<T> {
+    let content = std::fs::read_to_string(path).ok()?;
+    if content.trim().is_empty() {
+        return None;
+    }
+    match toml::from_str(&content) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            warnings.push(format!("{label} 解析失败，按空处理：{err}"));
+            None
+        }
+    }
+}
+
 /// 卷与章 → 卷映射。读取 outline.toml 的卷与 chapters.toml 的 `chapter_id` /
 /// `volume_order`；遗留卷副本用 `unify_volumes` 在内存里对齐，**不落盘**
 /// （迁移落盘是 `load_chapters_unified` 的事，只读查询不该顺手改项目文件）。
-fn load_volumes(paths: &ProjectPaths) -> (Vec<VolumeBrief>, BTreeMap<String, u32>) {
-    let read = |path: std::path::PathBuf| {
-        std::fs::read_to_string(path)
-            .ok()
-            .filter(|c| !c.trim().is_empty())
-    };
-    let mut chapters = read(paths.chapters_toml())
-        .and_then(|c| ChaptersFile::from_toml_str(&c).ok())
-        .unwrap_or_default();
-    let mut outline = read(paths.outline_toml())
-        .and_then(|c| OutlineFile::from_toml_str(&c).ok())
-        .unwrap_or_default();
+fn load_volumes(
+    paths: &ProjectPaths,
+    warnings: &mut Vec<String>,
+) -> (Vec<VolumeBrief>, BTreeMap<String, u32>) {
+    let mut chapters =
+        read_optional_toml::<ChaptersFile>(&paths.chapters_toml(), "chapters.toml", warnings)
+            .unwrap_or_default();
+    let mut outline =
+        read_optional_toml::<OutlineFile>(&paths.outline_toml(), "outline.toml", warnings)
+            .unwrap_or_default();
     let _remap = story_project_format::unify_volumes(&mut outline, &mut chapters);
 
     let volumes = story_project_format::unified_groups(&outline)
@@ -1787,6 +1813,40 @@ fragments = []
             std::fs::read_to_string(paths.outline_toml()).unwrap(),
             "title = \"灯\"\n"
         );
+    }
+
+    /// 卷 / 纪元文件损坏时不静默：索引照常建出来，warnings 点名文件；
+    /// 文件不存在则没有任何提示
+    #[test]
+    fn corrupt_optional_sources_are_reported_not_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_project(tmp.path(), "坏配置").unwrap();
+        let paths = ProjectPaths::new(tmp.path());
+        std::fs::create_dir_all(paths.worldview_dir()).unwrap();
+        std::fs::write(paths.chapters_toml(), "[[chapters\n").unwrap();
+        std::fs::write(paths.outline_toml(), "[[volumes]]\nname = 1\n").unwrap();
+        std::fs::write(paths.worldview_timeline_toml(), "eras = [\"创世\"\n").unwrap();
+
+        let index = build_scene_index(&paths).unwrap();
+        let joined = index.warnings.join("\n");
+        assert!(
+            joined.contains("worldview/timeline.toml 解析失败"),
+            "{joined}"
+        );
+        assert!(joined.contains("chapters.toml 解析失败"), "{joined}");
+        assert!(joined.contains("outline.toml 解析失败"), "{joined}");
+        assert!(index.volumes.is_empty() && index.eras.is_empty());
+
+        // 三个文件都不存在：按「没有这项数据」处理，不产生 warning
+        for path in [
+            paths.chapters_toml(),
+            paths.outline_toml(),
+            paths.worldview_timeline_toml(),
+        ] {
+            std::fs::remove_file(path).unwrap();
+        }
+        let index = build_scene_index(&paths).unwrap();
+        assert!(index.warnings.is_empty(), "{:?}", index.warnings);
     }
 
     impl SceneEntry {

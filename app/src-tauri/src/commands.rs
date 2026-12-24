@@ -140,11 +140,16 @@ pub fn update_scene(root: String, scene_id: String, patch: ScenePatchDto) -> R<V
 }
 
 /// 全书故事时间线总览（只读）。读命令不加写闸——与既有约定一致：写入是
-/// 原子替换，读到的永远是完整一代数据。构建索引只读片段 frontmatter，不读正文。
+/// 原子替换，读到的永远是完整一代数据。构建索引只读片段 frontmatter、不读正文，
+/// 但要逐个打开片段文件（长篇数千个）：放进线程池，不占主线程（同 `peek_projects`）。
 #[tauri::command]
-pub fn timeline_overview(root: String) -> R<lib::scene_index::TimelineOverview> {
-    let index = lib::build_scene_index(&paths(&root)).map_err(e)?;
-    Ok(lib::timeline_overview(&index))
+pub async fn timeline_overview(root: String) -> R<lib::scene_index::TimelineOverview> {
+    tauri::async_runtime::spawn_blocking(move || -> R<lib::scene_index::TimelineOverview> {
+        let index = lib::build_scene_index(&paths(&root)).map_err(e)?;
+        Ok(lib::timeline_overview(&index))
+    })
+    .await
+    .map_err(|err| format!("时间线索引任务异常结束：{err}"))?
 }
 
 /// 设置场景的故事时间（写闸内）：解析 / 合并 / 校验 /「同上」继承与 Agent 的

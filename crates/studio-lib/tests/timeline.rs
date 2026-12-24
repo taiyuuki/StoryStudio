@@ -1021,6 +1021,48 @@ fragments = []
     );
 }
 
+/// 时间没变就不重写 structure.toml（表单原样点保存是常态）：重写既惊动文件监听，
+/// 也会把作者手写的排版与注释抹成序列化器的输出
+#[test]
+fn setting_the_same_story_time_leaves_the_file_untouched() {
+    let book = sample_book();
+    let path = book.paths.structure_toml();
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert!(before.contains("story_time = { year = 1023, month = 3 }"));
+
+    // 同一个时间再存一次（数值写法不同、折算后相同）
+    let stored = mutations::set_scene_story_time(&book.paths, "sc_01", Some("1023-3"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!((stored.year, stored.month), (Some(1023), Some(3)));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        before,
+        "同值不落盘"
+    );
+
+    // 只把间隔清掉（本就没有间隔）：仍然没有变化，不落盘
+    mutations::set_scene_story_time(&book.paths, "sc_01", None, Some("")).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // 值真的变了才写
+    let stored = mutations::set_scene_story_time(&book.paths, "sc_01", Some("1023-4"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.month, Some(4));
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // 场景不存在：报 NotFound，同样不落盘
+    let after = std::fs::read_to_string(&path).unwrap();
+    let err =
+        mutations::set_scene_story_time(&book.paths, "sc_missing", Some("1023"), None).unwrap_err();
+    assert!(
+        matches!(err, story_studio_lib::StudioError::NotFound(_)),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+}
+
 /// 删除场景后索引与排布随之刷新，不残留幽灵场景
 #[test]
 fn deleting_scene_refreshes_timeline() {

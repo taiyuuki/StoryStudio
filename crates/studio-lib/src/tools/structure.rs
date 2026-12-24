@@ -25,8 +25,9 @@ impl Tool for CompileCheckTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: "compile_check".into(),
-            description: "运行编译器，返回诊断结果（错误/警告/提示），并附加时间线连续性校验：\
-            按阅读序比较各场景的 story_time，时间倒流会报 timeline_regression 警告。\
+            description: "运行编译器，返回诊断结果（错误/警告/提示）。\
+            场景故事时间的回退、间隔脱节等时间问题也在其中（code 以 scene_time_regression / \
+            time_gap_mismatch 等开头），与桌面端一致性检查同结论。\
             一轮修改后调用，核对改动的一致性。"
                 .into(),
             parameters: no_args(),
@@ -34,12 +35,14 @@ impl Tool for CompileCheckTool {
     }
 
     fn execute(&self, _arguments: &serde_json::Value) -> Result<String, String> {
+        // 时间线问题不再另跑一套连续性校验：编译器的时间线检查（规则开关、单条忽略、
+        // 倒叙豁免都在编译结果里生效）已经产出 scene_time_regression 等诊断，与桌面端
+        // 一致性检查同一份数据；此前附加的那套校验按另一套优先级比较、不认倒叙豁免，
+        // 也不理会被关闭的规则，同一个回退会在两个入口得出不同结论。
         let result = crate::compile::compile_project(&self.ctx.project_dir)
             .map_err(|e| format!("编译失败: {e}"))?;
         let diagnostics = result.diagnostics;
-        // 时间线倒流校验（依赖纪元表，附在编译器之后一并报告）
-        let timeline = crate::timeline::continuity_warnings(&self.ctx.paths());
-        if diagnostics.is_empty() && timeline.is_empty() {
+        if diagnostics.is_empty() {
             return Ok("编译通过，无诊断问题。".to_string());
         }
 
@@ -75,12 +78,6 @@ impl Tool for CompileCheckTool {
         }
         for h in &hints {
             report.push_str(&format!("  💡 HINT [{}]: {}\n", h.code, h.message));
-        }
-        if !timeline.is_empty() {
-            report.push_str(&format!("时间线连续性: {} 处疑似倒流\n", timeline.len()));
-            for w in &timeline {
-                report.push_str(&format!("  ⚠️ WARNING [timeline_regression]: {w}\n"));
-            }
         }
         Ok(report)
     }

@@ -1,4 +1,4 @@
-//! 时间线工具 — 纪元加载与锚点序数解析（continuity 基础设施），
+//! 时间线工具 — 纪元加载与锚点序数解析，
 //! 以及全书时间线的排布语义（步进分类、倒叙标记、时间诊断归类）。
 //!
 //! 设计要点：检查靠拓扑序与间隔，历法只管比较与展示。
@@ -13,7 +13,8 @@
 use serde::{Deserialize, Serialize};
 use story_project_format::{ProjectPaths, WorldviewSectionFile};
 
-/// 纪元跨度基数：只要年份数值 < 10_000_000，跨纪元比较恒正确
+/// 纪元跨度基数：每个纪元预留 10_000 个年份的序数空间——年份数值 < 10_000 时
+/// 跨纪元比较恒正确（再大的年份会越进下一个纪元的区间）
 pub const ERA_SPAN: i64 = 100_000_000;
 
 /// 从 worldview/timeline.toml 读取有序纪元表（文件缺失/解析失败返回空表）
@@ -28,8 +29,8 @@ pub fn load_eras(paths: &ProjectPaths) -> Vec<String> {
 
 /// 把时间锚解析为可比较序数。
 ///
-/// - `1023` / `1023-9` / `1023-9-15` → 单纪元数值
-/// - `灵历3217` / `灵历3217-9` / `灵历3217年` → 纪元位置 × 跨度 + 年月日
+/// - `1023` / `1023-9` / `1023-9-15` / `1023年9月15日` → 单纪元数值
+/// - `灵历3217` / `灵历3217-9` / `灵历3217年9月15日` → 纪元位置 × 跨度 + 年月日
 /// - 其余（"某年""很久以前"等模糊描述）→ None（合法，仅展示）
 pub fn anchor_ordinal(anchor: &str, eras: &[String]) -> Option<i64> {
     let t = anchor.trim();
@@ -56,23 +57,37 @@ pub fn anchor_ordinal(anchor: &str, eras: &[String]) -> Option<i64> {
     None
 }
 
-/// `year[-month[-day]]` → 序数。容忍「年」字与无数字后缀
+/// `year[-month[-day]]` 与其中文写法（"1023年9月15日"）→ 序数。
+/// 容忍「年」「月」字、分隔符与无数字后缀
 /// （"1025年春"按 1025 年计，季节词暂不参与比较）
 fn ymd_ordinal(s: &str, era_idx: i64) -> Option<i64> {
     let year_str = leading_num(s)?;
     let year: i64 = year_str.parse().ok()?;
-    let after_year = s[year_str.len()..]
-        .trim_start_matches('年')
-        .trim_start_matches('-');
+    let after_year = trim_seps(
+        s[year_str.len()..]
+            .trim_start_matches(' ')
+            .trim_start_matches('年'),
+    );
     let month_str = leading_num(after_year);
     let month: i64 = month_str.as_ref().and_then(|m| m.parse().ok()).unwrap_or(0);
+    // 月后要剥「月」字再读日："3217年9月15日" 此前读不到日，与 "3217年9月" 同序数
     let after_month = month_str
-        .map(|m| after_year[m.len()..].trim_start_matches('-'))
+        .map(|m| {
+            after_year[m.len()..]
+                .trim_start_matches(' ')
+                .trim_start_matches('月')
+        })
+        .map(trim_seps)
         .unwrap_or(after_year);
     let day: i64 = leading_num(after_month)
         .and_then(|d| d.parse().ok())
         .unwrap_or(0);
     Some(era_idx * ERA_SPAN + year * YEAR_DIGITS + month * 100 + day)
+}
+
+/// 年月日之间的分隔符（可有可无）
+fn trim_seps(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t', '-', '/', '.', '／'])
 }
 
 /// 开头的连续数字段
@@ -335,79 +350,6 @@ mod tests {
         assert_eq!(anchor_ordinal("不存在的纪元5", &e), None);
         assert_eq!(anchor_ordinal("开元三年", &e), None, "中文数字年暂不支持");
     }
-}
-
-/// 场景时间连续性校验（compile_check 附加报告）。
-///
-/// 按阅读序（章→场景）遍历，可比序数（绝对历法或可解析的历法标签锚）
-/// 出现倒退 → 返回警告行。模糊标签（「某个雨夜」）按既有设计跳过；
-/// gap 为自由文本暂不参与。返回给 compile_check 拼接的 Warning 行。
-pub fn continuity_warnings(paths: &ProjectPaths) -> Vec<String> {
-    let eras = load_eras(paths);
-    let Ok(content) = std::fs::read_to_string(paths.structure_toml()) else {
-        return Vec::new();
-    };
-    let Ok(structure) = story_project_format::StructureFile::from_toml_str(&content) else {
-        return Vec::new();
-    };
-
-    let mut warnings = Vec::new();
-    // (scene_id, 展示锚文本, 序数)：记录最近一个可比场景
-    let mut last: Option<(String, String, i64)> = None;
-    for ch_id in &structure.book.chapters {
-        let Some(ch) = structure.chapter.get(ch_id) else {
-            continue;
-        };
-        for sc_id in &ch.scenes {
-            let Some(sc) = structure.scene.get(sc_id) else {
-                continue;
-            };
-            // 绝对历法优先（拼成数字锚走同一折算），否则用历法标签锚
-            // 数值锚优先（拼成数字形态走同一折算），否则用历法标签锚
-            let anchor = sc.story_time.as_ref().and_then(|t| {
-                if t.year.is_some() {
-                    let year = t.year.unwrap_or(0);
-                    Some(match (&t.month, &t.day) {
-                        (Some(m), Some(d)) => format!("{year}-{m}-{d}"),
-                        (Some(m), None) => format!("{year}-{m}"),
-                        _ => year.to_string(),
-                    })
-                } else {
-                    t.anchor.clone()
-                }
-            });
-            let Some(anchor) = anchor else { continue };
-            let Some(ord) = anchor_ordinal(&anchor, &eras) else {
-                continue; // 模糊锚：合法，仅展示不比较
-            };
-            if let Some((last_sc, last_anchor, last_ord)) = &last {
-                if ord < *last_ord {
-                    warnings.push(format!(
-                        "场景 {sc_id}「{}」的时间锚（{anchor}）早于前一可比较场景 {last_sc}（{last_anchor}）——叙事时间疑似倒流，请核对 story_time / story_time_anchor",
-                        sc.title.as_deref().unwrap_or("无标题")
-                    ));
-                }
-            }
-            last = Some((sc_id.clone(), anchor, ord));
-        }
-    }
-    warnings
-}
-
-#[cfg(test)]
-mod continuity_tests {
-    use super::*;
-
-    fn setup() -> (tempfile::TempDir, ProjectPaths) {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = ProjectPaths::new(tmp.path());
-        std::fs::create_dir_all(paths.fragments_dir()).unwrap();
-        (tmp, paths)
-    }
-
-    fn write_structure(paths: &ProjectPaths, toml: &str) {
-        std::fs::write(paths.structure_toml(), toml).unwrap();
-    }
 
     #[test]
     fn anchor_ordinals_cover_numeric_and_era_labels() {
@@ -422,79 +364,30 @@ mod continuity_tests {
         assert_eq!(anchor_ordinal("某个雨夜", &eras), None, "模糊锚不比较");
     }
 
+    /// 各种写法折算到同一序数：连字符、中文年月日、带空格
     #[test]
-    fn continuity_flags_regression_and_skips_ambiguous() {
-        let (_tmp, paths) = setup();
-        write_structure(
-            &paths,
-            r#"[book]
-id = "b_root"
-title = "t"
-chapters = ["ch_01"]
-
-[chapter.ch_01]
-title = "第一章"
-scenes = ["sc_1", "sc_2", "sc_3", "sc_4"]
-
-[scene.sc_1]
-title = "起"
-fragments = []
-story_time = { year = 1024, month = 5, day = 1 }
-
-[scene.sc_2]
-title = "承"
-fragments = []
-story_time = { year = 1024, month = 5, day = 3 }
-
-[scene.sc_3]
-title = "转"
-fragments = []
-story_time = { year = 1024, month = 5, day = 2 }
-
-[scene.sc_4]
-title = "模糊"
-fragments = []
-story_time = { anchor = "某个雨夜" }
-"#,
+    fn anchor_spellings_agree_on_one_ordinal() {
+        let e = eras();
+        let dashed = anchor_ordinal("灵历3217-9-15", &e).unwrap();
+        assert_eq!(anchor_ordinal("灵历3217年9月15日", &e), Some(dashed));
+        assert_eq!(anchor_ordinal("灵历3217年9月15", &e), Some(dashed));
+        assert_eq!(anchor_ordinal("灵历3217 年 9 月 15 日", &e), Some(dashed));
+        assert_eq!(
+            anchor_ordinal("1023年9月15日", &e),
+            anchor_ordinal("1023-9-15", &e)
         );
-        let ws = continuity_warnings(&paths);
-        assert_eq!(ws.len(), 1, "{ws:?}");
-        assert!(ws[0].contains("sc_3"), "{}", ws[0]);
-        assert!(ws[0].contains("倒流"), "{}", ws[0]);
-    }
-
-    #[test]
-    fn continuity_allows_forward_and_era_labels() {
-        let (_tmp, paths) = setup();
-        std::fs::create_dir_all(paths.root().join("worldview")).unwrap();
-        std::fs::write(
-            paths.worldview_timeline_toml(),
-            "eras = [\"创世\", \"灵历\"]",
-        )
-        .unwrap();
-        write_structure(
-            &paths,
-            r#"[book]
-id = "b_root"
-title = "t"
-chapters = ["ch_01"]
-
-[chapter.ch_01]
-title = "第一章"
-scenes = ["sc_1", "sc_2"]
-
-[scene.sc_1]
-title = "旧纪元"
-fragments = []
-story_time_anchor = "创世9998年"
-
-[scene.sc_2]
-title = "新纪元"
-fragments = []
-story_time_anchor = "灵历3年"
-"#,
+        // 同月不同日不再被当成同一时间
+        assert!(
+            anchor_ordinal("灵历3217年9月10日", &e).unwrap() < dashed,
+            "日参与比较"
         );
-        assert!(continuity_warnings(&paths).is_empty(), "跨纪元前进合法");
+        // 没有日：月精度；季节词仍不参与
+        assert_eq!(
+            anchor_ordinal("灵历3217年9月", &e),
+            anchor_ordinal("灵历3217-9", &e)
+        );
+        assert_eq!(anchor_ordinal("1025年春", &e), anchor_ordinal("1025", &e));
+        assert_eq!(anchor_ordinal("1025 年", &e), anchor_ordinal("1025", &e));
     }
 }
 
