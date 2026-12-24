@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, toRef, watch } from 'vue'
 import { useVirtualList } from '@vueuse/core'
 import TimelineCard from './TimelineCard.vue'
 import TimelineFilters from './TimelineFilters.vue'
@@ -35,9 +35,13 @@ function estimateHeight(row: TimelineRow, expandedId: string | null): number {
     return row.scene.id === expandedId ? 480 : 104
 }
 
-const { list, containerProps, wrapperProps, scrollTo } = useVirtualList(timeline.rows, {
+// 行列表必须以引用（而不是解包后的数组）交给虚拟列表：store 属性取出来的是当时的
+// 快照数组，索引加载完成、筛选或切换顺序后列表不会再更新（首屏拿到的还是空数组）
+const rows = toRef(timeline, 'rows')
+
+const { list, containerProps, wrapperProps, scrollTo } = useVirtualList(rows, {
     itemHeight: (index: number) => {
-        const row = timeline.rows[index]
+        const row = rows.value[index]
 
         return estimateHeight(row, timeline.selectedId)
     },
@@ -131,30 +135,63 @@ onBeforeUnmount(() => {
 // ── 键盘漫游：卡片间移动焦点 ────────────────────────────────
 function onListKeydown(e: KeyboardEvent): void {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return
+    // 焦点在展开卡片的表单 / 控件里时，方向键与 Home / End 归它们自己（移动光标、改下拉）
+    if ((e.target as HTMLElement).closest?.('.tl-card-body, input, textarea, select')) return
     const rootEl = containerProps.ref.value
     const cur = (e.target as HTMLElement).closest<HTMLElement>('[data-scene-id]')
     if (!rootEl || !cur) return
+    if (e.key === 'Home' || e.key === 'End') {
+        // 整条列表的首 / 末卡片：虚拟列表里它们多半还没渲染，先把窗口滚过去再聚焦
+        e.preventDefault()
+        const target = e.key === 'Home' ? firstCardRow() : lastCardRow()
+        if (target < 0) return
+        scrollTo(target)
+        void nextTick(() => {
+            const rendered = rootEl.querySelectorAll<HTMLElement>('[data-scene-id]')
+            const card = e.key === 'Home' ? rendered[0] : rendered[rendered.length - 1]
+            card?.focus()
+        })
+
+        return
+    }
     const cards = [...rootEl.querySelectorAll<HTMLElement>('[data-scene-id]')]
     const i = cards.indexOf(cur)
-    let next: HTMLElement | null = null
-    if (e.key === 'ArrowDown') next = cards[i + 1] ?? null
-    else if (e.key === 'ArrowUp') next = cards[i - 1] ?? null
-    else if (e.key === 'Home') next = cards[0] ?? null
-    else next = cards[cards.length - 1] ?? null
+    const next = e.key === 'ArrowDown' ? cards[i + 1] ?? null : cards[i - 1] ?? null
     if (!next) return
     e.preventDefault()
     next.focus()
     next.scrollIntoView({ block: 'nearest' })
 }
 
+/** 全书第一张 / 最后一张卡片所在行的下标（没有卡片时为 -1） */
+function firstCardRow(): number {
+    return timeline.rows.findIndex(r => r.kind === 'card')
+}
+
+function lastCardRow(): number {
+    for (let i = timeline.rows.length - 1; i >= 0; i--) {
+        if (timeline.rows[i].kind === 'card') return i
+    }
+
+    return -1
+}
+
 // 漫游 tabindex：有选中卡时只它可 Tab，否则首卡可 Tab
 const cardIds = computed(() =>
     timeline.rows.filter(r => r.kind === 'card').map(r => r.scene.id))
 
-function tabindexOf(id: string): number {
-    if (timeline.selectedId) return timeline.selectedId === id ? 0 : -1
+/** Tab 落点：选中的卡片；没有选中（或选中的被筛掉）时，是当前渲染出来的第一张卡。
+ *  虚拟列表只渲染视野附近的行——只认全书第一张的话，滚离顶部后列表里没有任何
+ *  卡片能被 Tab 到，键盘用户进不来 */
+const tabStopId = computed<string | null>(() => {
+    // 收窄写进同一个回调（Volar 不把类型收窄带进后续的嵌套函数）
+    const rendered = list.value.flatMap(x => x.data.kind === 'card' ? [x.data.scene.id] : [])
 
-    return cardIds.value[0] === id ? 0 : -1
+    return rendered.includes(timeline.selectedId ?? '') ? timeline.selectedId : rendered[0] ?? null
+})
+
+function tabindexOf(id: string): number {
+    return tabStopId.value === id ? 0 : -1
 }
 
 // ── 卡片动作 ────────────────────────────────────────────────

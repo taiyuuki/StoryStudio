@@ -342,7 +342,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
             const storyTime = await api.setSceneStoryTime(root.value, sceneId, anchor, gap)
             patchSceneLocal(sceneId, { storyTime })
-            indexVersion.value++   // 片段 frontmatter 落盘，时间线随之过期
+            indexVersion.value++   // 时间写进 structure.toml（不经文件监听），时间线索引随之过期
             scheduleCompile()
 
             return true

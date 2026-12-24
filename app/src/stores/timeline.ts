@@ -230,7 +230,7 @@ export const useTimelineStore = defineStore('timeline', () => {
         if (!result?.ok) return map
         for (const d of result.diagnostics) {
             if (!d.timeRelated) continue
-            for (const id of d.scenes) {
+            for (const id of d.scenes ?? []) {
                 const list = map.get(id)
                 if (list) list.push(d)
                 else map.set(id, [d])

@@ -150,6 +150,31 @@ const formTarget = computed(() => ({
         }
         : null,
 }))
+
+/** 事件是否发生在展开后的详情区或卡片内的交互控件上（名单、问题、设定表单）。
+ *  这些点击 / 按键各归其主：若冒泡到根节点被当成「收起」或「进入正文」，
+ *  作者刚点进输入框卡片就关上了，在表单里按回车 / 双击选词也会被劫持 */
+function insideDetail(e: Event): boolean {
+    const target = e.target as HTMLElement | null
+
+    return !!target?.closest('.tl-card-body, button, a, input, textarea, select')
+}
+
+function onCardClick(e: MouseEvent): void {
+    if (insideDetail(e)) return
+    emit('toggle')
+}
+
+function onCardDblclick(e: MouseEvent): void {
+    if (insideDetail(e)) return
+    emit('enter')
+}
+
+function onToggleKey(e: KeyboardEvent): void {
+    if (insideDetail(e)) return
+    e.preventDefault()
+    emit('toggle')
+}
 </script>
 
 <template>
@@ -161,10 +186,10 @@ const formTarget = computed(() => ({
     :aria-expanded="expanded"
     :aria-current="editing ? 'true' : undefined"
     :data-scene-id="scene.id"
-    @click="emit('toggle')"
-    @dblclick.stop="emit('enter')"
-    @keydown.enter.prevent="emit('toggle')"
-    @keydown.space.prevent="emit('toggle')"
+    @click="onCardClick"
+    @dblclick.stop="onCardDblclick"
+    @keydown.enter="onToggleKey"
+    @keydown.space="onToggleKey"
   >
     <div class="tl-card-head">
       <span class="tl-card-chapter">第{{ chapterNo }}章 · </span>

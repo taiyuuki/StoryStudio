@@ -47,6 +47,7 @@ function toggleTimeline() {
 // 输入法组合期间（isComposing）的按键不属于用户指令
 function onKeydown(e: KeyboardEvent): void {
     if (e.isComposing) return
+    if (ui.chapterRead) return   // 整章阅读盖在最上层，此时不开关时间线
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'T' || e.key === 't')) {
         e.preventDefault()
         toggleTimeline()
