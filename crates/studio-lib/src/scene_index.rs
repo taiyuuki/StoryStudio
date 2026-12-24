@@ -160,8 +160,11 @@ pub struct SceneTimeInfo {
 }
 
 impl SceneTimeInfo {
-    /// 解析场景的故事时间（与编译的时间线检查同一优先级：可比较的标签锚 >
-    /// 数值锚；解析不了的标签只展示不比较）
+    /// 解析场景的故事时间，优先级与编译的时间线检查（`compile.rs` 的 `ordinal_of`）
+    /// 完全一致：可比较的标签锚 > 数值锚 > 不可比较。
+    ///
+    /// 解析不了的标签不会让场景凭空「无法定位」：作者同时填了数值年时就按数值年
+    /// 比较（标签原文保留在 `anchor` 里供展示）；只有标签、没有数值才是「无法定位」。
     pub fn resolve(def: Option<&StoryTimeDef>, eras: &[String]) -> Self {
         let Some(def) = def.filter(|d| !crate::mutations::is_empty_story_time(d)) else {
             return Self::default();
@@ -177,7 +180,6 @@ impl SceneTimeInfo {
 
         if let Some(anchor) = trimmed(&def.anchor) {
             info.anchor = Some(anchor.clone());
-            info.label = anchor.clone();
             if let Some(ord) = timeline::anchor_ordinal(&anchor, eras) {
                 let (era, y, m, d) = timeline::ordinal_parts(ord);
                 info.kind = TimeKind::Label;
@@ -190,10 +192,14 @@ impl SceneTimeInfo {
                 };
                 info.ordinal = Some(ord);
                 info.days = Some(timeline::approx_days(era, y, m as i64, d as i64));
-            } else {
-                info.kind = TimeKind::Fuzzy;
+                info.label = anchor;
+                return info;
             }
-            return info;
+            if def.year.is_none() {
+                info.kind = TimeKind::Fuzzy;
+                info.label = anchor;
+                return info;
+            }
         }
 
         if let Some(year) = def.year {
@@ -1051,14 +1057,26 @@ mod tests {
             "按标签锚落在灵历纪元"
         );
 
-        // 模糊标签 + 数值：时间线检查跳过该场景，索引同样不给序数
+        // 解析不了的标签 + 数值：按数值年比较（与编译的时间线检查同一回退），
+        // 标签原文保留；不会因为标签模糊就丢掉可比性
         let fuzzy_with_number = resolve(Some(StoryTimeDef {
             year: Some(1023),
             anchor: Some("某个雨夜".into()),
             ..Default::default()
         }));
-        assert_eq!(fuzzy_with_number.kind, TimeKind::Fuzzy);
-        assert_eq!(fuzzy_with_number.ordinal, None);
+        assert_eq!(fuzzy_with_number.kind, TimeKind::Numeric);
+        assert_eq!(fuzzy_with_number.ordinal, Some(1023 * 10_000));
+        assert_eq!(fuzzy_with_number.label, "1023 年");
+        assert_eq!(fuzzy_with_number.anchor.as_deref(), Some("某个雨夜"));
+
+        // 只有模糊标签、没有数值：无法定位
+        let fuzzy_only = resolve(Some(StoryTimeDef {
+            anchor: Some("某个雨夜".into()),
+            ..Default::default()
+        }));
+        assert_eq!(fuzzy_only.kind, TimeKind::Fuzzy);
+        assert_eq!(fuzzy_only.ordinal, None);
+        assert_eq!(fuzzy_only.label, "某个雨夜");
     }
 
     /// 序列化形态是前端 / CLI 的契约：camelCase、空字段不丢

@@ -785,6 +785,93 @@ fn disabled_timeline_rule_silences_timeline_issues() {
     assert_eq!(book.time_issue_scenes(), set(&["sc_05"]));
 }
 
+/// 时间线与一致性检查对「时间回退」逐场景同结论：未标注的回退恰好就是
+/// `scene_time_regression` 报出的场景，倒叙 / 同一时间 / 推进 / 未知都不报
+#[test]
+fn reading_steps_agree_with_regression_diagnostics() {
+    let book = sample_book();
+    // 再补几种边界：模糊标签 + 数值年、只有模糊标签、跨纪元标签
+    std::fs::create_dir_all(book.paths.worldview_dir()).unwrap();
+    std::fs::write(
+        book.paths.worldview_timeline_toml(),
+        "eras = [\"创世\", \"灵历\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        book.paths.structure_toml(),
+        format!(
+            "{STRUCTURE}{}",
+            r#"
+[chapter.ch_09]
+title = "第九章"
+scenes = ["sc_09", "sc_10", "sc_11", "sc_12"]
+
+[scene.sc_09]
+title = "标签模糊但有年份"
+story_time = { year = 1020, anchor = "某个雨夜" }
+fragments = []
+
+[scene.sc_10]
+title = "只有模糊标签"
+story_time = { anchor = "某个雪夜" }
+fragments = []
+
+[scene.sc_11]
+title = "灵历"
+story_time = { anchor = "灵历1年" }
+fragments = []
+
+[scene.sc_12]
+title = "回到过去"
+story_time = { year = 1000 }
+fragments = []
+"#
+        )
+        .replace(
+            "chapters = [\"ch_01\", \"ch_02\", \"ch_03\"]",
+            "chapters = [\"ch_01\", \"ch_02\", \"ch_03\", \"ch_09\"]",
+        ),
+    )
+    .unwrap();
+
+    let result = book.compile();
+    let overview = book.overview();
+    assert_eq!(overview.scenes.len(), 12);
+
+    let reported: BTreeSet<String> = result
+        .diagnostics
+        .0
+        .iter()
+        .filter(|d| d.code.as_str() == "scene_time_regression")
+        .filter_map(|d| d.loc.structure.as_ref().map(|s| s.as_str().to_string()))
+        .collect();
+    let unmarked_backward: BTreeSet<String> = overview
+        .scenes
+        .iter()
+        .zip(&overview.reading)
+        .filter(|(_, step)| step.kind == StepKind::Backward && !step.narrative)
+        .map(|(scene, _)| scene.id.clone())
+        .collect();
+    assert_eq!(
+        unmarked_backward, reported,
+        "未标注的回退 = 诊断报出的场景，一一对应"
+    );
+
+    // 模糊标签 + 数值年：两边都按数值年比较（sc_09 = 1020 年，比前面的 1023-05-01 早 → 回退）
+    assert_eq!(overview.scenes[8].time.kind, TimeKind::Numeric);
+    assert_eq!(overview.reading[8].kind, StepKind::Backward);
+    assert!(reported.contains("sc_09"));
+    // 只有模糊标签：不可比，两边都跳过，不改变参照
+    assert_eq!(overview.scenes[9].time.kind, TimeKind::Fuzzy);
+    assert_eq!(overview.reading[9].kind, StepKind::Unknown);
+    assert!(!reported.contains("sc_10"));
+    // 跨纪元标签：灵历 1 年晚于全部纯数字年份
+    assert_eq!(overview.reading[10].kind, StepKind::Forward);
+    assert_eq!(overview.stats.latest.as_ref().unwrap().scene, "sc_11");
+    assert_eq!(overview.reading[11].kind, StepKind::Backward);
+    assert!(reported.contains("sc_12"));
+}
+
 // ---------------------------------------------------------------------------
 // 时间编辑
 // ---------------------------------------------------------------------------
