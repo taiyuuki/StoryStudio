@@ -30,6 +30,11 @@ pub struct CompileResult {
     /// 被项目级单条忽略吞掉的诊断数（RFC-0005 §6；只吞非 Error）
     #[serde(default)]
     pub ignored_count: usize,
+    /// 与 `diagnostics` 逐条对齐的场景 ID：该诊断落到的场景（结构定位是场景、
+    /// 片段所属场景、断言证据所在场景），按阅读序去重。时间线视图靠它把问题
+    /// 挂到事件卡片上；断言级问题（年龄 / 生死）因此能回溯到写下证据的场景
+    #[serde(default)]
+    pub diag_scenes: Vec<Vec<String>>,
     /// 统计信息
     pub stats: CompileStats,
 }
@@ -137,7 +142,12 @@ fn compile_with(
         0
     };
 
-    // 4. 组装结果
+    // 组装结果（诊断 → 场景的映射在忽略生效之后算，才与最终列表逐条对齐）
+    let diag_scenes = diagnostics
+        .0
+        .iter()
+        .map(|d| diagnostic_scenes(d, &parse_output.ir, kb.as_ref()))
+        .collect();
     let stats = CompileStats {
         fragment_count: parse_output.ir.document.all_fragments().count(),
         entity_count: parse_output.ir.semantic.node_count(),
@@ -152,8 +162,51 @@ fn compile_with(
         diagnostics,
         warnings: parse_output.warnings,
         ignored_count,
+        diag_scenes,
         stats,
     })
+}
+
+/// 一条诊断落到的场景（去重、按阅读序）。
+///
+/// - 结构定位是场景 → 该场景；
+/// - 片段定位 → 片段所属场景；
+/// - 断言定位 → 断言证据所在的场景（断言本身没有「发生在哪一场」，能回溯的
+///   只有写下它的正文）。
+///
+/// 只做确定性的归属，不推测：定位不到任何场景时返回空，调用方按「全书级问题」展示。
+pub(crate) fn diagnostic_scenes(
+    d: &story_compiler::Diagnostic,
+    ir: &StoryIR,
+    kb: Option<&KnowledgeBase>,
+) -> Vec<String> {
+    let reading_index = |id: &str| {
+        let id = story_ir::StableId::new_unchecked(id);
+        ir.document.reading_index(&id).unwrap_or(u32::MAX)
+    };
+    let mut scenes: Vec<String> = Vec::new();
+    if let Some(id) = &d.loc.structure {
+        if ir.document.get_scene(id).is_some() {
+            scenes.push(id.as_str().to_string());
+        }
+    }
+    if let Some(fragment) = &d.loc.fragment {
+        if let Some(scene) = ir.document.scene_of_fragment(fragment) {
+            scenes.push(scene.as_str().to_string());
+        }
+    }
+    if let (Some(assertion_id), Some(kb)) = (&d.loc.assertion, kb) {
+        if let Some(assertion) = kb.get_assertion(assertion_id) {
+            for evidence in kb.evidence_for(assertion) {
+                if let Some(scene) = ir.document.scene_of_fragment(&evidence.loc) {
+                    scenes.push(scene.as_str().to_string());
+                }
+            }
+        }
+    }
+    scenes.sort_by_key(|id| reading_index(id));
+    scenes.dedup();
+    scenes
 }
 
 /// 全量解析（错误归一化为 StudioError）
@@ -324,12 +377,17 @@ where
 ///
 /// - `scene_time_regression`：阅读序靠后的场景，可比时间反而更早。
 ///   闪回/倒叙是合法叙事手段——回退场景的标题/功能含「回忆/闪回/倒叙/
-///   往事/当年」等标记时豁免，其余报 Hint 提示核对。
+///   往事/当年」等标记时豁免（判定见 [`crate::timeline::is_flashback_scene`]，
+///   与时间线视图的叙事结构提示共用），其余报 Hint 提示核对。
+///   挂在时间回退的那个场景上。
 /// - `time_anchor_mismatch`：同一场景的数值时间（story_time）与历法标签锚
 ///   （story_time_anchor）折算后相差超过 1 年（仅单纪元可比；多纪元项目
-///   两套刻度不同源，跳过）。Warning。
+///   两套刻度不同源，跳过）。Warning。挂在该场景上。
 /// - `time_gap_mismatch`：story_time_gap 标注的间隔与前后场景时间锚差值
-///   脱节（如标「3天」实际跨了两年）。Hint。
+///   脱节（如标「3天」实际跨了两年）。Hint。挂在标注间隔的场景上。
+///
+/// 三类诊断都带场景定位：一致性检查面板能跳回场景，作者能按场景逐条忽略，
+/// 时间线视图靠 `CompileResult::diag_scenes` 把问题挂到事件卡片上。
 ///
 /// 长篇写到几十万字时「分身两地、季节脱节、三天变半月」这类矛盾靠人眼
 /// 已经盯不住；可比序数沿用 timeline.rs 的锚点折算（含纪元表）。
@@ -341,7 +399,6 @@ fn check_timeline_conflicts(
     use story_compiler::{Diagnostic, DiagnosticSource, Severity, SourceLocation};
 
     let eras = crate::timeline::load_eras(paths);
-    let span = 100_000_000i64; // 与 timeline.rs 的 ERA_SPAN 一致
 
     // 阅读序场景序列（含时间标注）
     let mut scenes: Vec<&story_ir::SceneNode> = ir
@@ -354,7 +411,11 @@ fn check_timeline_conflicts(
         .collect();
     scenes.sort_by_key(|s| ir.document.reading_index(&s.id).unwrap_or(0));
 
-    let report = |diagnostics: &mut Diagnostics, code: &str, severity: Severity, msg: String| {
+    let report = |diagnostics: &mut Diagnostics,
+                  scene: &story_ir::SceneNode,
+                  code: &str,
+                  severity: Severity,
+                  msg: String| {
         diagnostics.0.push(Diagnostic::new(
             DiagnosticSource::Compiler {
                 rule_id: "timeline_checks".to_string(),
@@ -362,7 +423,7 @@ fn check_timeline_conflicts(
             severity,
             code,
             msg,
-            SourceLocation::none(),
+            SourceLocation::structure(scene.id.clone()),
         ));
     };
 
@@ -373,11 +434,9 @@ fn check_timeline_conflicts(
             s.title.as_deref().unwrap_or("无标题")
         )
     };
-    // 数值时间 → 单纪元序数（与 timeline.rs numeric_ordinal 同刻度）
+    // 数值时间 → 单纪元序数（与 timeline.rs 的锚点折算同一刻度）
     let abs_ordinal = |cal: &story_ir::StoryCalendar| -> i64 {
-        let m = cal.month.unwrap_or(0) as i64;
-        let d = cal.day.unwrap_or(0) as i64;
-        cal.year as i64 * 10_000 + m * 100 + d
+        crate::timeline::numeric_ordinal(cal.year, cal.month, cal.day)
     };
     let calendar_label = |cal: &story_ir::StoryCalendar| -> String {
         match (cal.month, cal.day) {
@@ -395,14 +454,7 @@ fn check_timeline_conflicts(
     };
 
     let is_flashback = |s: &story_ir::SceneNode| -> bool {
-        let hay = format!(
-            "{}{}",
-            s.title.as_deref().unwrap_or(""),
-            s.function.as_deref().unwrap_or("")
-        );
-        ["回忆", "闪回", "倒叙", "往事", "当年", "多年前", "多年后"]
-            .iter()
-            .any(|k| hay.contains(k))
+        crate::timeline::is_flashback_scene(s.title.as_deref(), s.function.as_deref())
     };
 
     // 每个场景的可比序数：历法标签锚优先（可跨纪元），退回数值时间
@@ -423,6 +475,7 @@ fn check_timeline_conflicts(
             if ord < p_ord && !is_flashback(scene) && !is_flashback(p) {
                 report(
                     diagnostics,
+                    scene,
                     "scene_time_regression",
                     Severity::Hint,
                     format!(
@@ -447,13 +500,14 @@ fn check_timeline_conflicts(
             continue; // 模糊标签（"某年"）合法，仅展示
         };
         // 多纪元刻度（锚落在非 0 纪元）与数值时间不同源，跳过
-        if a_ord / span != 0 {
+        if a_ord / crate::timeline::ERA_SPAN != 0 {
             continue;
         }
         let diff = (a_ord - abs_ordinal(cal)).abs();
         if diff > 10_000 {
             report(
                 diagnostics,
+                scene,
                 "time_anchor_mismatch",
                 Severity::Warning,
                 format!(
@@ -489,6 +543,7 @@ fn check_timeline_conflicts(
         if larger > 30 && larger > smaller * 3 {
             report(
                 diagnostics,
+                b,
                 "time_gap_mismatch",
                 Severity::Hint,
                 format!(

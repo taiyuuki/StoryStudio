@@ -27,6 +27,7 @@ pub mod project;
 pub mod project_lock;
 pub mod prompt_custom;
 mod prompts;
+pub mod scene_index;
 pub mod search;
 pub mod stats;
 pub mod timeline;
@@ -62,15 +63,26 @@ pub use git::{
     GitCommitDto, GitCommitResult, GitDiffDetailDto, GitDiffFileDto, GitStatusDto,
 };
 pub use mutations::EntityKind;
-pub use mutations::{repair_project, RepairReport};
+pub use mutations::{repair_project, set_scene_story_time, RepairReport};
 pub use project::{
     create_project, get_book_meta, init_project, open_project, peek, peek_projects, project_info,
     save_book_meta, FileCounts, PeekEntry, Project, ProjectInfo, ProjectPeek,
 };
 pub use prompt_custom::{PromptEntry, PromptSpec, PROMPT_SPECS};
+pub use scene_index::{
+    build_scene_index, restrict_story_groups, story_groups, timeline_overview, ChapterBrief,
+    EntityBrief, GroupKind, GroupTime, SceneEntry, SceneIndex, SceneTimeInfo, StoryGroup, TimeKind,
+    TimePoint, TimePrecisionInfo, TimeState, TimelineFilter, TimelineOverview, TimelineStats,
+    VolumeBrief,
+};
 pub use story_ai_runtime::ApiMode;
 pub use story_exporter::ChapterFile;
 pub use story_project_format::StoryMeta;
+pub use timeline::{
+    approx_days, classify_step, format_span, is_flashback_scene, is_time_diagnostic,
+    numeric_ordinal, ordinal_parts, StepInput, StepKind, TimeStep, DAYS_PER_MONTH, DAYS_PER_YEAR,
+    ERA_SPAN, LARGE_JUMP_DAYS, TIME_DIAGNOSTIC_CODES,
+};
 pub use tools::{
     agent_chat_global_streaming, agent_chat_streaming, cancel_agent, create_tool_registry,
     create_tool_registry_for_agent, drop_session, list_sessions, run_agent, run_agent_global,

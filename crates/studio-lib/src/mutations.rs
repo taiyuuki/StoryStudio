@@ -2004,6 +2004,37 @@ pub fn update_scene(
     Ok(changes)
 }
 
+/// 设置场景的故事时间——时间锚与间隔的文本形态，与 Agent 的 `update_scene`
+/// 工具、写正文时的 `scene_time` 走同一条合并逻辑（[`resolve_story_time`]）：
+///
+/// - `None` = 不改；空串 = 清除；其余：数字（`1023-9-15`）、历法 / 相对标签
+///   （`灵历3217年`，非数字按标签原样保存）或「同上」（沿用阅读序上一场景的时间锚）
+/// - 时间锚与间隔互不影响，只提供其一时另一项保留现值；结果全空即「未设置」，不落表
+///
+/// 桌面端时间线视图的快捷编辑入口。只改 `structure.toml` 里该场景的
+/// `story_time`：不动章节顺序、不动正文；写入走 [`update_scene`] 的原子落盘，
+/// 调用方（Tauri 命令 / 工具闸门）负责持项目写锁。返回落盘后的故事时间。
+pub fn set_scene_story_time(
+    paths: &ProjectPaths,
+    scene_id: &str,
+    anchor_raw: Option<&str>,
+    gap_raw: Option<&str>,
+) -> Result<Option<StoryTimeDef>, StudioError> {
+    if anchor_raw.is_none() && gap_raw.is_none() {
+        return Err(StudioError::Config(
+            "至少提供时间锚或间隔之一（传空串表示清除）".to_string(),
+        ));
+    }
+    let resolved =
+        resolve_story_time(paths, scene_id, anchor_raw, gap_raw).map_err(StudioError::Config)?;
+    let update = SceneUpdate {
+        story_time: Some(resolved.clone()),
+        ..SceneUpdate::default()
+    };
+    update_scene(paths, scene_id, &update)?;
+    Ok(resolved)
+}
+
 /// 场景拆分：at_fragment_id 及其后的片段移入新场景，新场景插到原场景之后
 /// （保持阅读序）。片段文件不动，只调整归属列表。返回新场景 ID。
 pub fn split_scene(
