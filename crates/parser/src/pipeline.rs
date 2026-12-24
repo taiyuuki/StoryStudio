@@ -997,8 +997,12 @@ race = "human"
     }
 
     fn temp_dir() -> PathBuf {
+        // 目录名带进程内序号：系统时钟在部分平台只有微秒分辨率，并行的两个用例
+        // 同时取时间会撞进同一个目录，写坏对方的夹具
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "story-parser-test-{}",
+            "story-parser-test-{}-{seq}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
