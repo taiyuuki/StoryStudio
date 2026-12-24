@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import FragmentHistoryDialog from './FragmentHistoryDialog.vue'
 import type { FragmentDto } from '@/api/backend'
 import { api } from '@/api/backend'
@@ -89,6 +89,14 @@ onBeforeUnmount(() => {
 
 onMounted(() => {
     if (container.value) create(container.value)
+})
+
+// 时间线视图覆盖关闭后主动重测一次：覆盖期间 CodeMirror 未被销毁，
+// 但重新可见后让编辑器核对一次布局（高度 / 滚动），避免绘制错位
+watch(() => ui.timelineOpen, async open => {
+    if (open) return
+    await nextTick()
+    view.value?.requestMeasure()
 })
 
 // 外部数据变化（切场景回来 / AI 生成后 / 版本恢复后）→ 同步进编辑器

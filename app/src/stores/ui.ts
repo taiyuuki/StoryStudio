@@ -54,6 +54,10 @@ export const useUiStore = defineStore(
         /** 整章阅读视图（打开的章节 ID；null = 关闭） */
         const chapterRead = ref<string | null>(null)
 
+        /** 全书故事时间线视图开关。不入持久化：重开应用应回到编辑器，
+         *  且编辑位置（滚动 / 光标 / 草稿）由覆盖式视图原样保住 */
+        const timelineOpen = ref(false)
+
         function applyTheme() {
             const el = document.documentElement
             el.classList.remove('theme-ink', 'theme-dark')
@@ -119,6 +123,7 @@ export const useUiStore = defineStore(
             aiGhost,
             searchOpen,
             chapterRead,
+            timelineOpen,
             skippedVersion,
             toggleTheme,
             rememberProject,

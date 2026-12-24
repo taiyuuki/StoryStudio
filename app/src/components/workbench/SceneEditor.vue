@@ -108,6 +108,17 @@ async function saveSummary() {
         </div>
 
         <div class="tool-right">
+          <!-- 故事时间线：覆盖中央栏的全书视图，打开时呈激活态 -->
+          <button
+            class="ink-btn ink-btn--sm"
+            :class="{ 'is-on': ui.timelineOpen }"
+            title="故事时间线：在阅读顺序之外看清事件先后（Ctrl/Cmd+Shift+T）"
+            @click="ui.timelineOpen = !ui.timelineOpen"
+          >
+            <i class="fa-solid fa-timeline" />
+            时间线
+          </button>
+
           <button
             class="ink-btn ink-btn--sm"
             title="整章连读：连续阅读本章全部场景（Esc 回到编辑）"
@@ -404,8 +415,9 @@ async function saveSummary() {
   gap: 8px;
 }
 
-// AI 行内补全开关：开启时以强调色点亮
-.ai-ghost-toggle.is-on {
+// AI 行内补全开关 / 时间线开关：开启时以强调色点亮
+.ai-ghost-toggle.is-on,
+.tool-right .ink-btn.is-on {
   color: var(--ink-accent);
   border-color: var(--ink-accent);
   background: var(--ink-accent-soft);

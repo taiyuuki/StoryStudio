@@ -1,15 +1,18 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import StructureTree from '@/components/workbench/StructureTree.vue'
 import SceneEditor from '@/components/workbench/SceneEditor.vue'
 import RightDock from '@/components/workbench/RightDock.vue'
 import SearchDialog from '@/components/workbench/SearchDialog.vue'
 import ChapterReadView from '@/components/workbench/ChapterReadView.vue'
+import TimelineView from '@/components/workbench/timeline/TimelineView.vue'
 import UndoToast from '@/components/common/UndoToast.vue'
 
 const store = useWorkspaceStore()
+const ui = useUiStore()
 const router = useRouter()
 
 onMounted(() => {
@@ -24,6 +27,34 @@ onMounted(() => {
     // 刷新恢复：用持久化的 root 重新拉取
     if (!store.ws) void store.openRoot(store.root)
 })
+
+// ── 故事时间线（覆盖中央栏的独立视图） ──────────────────────
+// timelineMounted 首开即恒真：之后用 v-show 保留筛选、展开与滚动位置。
+// 编辑器绝不能卸载，也不能 display:none 切换——覆盖期间保持挂载才能
+// 原样保住 CodeMirror 状态、光标、滚动、未保存草稿与 IME；inert 把它
+// 移出焦点序列与可访问性树。
+const timelineMounted = ref(false)
+
+watch(() => ui.timelineOpen, open => {
+    if (open) timelineMounted.value = true
+})
+
+function toggleTimeline() {
+    ui.timelineOpen = !ui.timelineOpen
+}
+
+// 快捷键 Ctrl/Cmd+Shift+T：时间线未挂载时也要能打开，监听挂在窗口上；
+// 输入法组合期间（isComposing）的按键不属于用户指令
+function onKeydown(e: KeyboardEvent): void {
+    if (e.isComposing) return
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'T' || e.key === 't')) {
+        e.preventDefault()
+        toggleTimeline()
+    }
+}
+
+window.addEventListener('keydown', onKeydown)
+onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 </script>
 
 <template>
@@ -34,7 +65,17 @@ onMounted(() => {
     <div class="paper-texture" />
     <div class="wb-columns">
       <StructureTree class="wb-tree" />
-      <SceneEditor class="wb-editor" />
+      <div class="wb-center">
+        <SceneEditor
+          class="wb-editor"
+          :inert="ui.timelineOpen"
+        />
+        <TimelineView
+          v-if="timelineMounted"
+          v-show="ui.timelineOpen"
+          class="wb-timeline"
+        />
+      </div>
       <RightDock class="wb-dock" />
     </div>
     <!-- 全文检索（左栏入口 + Cmd/Ctrl+F），全局挂载保证无场景打开时也可检索 -->
@@ -72,9 +113,25 @@ onMounted(() => {
   flex-shrink: 0;
 }
 
+.wb-center {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+
 .wb-editor {
   flex: 1;
   min-width: 0;
+}
+
+// 时间线覆盖编辑器（背景不透明）；编辑器保持挂载以保住编辑状态
+.wb-timeline {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
 }
 
 .wb-dock {

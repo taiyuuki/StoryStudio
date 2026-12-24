@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ElMessageBox } from 'element-plus'
+import { useDiagIgnore } from '@/composables/useDiagIgnore'
 import { useDiagReveal } from '@/composables/useDiagReveal'
 import { useWorkspaceStore } from '@/stores/workspace'
-import type { DiagDto, IgnoreEntryState, IgnoredDiagnosticDto } from '@/api/backend'
+import type { IgnoreEntryState, IgnoredDiagnosticDto } from '@/api/backend'
 import CompilerRulesPanel from './CompilerRulesPanel.vue'
 
 const store = useWorkspaceStore()
 
-// 条目定位：诊断只有 fragmentId/entityId（无引文），跳转编排见 useDiagReveal
+// 条目定位：诊断只有 fragmentId/entityId（无引文），跳转编排见 useDiagReveal；
+// 单条忽略的交互流（原因弹窗、项目绑定）见 useDiagIgnore（时间线卡片共用）
 const reveal = useDiagReveal()
+const { askIgnore } = useDiagIgnore()
 
 type Sev = 'all' | 'error' | 'warning'
 const filter = ref<Sev>('all')
@@ -61,35 +63,6 @@ function stateHint(state: IgnoreEntryState): string {
 /** 条目是否带有可定位目标（正文段落 / 实体档案） */
 function hasTarget(entity: string | null, fragment: string | null): boolean {
     return Boolean(entity || fragment)
-}
-
-/** 忽略这一条（RFC-0005 §6）：要求填写非空原因；取消不做事。
- *  忽略是独立按钮，不触发定位/跳转；匹配与否全部由后端按稳定键裁定。
- *  原因弹窗跨 await：发起时绑定项目，确认时项目已切换则不提交（不写向别的书）。 */
-async function askIgnore(d: DiagDto): Promise<void> {
-    if (!d.ignorable || store.ignoringBusy) return
-    const boundRoot = store.root
-    let reason: string
-    try {
-        const { value } = await ElMessageBox.prompt(
-            `忽略后不再报告这一条（规则与其余问题不受影响）：${d.message}`,
-            '忽略这条诊断',
-            {
-                confirmButtonText: '忽略',
-                cancelButtonText:  '取消',
-                inputPlaceholder:  '必填：为什么可以忽略（例：长线伏笔，末卷统一回收）',
-                inputValue:        '',
-                inputValidator: (v: string) => (v?.trim() ? true : '请填写忽略原因'),
-            },
-        )
-        reason = value
-    }
-    catch {
-
-        // 用户取消：什么都不做
-        return
-    }
-    await store.ignoreDiagnostic(d, reason, boundRoot)
 }
 
 function fmtTime(ms: number): string {

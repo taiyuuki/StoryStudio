@@ -173,6 +173,14 @@ function sceneTitle(s: SceneDto): string {
       </div>
       <button
         class="ink-icon-btn"
+        :class="{ 'is-active': ui.timelineOpen }"
+        title="故事时间线：阅读顺序之外看事件先后（Ctrl/Cmd+Shift+T）"
+        @click="ui.timelineOpen = !ui.timelineOpen"
+      >
+        <i class="fa-solid fa-timeline" />
+      </button>
+      <button
+        class="ink-icon-btn"
         title="全文检索正文（⌘F / Ctrl+F）"
         @click="ui.searchOpen = true"
       >

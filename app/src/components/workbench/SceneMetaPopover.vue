@@ -1,184 +1,48 @@
 <script setup lang="ts">
-import { reactive, watch } from 'vue'
+// 「场景设定」弹层 — 表单本体在 SceneMetaForm（时间线卡片共用）
+//
+// 纪元表只在展示「本书历法」提示时用到：每个项目读一次，读取失败不打扰编辑。
+import { computed, ref, watch } from 'vue'
+import SceneMetaForm from './SceneMetaForm.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
-import type { StoryTimeDto } from '@/api/backend'
+import { api } from '@/api/backend'
 
-const emit = defineEmits<{ close: [] }>()
+defineEmits<{ close: [] }>()
 const store = useWorkspaceStore()
 
-const form = reactive({
-    title: '',
-    pov:   '' as string,
-    mood:  '',
-    year:  null as number | null,
-    month: null as number | null,
-    day:   null as number | null,
+const eras = ref<string[]>([])
+
+watch(() => store.root, async root => {
+    if (!root || eras.value.length > 0) return
+    try {
+        const wv = await api.getWorldview(root)
+        eras.value = wv.eras
+    }
+    catch {
+        eras.value = []
+    }
+}, { immediate: true })
+
+const target = computed(() => {
+    const s = store.scene
+
+    return {
+        id:        s?.id ?? '',
+        title:     s?.title ?? null,
+        pov:       s?.pov ?? null,
+        mood:      s?.mood ?? null,
+        function:  s?.function ?? null,
+        summary:   s?.summary ?? null,
+        storyTime: s?.storyTime ?? null,
+    }
 })
-
-watch(
-    () => store.scene?.id,
-    () => {
-        const s = store.scene
-        if (!s) return
-        form.title = s.title ?? ''
-        form.pov = s.pov ?? ''
-        form.mood = s.mood ?? ''
-        form.year = s.storyTime?.year ?? null
-        form.month = s.storyTime?.month ?? null
-        form.day = s.storyTime?.day ?? null
-    },
-    { immediate: true },
-)
-
-async function save() {
-    if (!store.scene) return
-    const storyTime: StoryTimeDto | null
-        = form.year == null
-            ? null
-            : { year: form.year, month: form.month, day: form.day }
-    await store.updateScene(store.scene.id, {
-        title: form.title,
-        pov:   form.pov || null,
-        mood:  form.mood || null,
-        storyTime,
-    })
-    emit('close')
-}
 </script>
 
 <template>
-  <div class="meta-form">
-    <div class="mf-row">
-      <label>场景标题</label>
-      <input
-        v-model="form.title"
-        placeholder="场景标题"
-      >
-    </div>
-
-    <div class="mf-row">
-      <label>视角角色</label>
-      <select v-model="form.pov">
-        <option value="">
-          （未指定）
-        </option>
-        <option
-          v-for="c in store.characters"
-          :key="c.id"
-          :value="c.id"
-        >
-          {{ c.displayName }}
-        </option>
-      </select>
-    </div>
-
-    <div class="mf-row">
-      <label>情绪基调</label>
-      <input
-        v-model="form.mood"
-        placeholder="例：压抑、惊惧"
-      >
-    </div>
-
-    <div class="mf-row">
-      <label>故事时间</label>
-      <div class="time-row">
-        <input
-          v-model.number="form.year"
-          type="number"
-          placeholder="年"
-          class="num"
-        >
-        <input
-          v-model.number="form.month"
-          type="number"
-          placeholder="月"
-          min="1"
-          max="12"
-          class="num"
-        >
-        <input
-          v-model.number="form.day"
-          type="number"
-          placeholder="日"
-          min="1"
-          max="31"
-          class="num"
-        >
-      </div>
-    </div>
-
-    <div class="mf-actions">
-      <button
-        class="ink-btn ink-btn--sm ink-btn--primary"
-        @click="save"
-      >
-        保存
-      </button>
-    </div>
-  </div>
+  <SceneMetaForm
+    v-if="store.scene"
+    :target="target"
+    :eras="eras"
+    @close="$emit('close')"
+  />
 </template>
-
-<style scoped lang="scss">
-.meta-form {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 4px 2px;
-}
-
-.mf-row {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-
-  label {
-    font-size: 12px;
-    color: var(--ink-sec);
-    letter-spacing: 0.06em;
-  }
-
-  input,
-  select,
-  textarea {
-    padding: 8px 11px;
-    border-radius: 7px;
-    border: 1px solid var(--ui-border);
-    background: var(--input-bg);
-    color: var(--ink-main);
-    font-family: inherit;
-    font-size: 14px;
-    outline: none;
-    transition: border-color 0.2s;
-
-    &:focus {
-      border-color: var(--ink-accent);
-    }
-
-    &::placeholder {
-      color: var(--ink-disabled);
-    }
-  }
-
-  textarea {
-    resize: vertical;
-    line-height: 1.7;
-  }
-}
-
-.time-row {
-  display: flex;
-  gap: 8px;
-
-  input {
-    width: 0;
-    flex: 1;
-  }
-}
-
-.mf-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-</style>

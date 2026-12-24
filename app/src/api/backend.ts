@@ -412,10 +412,17 @@ export interface FragmentDto {
     wordCount: number
 }
 
+/** 故事时间（Rust StoryTimeDef）：全部可空、缺省不出现；数值锚填年月日，标签锚填 anchor */
 export interface StoryTimeDto {
-    year:  number
-    month: number | null
-    day:   number | null
+    year?:  number | null
+    month?: number | null
+    day?:   number | null
+
+    /** 历法 / 相对标签（如「灵历3217年」「某个雨夜」） */
+    anchor?: string | null
+
+    /** 与上一场景的间隔标注（如「3天」「十年」） */
+    gap?: string | null
 }
 
 export interface SceneDetailDto {
@@ -430,6 +437,149 @@ export interface SceneDetailDto {
     storyTime:            StoryTimeDto | null
     unreadableFragments?: string[]
     fragments:            FragmentDto[]
+}
+
+// ── 全书故事时间线（timeline_overview 一次返回整份只读索引） ──────────
+
+/** 时间点（统计条最早 / 最晚） */
+export interface TimePointDto {
+    scene: string
+    label: string
+}
+
+export interface TimelineStatsDto {
+    total:    number
+    dated:    number
+    unplaced: number
+    unset:    number
+    earliest: TimePointDto | null
+    latest:   TimePointDto | null
+}
+
+export interface TimelineVolumeDto {
+    order: number
+    name:  string
+}
+
+export interface TimelineChapterDto {
+
+    /** 阅读序；volumeOrder 0 = 未分卷 */
+    id:          string
+    title:       string
+    volumeOrder: number
+}
+
+export interface TimelineEntityDto {
+    id:          string
+    kind:        string
+    displayName: string
+    symbol?:     string | null
+}
+
+/** 时间精度：day / month / year 可比较；none 未设置或无法定位 */
+export type TimePrecision = 'day' | 'month' | 'none' | 'year'
+
+export interface SceneTimeInfoDto {
+
+    /** numeric 数值年月日；label 历法标签且可比较；fuzzy 有标注但历法解析不了；
+     *  gapOnly 只标了间隔；unset 未设置 */
+    kind:      'fuzzy' | 'gapOnly' | 'label' | 'numeric' | 'unset'
+    precision: TimePrecision
+
+    /** 可比较序数；null = 未设置或无法可靠比较。只许做整数比较 */
+    ordinal: number | null
+
+    /** 近似天数（与 ordinal 同起同落），只用于间隔量级 */
+    days:  number | null
+
+    /** 展示标签（数值锚格式化，标签锚用作者原文，未设置为 ""） */
+    label: string
+
+    /** 作者原值 */
+    year:   number | null
+    month:  number | null
+    day:    number | null
+    anchor: string | null
+    gap:    string | null
+}
+
+/** 时间线索引里的场景条目（阅读序，下标即 readingIndex） */
+export interface TimelineSceneDto {
+    id:            string
+    chapterId:     string
+    chapterNo:     number
+    sceneNo:       number
+    readingIndex:  number
+    title:         string | null
+    summary:       string | null
+    pov:           string | null
+    mood:          string | null
+    function:      string | null
+    fragmentCount: number
+    firstFragment: string | null
+
+    /** 标题 / 功能带倒叙·插叙标记（与编译豁免同一判定） */
+    flashback: boolean
+    time:      SceneTimeInfoDto
+
+    /** 显式锚点：appears 确认出场（含角色与地点等各类实体）、mentioned 被提及、referenced 间接指代 */
+    appears:    string[]
+    mentioned:  string[]
+    referenced: string[]
+}
+
+export interface GroupTimeDto {
+    ordinal:   number
+    days:      number
+    label:     string
+    precision: TimePrecision
+}
+
+export interface StoryGroupDto {
+
+    /** dated 同一时间成组；unplaced 有标注但无法定位；unset 未设置 */
+    kind: 'dated' | 'unplaced' | 'unset'
+    time: GroupTimeDto | null
+
+    /** 组内场景的 readingIndex（阅读序稳定排列） */
+    scenes: number[]
+
+    /** 与上一个有时间组的近似间隔；只对非首个 dated 组有值 */
+    gapDays: number | null
+}
+
+export type TimelineStepKind = 'backward' | 'first' | 'forward' | 'same' | 'unknown'
+
+/** 阅读序时间步：相对「阅读序在先的最近一个可比场景」 */
+export interface TimeStepDto {
+    kind: TimelineStepKind
+    prev: string | null
+
+    /** 与参照的近似间隔（负数 = 回退） */
+    approxDays: number | null
+
+    /** |approxDays| >= largeJumpDays */
+    large: boolean
+
+    /** 时间回退落在倒叙 / 插叙场景（叙事结构提示，不是问题） */
+    narrative: boolean
+}
+
+/** timeline_overview 返回的整份时间线索引 */
+export interface TimelineOverviewDto {
+    bookTitle: string
+    eras:      string[]
+    volumes:   TimelineVolumeDto[]
+    chapters:  TimelineChapterDto[]
+    entities:  TimelineEntityDto[]
+    scenes:    TimelineSceneDto[]
+    story:     StoryGroupDto[]
+    reading:   TimeStepDto[]
+    stats:     TimelineStatsDto
+    largeJumpDays: number
+
+    /** 不阻断的数据问题 */
+    warnings: string[]
 }
 
 /** 三态补丁：undefined=不改 / null=清空 / 值=设置 */
@@ -462,6 +612,12 @@ export interface DiagDto {
 
     /** 不可忽略的原因（ignorable = false 时有值） */
     ignoreBlocker: string | null
+
+    /** 诊断落到的场景 ID（去重、阅读序；结构 / 片段 / 断言定位归并） */
+    scenes: string[]
+
+    /** 是否时间相关诊断（timeline::is_time_diagnostic），时间线视图据此取问题集 */
+    timeRelated: boolean
 }
 
 export interface StatsDto {
@@ -1176,6 +1332,16 @@ export const api = {
     },
     getScene(root: string, sceneId: string) {
         return call<SceneDetailDto>('get_scene', { root, sceneId })
+    },
+
+    /** 全书故事时间线索引（一次返回；含排序、分组与统计，前端不自行解析历法） */
+    timelineOverview(root: string) {
+        return call<TimelineOverviewDto>('timeline_overview', { root })
+    },
+
+    /** 设置场景故事时间；anchor/gap 传 undefined / null = 不改，'' = 清除 */
+    setSceneStoryTime(root: string, sceneId: string, anchor?: string | null, gap?: string | null) {
+        return call<StoryTimeDto | null>('set_scene_story_time', { root, sceneId, anchor: anchor ?? null, gap: gap ?? null })
     },
 
     /** 整章连读：章内全部场景正文合并（阅读视图用，只读） */
