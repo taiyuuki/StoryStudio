@@ -1021,6 +1021,37 @@ fragments = []
     );
 }
 
+/// 残缺的数值锚（年月日输入清掉年后拼出的 "-9" / "--"）当场报错，不当成历法标签收下：
+/// 收下不会报错，场景的时间却从数值年悄悄变成「时间无法定位」。
+/// 正经的历法标签不受影响。
+#[test]
+fn residual_numeric_anchors_are_rejected_not_stored_as_labels() {
+    for bad in ["-9", "--", "-", "-1023-9"] {
+        let err = mutations::parse_story_time(bad).unwrap_err();
+        assert!(err.contains("年份须为数字"), "{bad}: {err}");
+    }
+    for label in ["灵历3217年", "公元前44年", "某个雨夜"] {
+        assert_eq!(
+            mutations::parse_story_time(label)
+                .unwrap()
+                .unwrap()
+                .anchor
+                .as_deref(),
+            Some(label)
+        );
+    }
+
+    let book = sample_book();
+    let before = std::fs::read_to_string(book.paths.structure_toml()).unwrap();
+    let err = mutations::set_scene_story_time(&book.paths, "sc_01", Some("-9"), None).unwrap_err();
+    assert!(err.to_string().contains("年份须为数字"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(book.paths.structure_toml()).unwrap(),
+        before
+    );
+    assert_eq!(book.overview().scenes[0].time.kind, TimeKind::Numeric);
+}
+
 /// 时间没变就不重写 structure.toml（表单原样点保存是常态）：重写既惊动文件监听，
 /// 也会把作者手写的排版与注释抹成序列化器的输出
 #[test]

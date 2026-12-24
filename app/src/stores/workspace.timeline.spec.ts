@@ -182,6 +182,21 @@ it('本地改动成功后 indexVersion 也自增（updateScene / 锚点）', asy
     expect(store.indexVersion).toBe(afterTitle + 1)
 })
 
+it('updateScene 返回成败：失败已提示、本地不动、不计代（表单据此留在原地）', async() => {
+    const store = await open()
+    const before = store.indexVersion
+
+    expect(await store.updateScene('s', { title: '新名' })).toBe(true)
+    expect(store.scene?.title).toBe('新名')
+    expect(store.indexVersion).toBe(before + 1)
+
+    updateScene.mockRejectedValueOnce(new Error('磁盘只读'))
+    expect(await store.updateScene('s', { title: '再改名' })).toBe(false)
+    expect(ElMessage.error).toHaveBeenCalledWith('Error: 磁盘只读')
+    expect(store.scene?.title).toBe('新名')
+    expect(store.indexVersion).toBe(before + 1)
+})
+
 it('setSceneStoryTime 成功：storyTime 落到当前场景、调度重编译、计代自增', async() => {
     const store = await open()
     const beforeVersion = store.indexVersion

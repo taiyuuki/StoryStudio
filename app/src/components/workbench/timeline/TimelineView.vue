@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, toRef, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import { useVirtualList } from '@vueuse/core'
 import TimelineCard from './TimelineCard.vue'
 import TimelineFilters from './TimelineFilters.vue'
@@ -64,10 +65,21 @@ function restoreScroll(): void {
 // 切换顺序后回到该顺序自己的滚动位置
 watch(() => timeline.order, restoreScroll)
 
-/** 滚到某个场景（最早 / 最晚 / 定位当前场景）；可见列表里没有时不动作 */
+// 重新打开也恢复一次：视图常驻（v-show），但 display:none 往返在某些 WebView
+// 里会把滚动容器的位置清零，不能指望它自己记得
+watch(() => ui.timelineOpen, open => {
+    if (open) restoreScroll()
+})
+
+/** 滚到某个场景（最早 / 最晚 / 定位当前场景）。场景被当前筛选藏起来时
+ *  说明原因——静默不动会被当成按钮坏了 */
 function locateScene(id: string): void {
     const idx = timeline.rows.findIndex(r => r.kind === 'card' && r.scene.id === id)
-    if (idx < 0) return
+    if (idx < 0) {
+        ElMessage.info('这个场景不在当前筛选结果里，清空筛选后再定位')
+
+        return
+    }
     scrollTo(idx)
 
     // scrollTo 只对齐到顶部；再把目标行推到视野中央
@@ -88,16 +100,27 @@ function locateCurrent(): void {
 let ro: ResizeObserver | null = null
 const keyToEl = new Map<string, HTMLElement>()
 
+/** 让观察表跟上当前渲染出来的行：只对换进换出的行增删观察。
+ *  滚动时虚拟窗口每帧都在变，整表重挂等于每帧几十次 observe / unobserve */
 function syncObserver(): void {
     const rootEl = containerProps.ref.value
     if (!rootEl || !ro) return
-    for (const el of keyToEl.values()) ro.unobserve(el)
-    keyToEl.clear()
+    const current = new Map<string, HTMLElement>()
     for (const node of rootEl.querySelectorAll<HTMLElement>('[data-row-key]')) {
         const key = node.dataset.rowKey ?? ''
         if (!key) continue
-        keyToEl.set(key, node)
-        ro.observe(node)
+        current.set(key, node)
+    }
+    for (const [key, el] of keyToEl) {
+        if (current.get(key) !== el) {
+            ro.unobserve(el)
+            keyToEl.delete(key)
+        }
+    }
+    for (const [key, el] of current) {
+        if (keyToEl.has(key)) continue
+        keyToEl.set(key, el)
+        ro.observe(el)
     }
 }
 

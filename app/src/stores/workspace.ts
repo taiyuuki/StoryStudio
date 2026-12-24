@@ -322,16 +322,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
-    async function updateScene(sceneId: string, patch: ScenePatch): Promise<void> {
-        if (!root.value) return
+    /** 更新场景属性。成功返回 true；失败已提示、本地不动，返回 false
+     *  （场景设定表单据此留在原地，不让先填好的改动随表单关闭而丢掉） */
+    async function updateScene(sceneId: string, patch: ScenePatch): Promise<boolean> {
+        if (!root.value) return false
         try {
             await api.updateScene(root.value, sceneId, patch)
             patchSceneLocal(sceneId, patch)
             indexVersion.value++   // 自身落盘不经文件监听，时间线索据此感知
             scheduleCompile()
+
+            return true
         }
         catch(err) {
             ElMessage.error((err as Error).message)
+
+            return false
         }
     }
 

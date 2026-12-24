@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 「场景设定」弹层 — 表单本体在 SceneMetaForm（时间线卡片共用）
 //
-// 纪元表只在展示「本书历法」提示时用到：每个项目读一次，读取失败不打扰编辑。
+// 纪元表只在展示「本书历法」提示时用到，读取失败不打扰编辑。
 import { computed, ref, watch } from 'vue'
 import SceneMetaForm from './SceneMetaForm.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -12,11 +12,15 @@ const store = useWorkspaceStore()
 
 const eras = ref<string[]>([])
 
+// 换书就重取：弹层随编辑器常驻，按「非空即不重取」缓存会把上一本书的
+// 历法提示挂到下一本书上
 watch(() => store.root, async root => {
-    if (!root || eras.value.length > 0) return
+    eras.value = []
+    if (!root) return
+    const project = root
     try {
-        const wv = await api.getWorldview(root)
-        eras.value = wv.eras
+        const wv = await api.getWorldview(project)
+        if (store.root === project) eras.value = wv.eras
     }
     catch {
         eras.value = []

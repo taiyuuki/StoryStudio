@@ -397,6 +397,27 @@ describe('筛选', () => {
         t.timeState = 'any'
     })
 
+    it('换卷时清掉不属于新卷的章筛选；切回全部卷时保留', async() => {
+        const { t } = await setup(filterBook)
+
+        // ch_02 未分卷：选了第一卷后章下拉里已没有它，筛选不能再认它
+        t.chapter = 'ch_02'
+        t.volume = 1
+        await nextTick()
+        expect(t.chapter).toBeNull()
+        expect(t.visibleIndices).toEqual([0, 1])
+
+        // ch_01 属于第一卷：换到第一卷、再切回全部，都保留
+        t.chapter = 'ch_01'
+        t.volume = null
+        await nextTick()
+        expect(t.chapter).toBe('ch_01')
+        t.volume = 1
+        await nextTick()
+        expect(t.chapter).toBe('ch_01')
+        expect(t.visibleIndices).toEqual([0, 1]) // sc_a、sc_b 都在第一章
+    })
+
     it('时间范围：设了范围时 ordinal 为空的不命中', async() => {
         const { t } = await setup(filterBook)
 

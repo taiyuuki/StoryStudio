@@ -30,7 +30,7 @@ function setTimeState(v: 'dated' | 'unplaced' | 'unset'): void {
     <span class="tls-cap">全书</span>
     <button
       class="tls-item"
-      :aria-pressed="t.hasActiveFilters"
+      :aria-pressed="!t.hasActiveFilters"
       title="点此清空全部筛选"
       @click="t.clearFilters()"
     >

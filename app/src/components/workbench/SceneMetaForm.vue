@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { reactive, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { StoryTimeDto } from '@/api/backend'
+import { useSceneMetaForm } from '@/composables/useSceneMetaForm'
+import { storyTimeSubmit } from '@/utils/sceneMetaForm'
 
 // 场景设定表单 — 编辑器「场景设定」弹层与时间线卡片展开态共用
 //
 // 非时间字段走 updateScene（空串转 null = 清空）；故事时间走
 // setSceneStoryTime（后端同一条解析校验，前端不解析历法文本）。
-// 后端校验失败时 store 已提示，这里不关表单，作者可就地改。
+// 任何一步失败都不关表单：store 已提示，作者就地改，改动不会悄悄丢。
 const props = defineProps<{
 
     /** 编辑目标（编辑器当前场景或时间线卡片里的场景） */
@@ -28,71 +30,38 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [] }>()
 const store = useWorkspaceStore()
 
-const form = reactive({
-    title:   '',
-    pov:     '',
-    mood:    '',
-    fn:      '',
-    summary: '',
-    year:    null as number | null,
-    month:   null as number | null,
-    day:     null as number | null,
-    anchor:  '',
-    gap:     '',
-})
-
-function init() {
-    const t = props.target
-    form.title = t.title ?? ''
-    form.pov = t.pov ?? ''
-    form.mood = t.mood ?? ''
-    form.fn = t.function ?? ''
-    form.summary = t.summary ?? ''
-    form.year = t.storyTime?.year ?? null
-    form.month = t.storyTime?.month ?? null
-    form.day = t.storyTime?.day ?? null
-    form.anchor = t.storyTime?.anchor ?? ''
-    form.gap = t.storyTime?.gap ?? ''
-}
-
-// 换目标（编辑器切场景 / 时间线选中另一张卡）即重置为该目标的当前值
-watch(() => props.target.id, init, { immediate: true })
-
-/** 数值锚文本：年[-月[-日]]（与后端数字解析格式一致，仅拼装不解析） */
-function numericAnchor(): string {
-    if (form.year == null) return ''
-    let s = `${form.year}`
-    if (form.month != null) {
-        s += `-${form.month}`
-        if (form.day != null) s += `-${form.day}`
-    }
-
-    return s
-}
+// 表单显示什么、何时跟随落盘值：useSceneMetaForm
+const { form, markSaved } = useSceneMetaForm(() => props.target)
 
 async function save() {
     const id = props.target.id
-    await store.updateScene(id, {
+
+    // 时间先定稿：提交什么、要不要提交由纯函数决定（标签优先于年月日，全空 = 清除）。
+    // 在任何落盘之前读表单，中途无论发生什么都不会拿别的值去写
+    const submit = storyTimeSubmit(form, !!props.target.storyTime)
+    if ('error' in submit) {
+        ElMessage.error(submit.error)
+
+        return
+    }
+
+    const fieldsSaved = await store.updateScene(id, {
         title:    form.title,
         pov:      form.pov || null,
         mood:     form.mood || null,
         function: form.fn || null,
         summary:  form.summary || null,
     })
+    if (!fieldsSaved) return
 
-    // 时间：历法标签优先，其次数值；两者皆空 = 清除。目标本无时间且表单
-    // 也全空时不打扰后端；有草稿时间时即使全空也要发（'' = 清除）
-    const anchorText = form.anchor.trim() || numericAnchor()
-    const gapText = form.gap.trim()
-    const hasInput = anchorText !== '' || gapText !== ''
-    const hadTime = !!props.target.storyTime
-    if (!hasInput && !hadTime) {
-        emit('close')
-
-        return
+    if (submit.send) {
+        const timeSaved = await store.setSceneStoryTime(id, submit.anchor, submit.gap)
+        if (!timeSaved) return
     }
-    const ok = await store.setSceneStoryTime(id, anchorText, gapText)
-    if (ok) emit('close')
+
+    // 已落盘：表单重新视作「没动过」，索引刷新带来归一化后的值（清了年，月日随之清空）时跟着回填
+    markSaved()
+    emit('close')
 }
 </script>
 

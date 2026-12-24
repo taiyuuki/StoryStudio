@@ -489,6 +489,12 @@ pub fn parse_story_time(s: &str) -> Result<Option<StoryTimeDef>, String> {
             gap: None,
         }));
     }
+    // 只由数字与连字符组成、却不以数字开头（"-9"、"--"）：这是残缺的数值锚——
+    // 年月日输入清掉年后拼出来的那种。当成历法标签收下不会报错，场景的时间却
+    // 从数值年悄悄变成「时间无法定位」；当场拒绝，让调用方看见问题。
+    if s.chars().all(|c| c.is_ascii_digit() || c == '-') {
+        return Err(format!("story_time 无效: {s}（年份须为数字）"));
+    }
     // 历法标签锚
     Ok(Some(StoryTimeDef {
         year: None,

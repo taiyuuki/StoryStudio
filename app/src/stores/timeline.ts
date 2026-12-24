@@ -418,6 +418,16 @@ export const useTimelineStore = defineStore('timeline', () => {
     const chapters = computed(() => overview.value?.chapters ?? [])
     const volumes = computed(() => overview.value?.volumes ?? [])
 
+    // 换卷后原选的章不在这一卷里：章下拉会显示成空白，筛选却还认它——
+    // 结果为空又看不出原因。换卷（或切回全部）时清掉不属于新卷的章
+    watch(volume, next => {
+        const picked = chapter.value
+        if (picked == null) return
+        const belongs = next == null
+            || chapters.value.some(c => c.id === picked && c.volumeOrder === next)
+        if (!belongs) chapter.value = null
+    })
+
     /** 角色下拉选项（按显示名排序）；POV 下拉共用同一份 */
     const characters = computed(() => {
         const list = (overview.value?.entities ?? []).filter(e => e.kind === 'character')
