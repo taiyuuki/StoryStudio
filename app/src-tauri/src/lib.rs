@@ -106,6 +106,9 @@ pub fn run() {
             commands::update_scene,
             commands::get_scene,
             commands::read_chapter,
+            // 故事时间线
+            commands::timeline_overview,
+            commands::set_scene_story_time,
             commands::insert_fragment,
             commands::write_fragment,
             commands::resolve_fragment_conflict,

@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use story_project_format::structure_toml::StoryTimeDef;
 use story_project_format::ProjectPaths;
 use story_studio_lib as lib;
 use story_studio_lib::mutations::{self, EntityKind, SceneUpdate};
@@ -136,6 +137,30 @@ pub fn update_scene(root: String, scene_id: String, patch: ScenePatchDto) -> R<V
     mutations::update_scene(&paths(&root), &scene_id, &update)
         .map_err(e)
         .map(|v| v.iter().map(|s| s.to_string()).collect())
+}
+
+/// 全书故事时间线总览（只读）。读命令不加写闸——与既有约定一致：写入是
+/// 原子替换，读到的永远是完整一代数据。构建索引只读片段 frontmatter，不读正文。
+#[tauri::command]
+pub fn timeline_overview(root: String) -> R<lib::scene_index::TimelineOverview> {
+    let index = lib::build_scene_index(&paths(&root)).map_err(e)?;
+    Ok(lib::timeline_overview(&index))
+}
+
+/// 设置场景的故事时间（写闸内）：解析 / 合并 / 校验 /「同上」继承与 Agent 的
+/// update_scene 工具走同一条路径（mutations::set_scene_story_time）。只改该
+/// 场景的 story_time，不动章节顺序与正文。三态语义靠 Option<String>：
+/// 字段缺失或 null → None（不改）；"" → 清除。
+#[tauri::command]
+pub fn set_scene_story_time(
+    root: String,
+    scene_id: String,
+    anchor: Option<String>,
+    gap: Option<String>,
+) -> R<Option<StoryTimeDef>> {
+    let _gate = write_gate(&root);
+    mutations::set_scene_story_time(&paths(&root), &scene_id, anchor.as_deref(), gap.as_deref())
+        .map_err(e)
 }
 
 // ============================================================================
@@ -926,7 +951,9 @@ pub fn compile_project(root: String) -> R<CompileDto> {
                 .diagnostics
                 .0
                 .iter()
-                .map(|d| DiagDto {
+                // diag_scenes 由核心保证与诊断列表逐条对齐；zip 逐条搬运
+                .zip(&result.diag_scenes)
+                .map(|(d, diag_scenes)| DiagDto {
                     severity: d.severity.as_str().to_string(),
                     code: d.code.as_str().to_string(),
                     message: d.message.clone(),
@@ -943,6 +970,8 @@ pub fn compile_project(root: String) -> R<CompileDto> {
                     assertion: d.loc.assertion.as_ref().map(|id| id.as_str().to_string()),
                     ignorable: lib::diagnostic_ignore::ignorable_reason(d).is_none(),
                     ignore_blocker: lib::diagnostic_ignore::ignorable_reason(d),
+                    scenes: diag_scenes.clone(),
+                    time_related: lib::timeline::is_time_diagnostic(d.code.as_str()),
                 })
                 .collect();
             Ok(CompileDto {

@@ -473,6 +473,11 @@ pub struct DiagDto {
     pub ignorable: bool,
     /// 不可忽略的原因（ignorable = false 时有值）
     pub ignore_blocker: Option<String>,
+    /// 该诊断落到的场景 ID（去重、阅读序；与 result.diag_scenes 逐条对齐，
+    /// 空即全书级问题）。时间线视图据此把问题挂到事件卡片上
+    pub scenes: Vec<String>,
+    /// 是否属于故事时间相关的问题（时间线视图只挂接这些码）
+    pub time_related: bool,
 }
 
 // ============================================================================
