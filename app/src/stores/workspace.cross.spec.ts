@@ -22,6 +22,8 @@ function diag(over: Partial<DiagDto> = {}): DiagDto {
         assertion:     null,
         ignorable:     true,
         ignoreBlocker: null,
+        scenes:        [],
+        timeRelated:   false,
         ...over,
     }
 }

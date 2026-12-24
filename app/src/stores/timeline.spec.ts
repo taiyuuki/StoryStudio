@@ -1,0 +1,840 @@
+// 时间线 store — 问题归集 / 筛选语义 / 行派生 / 加载守卫 / 动作单测
+//
+// 真实 Pinia（workspace + timeline + mock 的 ui），只在 Tauri 边界控制
+// invoke。步进与跨度文案是对 Rust classify_step / format_span 的镜像断言，
+// 数据取自契约样例 overview.sample.json（8 场景小书）。
+import { nextTick } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const bridge = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: bridge.listen }))
+vi.mock('element-plus', () => ({
+    ElMessage:    { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
+    ElMessageBox: {},
+}))
+
+// ui store 需要 document（主题应用）与 localStorage；这里换成共享单例，
+// 测试经 useUiStore() 拿到同一个 timelineOpen 开关（reactive 才能触发 watcher）
+vi.mock('./ui', async() => {
+    const { reactive } = await import('vue')
+
+    const state = reactive({
+        timelineOpen:    false,
+        lastScene:       {},
+        rememberProject: vi.fn(),
+        rememberScene:   vi.fn(),
+    })
+
+    return { useUiStore: () => state }
+})
+
+import { useUiStore } from './ui'
+import { formatSpan, restrictStoryGroups, timelineStep, useTimelineStore } from './timeline'
+import { useWorkspaceStore } from './workspace'
+import type { CompileDto, DiagDto, SceneTimeInfoDto, TimelineOverviewDto, TimelineSceneDto } from '@/api/backend'
+
+// ── 数据构造 ────────────────────────────────────────────
+
+function time(over: Partial<SceneTimeInfoDto> = {}): SceneTimeInfoDto {
+    return {
+        kind:      'unset',
+        precision: 'none',
+        ordinal:   null,
+        days:      null,
+        label:     '',
+        year:      null,
+        month:     null,
+        day:       null,
+        anchor:    null,
+        gap:       null,
+        ...over,
+    }
+}
+
+function scene(over: Partial<TimelineSceneDto> & { id: string }): TimelineSceneDto {
+    return {
+        chapterId:     'ch_01',
+        chapterNo:     1,
+        sceneNo:       1,
+        readingIndex:  0,
+        title:         null,
+        summary:       null,
+        pov:           null,
+        mood:          null,
+        function:      null,
+        fragmentCount: 0,
+        firstFragment: null,
+        flashback:     false,
+        time:          time(),
+        appears:       [],
+        mentioned:     [],
+        referenced:    [],
+        ...over,
+    }
+}
+
+/** 契约样例（/tmp/ss-timeline/contract/overview.sample.json）：同时间、倒叙、未标注回退、模糊时间、未设置 */
+const sample: TimelineOverviewDto = {
+    bookTitle: '雨夜行',
+    eras:      [],
+    volumes:   [],
+    chapters:  [
+        { id: 'ch_01', title: '第一章', volumeOrder: 0 },
+        { id: 'ch_02', title: '第二章', volumeOrder: 0 },
+        { id: 'ch_03', title: '第三章', volumeOrder: 0 },
+    ],
+    entities: [
+        { id: 'c_ghost', kind: 'character', displayName: '鬼影' },
+        { id: 'c_lin', kind: 'character', displayName: '林川' },
+        { id: 'c_shen', kind: 'character', displayName: '沈青' },
+        { id: 'l_jiang', kind: 'location', displayName: '江南' },
+    ],
+    scenes: [
+        scene({
+            id:            'sc_01',
+            readingIndex:  0,
+            title:         '渡口',
+            summary:       '林川在渡口遇见沈青',
+            pov:           'c_lin',
+            appears:       ['c_lin', 'l_jiang'],
+            mentioned:     ['c_ghost'],
+            firstFragment: 'f_01',
+            fragmentCount: 1,
+            time:          time({ kind: 'numeric', precision: 'month', ordinal: 10230300, days: 368370, label: '1023 年 3 月', year: 1023, month: 3 }),
+        }),
+        scene({
+            id:            'sc_02',
+            readingIndex:  1,
+            sceneNo:       2,
+            title:         '同一夜',
+            pov:           'c_shen',
+            appears:       ['c_shen'],
+            firstFragment: 'f_02',
+            fragmentCount: 1,
+            time:          time({ kind: 'numeric', precision: 'month', ordinal: 10230300, days: 368370, label: '1023 年 3 月', year: 1023, month: 3 }),
+        }),
+        scene({
+            id:           'sc_03',
+            readingIndex: 2,
+            sceneNo:      3,
+            title:        '回忆：十年前',
+            flashback:    true,
+            function:     '倒叙',
+            time:         time({ kind: 'numeric', precision: 'year', ordinal: 10130000, days: 364680, label: '1013 年', year: 1013 }),
+        }),
+        scene({
+            id:           'sc_04',
+            readingIndex: 3,
+            chapterId:    'ch_02',
+            chapterNo:    2,
+            title:        '密信',
+            time:         time({ kind: 'numeric', precision: 'month', ordinal: 10230400, days: 368400, label: '1023 年 4 月', year: 1023, month: 4 }),
+        }),
+        scene({
+            id:           'sc_05',
+            readingIndex: 4,
+            chapterId:    'ch_02',
+            chapterNo:    2,
+            sceneNo:      2,
+            title:        '旧宅',
+            time:         time({ kind: 'numeric', precision: 'year', ordinal: 10220000, days: 367920, label: '1022 年', year: 1022 }),
+        }),
+        scene({
+            id:           'sc_06',
+            readingIndex: 5,
+            chapterId:    'ch_03',
+            chapterNo:    3,
+            title:        '赴京',
+            time:         time(),
+        }),
+        scene({
+            id:           'sc_07',
+            readingIndex: 6,
+            chapterId:    'ch_03',
+            chapterNo:    3,
+            sceneNo:      2,
+            title:        '抵京',
+            time:         time({ kind: 'numeric', precision: 'day', ordinal: 10230501, days: 368431, label: '1023 年 5 月 1 日', year: 1023, month: 5, day: 1 }),
+        }),
+        scene({
+            id:           'sc_08',
+            readingIndex: 7,
+            chapterId:    'ch_03',
+            chapterNo:    3,
+            sceneNo:      3,
+            title:        '入夜',
+            time:         time({ kind: 'fuzzy', label: '某个雨夜', anchor: '某个雨夜' }),
+        }),
+    ],
+    story: [
+        { kind: 'dated', time: { ordinal: 10130000, days: 364680, label: '1013 年', precision: 'year' }, scenes: [2], gapDays: null },
+        { kind: 'dated', time: { ordinal: 10220000, days: 367920, label: '1022 年', precision: 'year' }, scenes: [4], gapDays: 3240 },
+        { kind: 'dated', time: { ordinal: 10230300, days: 368370, label: '1023 年 3 月', precision: 'month' }, scenes: [0, 1], gapDays: 450 },
+        { kind: 'dated', time: { ordinal: 10230400, days: 368400, label: '1023 年 4 月', precision: 'month' }, scenes: [3], gapDays: 30 },
+        { kind: 'dated', time: { ordinal: 10230501, days: 368431, label: '1023 年 5 月 1 日', precision: 'day' }, scenes: [6], gapDays: 31 },
+        { kind: 'unplaced', time: null, scenes: [7], gapDays: null },
+        { kind: 'unset', time: null, scenes: [5], gapDays: null },
+    ],
+    reading: [],
+    stats:   {
+        total:    8,
+        dated:    6,
+        unplaced: 1,
+        unset:    1,
+        earliest: { scene: 'sc_03', label: '1013 年' },
+        latest:   { scene: 'sc_07', label: '1023 年 5 月 1 日' },
+    },
+    largeJumpDays: 360,
+    warnings:      [],
+}
+
+/** 筛选语义专用的小书（卷 / 章 / 角色 / 各时间状态齐备） */
+const filterBook: TimelineOverviewDto = {
+    bookTitle: '筛',
+    eras:      [],
+    volumes:   [{ order: 1, name: '第一卷' }],
+    chapters:  [
+        { id: 'ch_01', title: '一章', volumeOrder: 1 },
+        { id: 'ch_02', title: '二章', volumeOrder: 0 },
+    ],
+    entities: [
+        { id: 'c_lin', kind: 'character', displayName: '林川' },
+        { id: 'c_shen', kind: 'character', displayName: '沈青' },
+        { id: 'c_ghost', kind: 'character', displayName: '鬼影' },
+        { id: 'l_jiang', kind: 'location', displayName: '江南' },
+    ],
+    scenes: [
+        scene({
+            id:        'sc_a',
+            title:     '渡口',
+            summary:   '初遇',
+            pov:       'c_lin',
+            appears:   ['c_lin', 'l_jiang'],
+            mentioned: ['c_ghost'],
+            time:      time({ kind: 'numeric', precision: 'month', ordinal: 10230300, days: 368370, label: '1023 年 3 月', year: 1023, month: 3 }),
+        }),
+        scene({
+            id:           'sc_b',
+            readingIndex: 1,
+            sceneNo:      2,
+            pov:          'c_shen',
+            appears:      ['c_shen'],
+            referenced:   ['c_lin'],
+            time:         time({ kind: 'numeric', precision: 'month', ordinal: 10230300, days: 368370, label: '1023 年 3 月', year: 1023, month: 3 }),
+        }),
+        scene({
+            id:           'sc_c',
+            readingIndex: 2,
+            chapterId:    'ch_02',
+            chapterNo:    2,
+            mentioned:    ['c_shen'],
+            time:         time({ kind: 'fuzzy', label: '某个雨夜', anchor: '某个雨夜' }),
+        }),
+        scene({
+            id:           'sc_d',
+            readingIndex: 3,
+            chapterId:    'ch_02',
+            chapterNo:    2,
+            sceneNo:      2,
+            time:         time({ kind: 'gapOnly', gap: '3天' }),
+        }),
+        scene({
+            id:           'sc_e',
+            readingIndex: 4,
+            chapterId:    'ch_02',
+            chapterNo:    2,
+            sceneNo:      3,
+            title:        '回忆',
+            time:         time({ kind: 'numeric', precision: 'year', ordinal: 10130000, days: 364680, label: '1013 年', year: 1013 }),
+        }),
+    ],
+    story: [
+        { kind: 'dated', time: { ordinal: 10130000, days: 364680, label: '1013 年', precision: 'year' }, scenes: [4], gapDays: null },
+        { kind: 'dated', time: { ordinal: 10230300, days: 368370, label: '1023 年 3 月', precision: 'month' }, scenes: [0, 1], gapDays: 3690 },
+        { kind: 'unplaced', time: null, scenes: [2], gapDays: null },
+        { kind: 'unset', time: null, scenes: [3], gapDays: null },
+    ],
+    reading:       [],
+    stats:         { total: 5, dated: 3, unplaced: 1, unset: 1, earliest: null, latest: null },
+    largeJumpDays: 360,
+    warnings:      [],
+}
+
+function diag(over: Partial<DiagDto> = {}): DiagDto {
+    return {
+        severity:      'warning',
+        code:          'time_anchor_mismatch',
+        message:       '时间锚不一致',
+        rule:          null,
+        entity:        null,
+        fragment:      null,
+        source:        'compiler:time_checks',
+        structure:     null,
+        assertion:     null,
+        ignorable:     true,
+        ignoreBlocker: null,
+        scenes:        [],
+        timeRelated:   true,
+        ...over,
+    }
+}
+
+function compile(diagnostics: DiagDto[], ok = true): CompileDto {
+    return { ok, error: ok ? null : '解析失败', diagnostics, ignoredCount: 0, stats: { fragmentCount: 0, entityCount: 0, edgeCount: 0, assertionCount: 0, evidenceCount: 0 } }
+}
+
+/** 挂上 workspace + timeline，root 固定 /book；invoke 按 timeline_overview 返回注入的 overview */
+async function setup(overview: TimelineOverviewDto | null = sample) {
+    setActivePinia(createPinia())
+    const ws = useWorkspaceStore()
+    ws.root = '/book'
+    const t = useTimelineStore()
+    bridge.invoke.mockImplementation(async(cmd: string) => {
+        if (cmd === 'timeline_overview') {
+            if (!overview) throw new Error('磁盘坏了')
+
+            return overview
+        }
+        throw new Error(`unexpected command: ${cmd}`)
+    })
+    if (overview) await t.load()
+
+    return { ws, t }
+}
+
+beforeEach(() => {
+    bridge.listen.mockReset()
+    bridge.invoke.mockReset()
+})
+
+afterEach(() => {
+    vi.useRealTimers()
+})
+
+// ── 问题归集：只跟随 compileResult ──────────────────────
+
+describe('时间问题归集', () => {
+    it('timeRelated 且 scenes 命中的场景才收到诊断；非 timeRelated 忽略', async() => {
+        const { ws, t } = await setup()
+        const hit = diag({ code: 'dead_character_revived', scenes: ['sc_01'] })
+        const other = diag({ code: 'time_anchor_mismatch', scenes: ['sc_01', 'sc_02'] })
+        const noise = diag({ code: 'thread_stalled', scenes: ['sc_01', 'sc_02'], timeRelated: false })
+        ws.compileResult = compile([hit, other, noise])
+
+        expect(t.issuesByScene.get('sc_01')).toEqual([hit, other])
+        expect(t.issuesByScene.get('sc_02')).toEqual([other])
+        expect(t.scenesWithIssues).toEqual(new Set(['sc_01', 'sc_02']))
+    })
+
+    it('compileResult 更新（模拟忽略 / 关闭规则）后问题随之消失', async() => {
+        const { ws, t } = await setup()
+        ws.compileResult = compile([diag({ scenes: ['sc_01'] })])
+        expect(t.issueSceneCount).toBe(1)
+
+        ws.compileResult = compile([])
+        expect(t.issueSceneCount).toBe(0)
+        expect(t.issueDiagCount).toBe(0)
+    })
+
+    it('ok === false（解析失败）问题集合为空并提示不可用', async() => {
+        const { ws, t } = await setup()
+        ws.compileResult = compile([diag({ scenes: ['sc_01'] })], false)
+        expect(t.scenesWithIssues.size).toBe(0)
+        expect(t.issuesUnavailable).toBe(true)
+
+        ws.compileResult = null
+        expect(t.issuesUnavailable).toBe(true)
+
+        ws.compileResult = compile([])
+        expect(t.issuesUnavailable).toBe(false)
+    })
+})
+
+// ── 筛选语义（TimelineFilter::matches 的镜像） ───────────
+
+describe('筛选', () => {
+    it('角色：涉及 = POV / appears / mentioned / referenced 任一；仅确认出场只看 appears', async() => {
+        const { t } = await setup(filterBook)
+
+        t.character = 'c_lin'
+        expect(t.visibleIndices).toEqual([0, 1]) // pov + referenced
+
+        t.character = 'c_shen'
+        expect(t.visibleIndices).toEqual([1, 2]) // appears + mentioned
+
+        t.characterConfirmedOnly = true
+        expect(t.visibleIndices).toEqual([1]) // 只有 sc_b 确认出场
+
+        t.character = 'c_ghost'
+        expect(t.visibleIndices).toEqual([]) // 鬼影只被提及，不在场
+        t.characterConfirmedOnly = false
+        expect(t.visibleIndices).toEqual([0]) // sc_a 提及鬼影
+    })
+
+    it('POV / 卷 / 章 / 时间状态', async() => {
+        const { t } = await setup(filterBook)
+
+        t.pov = 'c_lin'
+        expect(t.visibleIndices).toEqual([0])
+        t.pov = null
+
+        t.volume = 1
+        expect(t.visibleIndices).toEqual([0, 1])
+        t.volume = null
+
+        t.chapter = 'ch_02'
+        expect(t.visibleIndices).toEqual([2, 3, 4])
+        t.chapter = null
+
+        t.timeState = 'dated'
+        expect(t.visibleIndices).toEqual([0, 1, 4])
+        t.timeState = 'unplaced'
+        expect(t.visibleIndices).toEqual([2])
+        t.timeState = 'unset'
+        expect(t.visibleIndices).toEqual([3]) // gapOnly 属于「未设置」
+        t.timeState = 'any'
+    })
+
+    it('时间范围：设了范围时 ordinal 为空的不命中', async() => {
+        const { t } = await setup(filterBook)
+
+        t.timeFrom = 10200000
+        expect(t.visibleIndices).toEqual([0, 1])
+        t.timeFrom = null
+
+        t.timeTo = 10200000
+        expect(t.visibleIndices).toEqual([4])
+        t.timeTo = null
+
+        t.timeFrom = 10000000
+        t.timeTo = 10999999
+        expect(t.visibleIndices).toEqual([0, 1, 4]) // 模糊 / 只标间隔的场景被排除
+    })
+
+    it('关键词：不区分大小写、匹配标题 / 摘要 / ID', async() => {
+        const { t } = await setup(filterBook)
+
+        t.keyword = '回忆'
+        expect(t.visibleIndices).toEqual([4])
+
+        t.keyword = '初遇'
+        expect(t.visibleIndices).toEqual([0])
+
+        t.keyword = 'SC_C'
+        expect(t.visibleIndices).toEqual([2])
+
+        t.keyword = '  '
+        expect(t.visibleIndices).toEqual([0, 1, 2, 3, 4]) // 空白关键词不筛
+    })
+
+    it('仅看问题 / 多条件组合 / 清空筛选保留顺序与选中', async() => {
+        const { ws, t } = await setup(filterBook)
+
+        ws.compileResult = compile([diag({ scenes: ['sc_b'] })])
+        t.issuesOnly = true
+        expect(t.visibleIndices).toEqual([1])
+        t.issuesOnly = false
+
+        t.volume = 1
+        t.character = 'c_shen' // 卷内仅 sc_b 确认出场 c_shen
+        expect(t.visibleIndices).toEqual([1])
+
+        t.setOrder('reading')
+        t.select('sc_b')
+        t.timeState = 'unplaced'
+        t.keyword = '雨夜'
+        expect(t.hasActiveFilters).toBe(true)
+        t.clearFilters()
+        expect(t.hasActiveFilters).toBe(false)
+        expect(t.visibleIndices).toEqual([0, 1, 2, 3, 4])
+        expect(t.order).toBe('reading')
+        expect(t.selectedId).toBe('sc_b')
+    })
+})
+
+// ── 行派生 ──────────────────────────────────────────────
+
+describe('故事顺序行', () => {
+    it('全书无筛选：组序与组内顺序不变，gapDays 与后端一致', async() => {
+        const { t } = await setup()
+        t.setOrder('story')
+
+        const rows = t.rows
+        expect(rows.map(r => r.kind)).toEqual([
+            'group', 'card', // 1013 年 → sc_03
+            'group', 'card', // 1022 年 → sc_05
+            'group', 'card', 'card', // 1023 年 3 月 → sc_01, sc_02
+            'group', 'card', // 1023 年 4 月 → sc_04
+            'group', 'card', // 1023 年 5 月 1 日 → sc_07
+            'group', 'card', // 时间无法定位 → sc_08
+            'group', 'card', // 未设置时间 → sc_06
+        ])
+        expect(rows.filter(r => r.kind === 'group').map(r => r.gapDays)).toEqual([null, 3240, 450, 30, 31, null, null])
+
+        // 同一时间组内两个场景
+        const g2 = rows[4]
+        expect(g2.kind === 'group' && g2.scenes.map(s => s.id)).toEqual(['sc_01', 'sc_02'])
+    })
+
+    it('裁剪：空组消失、间隔按相邻有时间组重算', async() => {
+        const { t } = await setup()
+        t.setOrder('story')
+        t.timeFrom = 10230000 // 只留 1023 年的三个 dated 组，unplaced / unset 掉队
+
+        const rows = t.rows
+        const groups = rows.filter(r => r.kind === 'group')
+        expect(groups.map(r => r.scenes.map(s => s.id))).toEqual([['sc_01', 'sc_02'], ['sc_04'], ['sc_07']])
+        expect(groups.map(r => r.gapDays)).toEqual([null, 30, 31])
+    })
+
+    it('裁剪到单一场景：只剩一个组且 gapDays 为空', async() => {
+        const { t } = await setup()
+        t.setOrder('story')
+        t.character = 'c_lin' // 只有 sc_01
+
+        const rows = t.rows
+        expect(rows).toHaveLength(2)
+        expect(rows[0].kind === 'group' && rows[0].gapDays).toBeNull()
+    })
+
+    it('restrictStoryGroups 纯函数与 store 行为一致', () => {
+        const keep = new Set([0, 3, 6]) // 1023 年 3 月组只留 sc_01（下标 0）
+        const kept = restrictStoryGroups(sample.story, keep)
+        expect(kept.map(g => g.scenes)).toEqual([[0], [3], [6]])
+        expect(kept.map(g => g.gapDays)).toEqual([null, 30, 31])
+    })
+})
+
+describe('阅读顺序行', () => {
+    it('样例书的步进序列与 Rust classify_step 完全一致', async() => {
+        const { t } = await setup()
+        t.setOrder('reading')
+
+        const rows = t.rows
+        const cards = rows.filter(r => r.kind === 'card')
+        const chapters = rows.filter(r => r.kind === 'chapter')
+        expect(chapters).toHaveLength(3)
+        expect(cards.map(r => r.scene.id)).toEqual(['sc_01', 'sc_02', 'sc_03', 'sc_04', 'sc_05', 'sc_06', 'sc_07', 'sc_08'])
+
+        const steps = cards.map(r => r.step)
+        expect(steps.map(s => s?.kind)).toEqual(['first', 'same', 'backward', 'forward', 'backward', 'unknown', 'forward', 'unknown'])
+        expect(steps[1]).toMatchObject({ prev: 'sc_01', approxDays: 0 })
+        expect(steps[2]).toMatchObject({ prev: 'sc_02', approxDays: -3690, large: true, narrative: true })
+        expect(steps[3]).toMatchObject({ prev: 'sc_03', approxDays: 3720, large: true, narrative: false })
+        expect(steps[4]).toMatchObject({ prev: 'sc_04', approxDays: -480, large: true, narrative: false })
+        expect(steps[5]).toMatchObject({ prev: 'sc_05' })
+        expect(steps[6]).toMatchObject({ prev: 'sc_05', approxDays: 511, large: true })
+        expect(steps[7]).toMatchObject({ prev: 'sc_07' })
+    })
+
+    it('筛选掉中间场景后，步进在可见邻居之间重算', async() => {
+
+        // A(100) B(300) C(200, 倒叙) D(150)；B 没有关键词，筛掉后 C/D 直接与 A/C 比较
+        const stepBook: TimelineOverviewDto = {
+            ...sample,
+            chapters: [{ id: 'ch_01', title: '一章', volumeOrder: 0 }],
+            scenes:   [
+                scene({ id: 'sc_x1', summary: '主线', time: time({ kind: 'numeric', ordinal: 100, days: 10, label: '甲' }) }),
+                scene({ id: 'sc_x2', readingIndex: 1, sceneNo: 2, time: time({ kind: 'numeric', ordinal: 300, days: 30, label: '乙' }) }),
+                scene({ id: 'sc_x3', readingIndex: 2, sceneNo: 3, summary: '主线', flashback: true, time: time({ kind: 'numeric', ordinal: 200, days: 20, label: '丙' }) }),
+                scene({ id: 'sc_x4', readingIndex: 3, sceneNo: 4, summary: '主线', time: time({ kind: 'numeric', ordinal: 150, days: 15, label: '丁' }) }),
+            ],
+            story: [],
+            stats: { ...sample.stats, total: 4 },
+        }
+        const { t } = await setup(stepBook)
+        t.setOrder('reading')
+
+        // 未筛：A first → B forward(20) → C backward(-10, 叙事) → D backward(-5, 叙事)
+        let cards = t.rows.filter(r => r.kind === 'card')
+        let steps = cards.map(r => r.step)
+        expect(steps.map(s => s?.kind)).toEqual(['first', 'forward', 'backward', 'backward'])
+        expect(steps[2]).toMatchObject({ approxDays: -10, narrative: true })
+        expect(steps[3]).toMatchObject({ approxDays: -5, narrative: true })
+
+        t.keyword = '主线' // 筛掉 sc_x2
+        cards = t.rows.filter(r => r.kind === 'card')
+        expect(cards.map(r => r.scene.id)).toEqual(['sc_x1', 'sc_x3', 'sc_x4'])
+        steps = cards.map(r => r.step)
+        expect(steps.map(s => s?.kind)).toEqual(['first', 'forward', 'backward'])
+        expect(steps[1]).toMatchObject({ prev: 'sc_x1', approxDays: 10, large: false })
+        expect(steps[2]).toMatchObject({ prev: 'sc_x3', approxDays: -5, narrative: true })
+    })
+
+    it('timelineStep 纯函数：未知时间不改变参照，回退落在倒叙场景是叙事提示', () => {
+        const a = { id: 'a', ordinal: 100, days: 10, flashback: false }
+        const u = { id: 'u', ordinal: null, days: null, flashback: false }
+        const b = { id: 'b', ordinal: 300, days: 30, flashback: false }
+        const c = { id: 'c', ordinal: 100, days: 10, flashback: false }
+        const d = { id: 'd', ordinal: 50, days: 5, flashback: true }
+
+        expect(timelineStep(null, a, 360)).toMatchObject({ kind: 'first' })
+        expect(timelineStep(a, u, 360)).toMatchObject({ kind: 'unknown', prev: 'a' })
+        expect(timelineStep(a, b, 360)).toMatchObject({ kind: 'forward', approxDays: 20, large: false })
+        expect(timelineStep(b, c, 360)).toMatchObject({ kind: 'backward', approxDays: -20, narrative: false })
+        expect(timelineStep(c, d, 360)).toMatchObject({ kind: 'backward', narrative: true })
+        expect(timelineStep(u, a, 360)).toMatchObject({ kind: 'unknown', prev: 'u' }) // 参照不可比：unknown 且不改变参照
+        expect(timelineStep(c, { ...c, ordinal: 100, days: 10 }, 360)).toMatchObject({ kind: 'same', approxDays: 0 })
+    })
+})
+
+describe('跨度文案（format_span 镜像）', () => {
+    it('天数 / 月 / 年的进位与四舍五入一致', () => {
+        expect(formatSpan(0)).toBe('0 天')
+        expect(formatSpan(15)).toBe('15 天')
+        expect(formatSpan(-15)).toBe('15 天')
+        expect(formatSpan(29)).toBe('29 天')
+        expect(formatSpan(30)).toBe('约 1 个月')
+        expect(formatSpan(75)).toBe('约 3 个月')
+        expect(formatSpan(-75)).toBe('约 3 个月')
+        expect(formatSpan(359)).toBe('约 12 个月')
+        expect(formatSpan(360)).toBe('约 1 年')
+        expect(formatSpan(539)).toBe('约 1 年')
+        expect(formatSpan(540)).toBe('约 2 年')
+        expect(formatSpan(3600)).toBe('约 10 年')
+    })
+})
+
+// ── 加载守卫与刷新时机 ──────────────────────────────────
+
+describe('加载守卫', () => {
+    it('切书后迟到的 timeline_overview 回执被丢弃', async() => {
+        setActivePinia(createPinia())
+        const ws = useWorkspaceStore()
+        const t = useTimelineStore()
+        let release!: (v: unknown) => void
+        bridge.invoke.mockImplementation((cmd: string) => {
+            if (cmd === 'timeline_overview') return new Promise(resolve => { release = resolve })
+
+            return Promise.reject(new Error(`unexpected: ${cmd}`))
+        })
+
+        ws.root = '/book'
+        await nextTick() // 切书 watcher flush 完再发起，语义与生产一致
+        const p = t.load()
+        ws.root = '/book2' // 切书：清空并作废在途请求
+        release(sample)
+        await p
+
+        expect(t.overview).toBeNull()
+        expect(t.loading).toBe(false)
+    })
+
+    it('同书逆序返回：只采纳最新一次请求', async() => {
+        setActivePinia(createPinia())
+        const ws = useWorkspaceStore()
+        const t = useTimelineStore()
+        let release!: (v: unknown) => void
+        let first = true
+        bridge.invoke.mockImplementation((cmd: string) => {
+            if (cmd !== 'timeline_overview') return Promise.reject(new Error(`unexpected: ${cmd}`))
+            if (first) {
+                first = false
+
+                return new Promise(resolve => { release = resolve })
+            }
+
+            return Promise.resolve(filterBook)
+        })
+
+        ws.root = '/book'
+        await nextTick()
+        const slow = t.load()
+        const fast = t.load()
+        await fast
+        expect(t.overview?.bookTitle).toBe('筛')
+
+        release(sample) // 旧请求的回执迟到
+        await slow
+        expect(t.overview?.bookTitle).toBe('筛')
+    })
+
+    it('加载失败保留旧数据并给出 error；重试成功后恢复', async() => {
+        setActivePinia(createPinia())
+        const ws = useWorkspaceStore()
+        const t = useTimelineStore()
+        let failing = false
+        bridge.invoke.mockImplementation(async(cmd: string) => {
+            if (cmd !== 'timeline_overview') throw new Error(`unexpected: ${cmd}`)
+            if (failing) throw new Error('磁盘坏了')
+
+            return sample
+        })
+
+        ws.root = '/book'
+        await nextTick()
+        await t.load()
+        expect(t.overview?.bookTitle).toBe('雨夜行')
+
+        failing = true
+        await t.load()
+        expect(t.error).toBe('Error: 磁盘坏了')
+        expect(t.overview?.bookTitle).toBe('雨夜行') // 旧数据原样保留
+        expect(t.loading).toBe(false)
+
+        failing = false
+        await t.load()
+        expect(t.error).toBe('')
+        expect(t.overview?.bookTitle).toBe('雨夜行')
+    })
+
+    it('indexVersion 变化：打开时防抖重拉，未打开只标过期', async() => {
+        vi.useFakeTimers()
+        setActivePinia(createPinia())
+        const ws = useWorkspaceStore()
+        const ui = useUiStore()
+        const t = useTimelineStore()
+        bridge.invoke.mockImplementation(async(cmd: string) => {
+            if (cmd !== 'timeline_overview') throw new Error(`unexpected: ${cmd}`)
+
+            return sample
+        })
+        ws.root = '/book'
+        await nextTick()
+        await t.load()
+        expect(t.stale).toBe(false)
+
+        // 视图未打开：只标过期，不发起请求
+        bridge.invoke.mockClear()
+        ws.indexVersion++
+        await vi.advanceTimersByTimeAsync(300)
+        expect(bridge.invoke).not.toHaveBeenCalled()
+        expect(t.stale).toBe(true)
+
+        // 打开视图：立即补拉（旧测试遗留的 store 也会应答同一共享开关，
+        // 这里只断言「有请求」与自身状态，不锁死全局计数）
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        expect(bridge.invoke).toHaveBeenCalled()
+        expect(t.stale).toBe(false)
+
+        // 打开状态下索引变化：约 150ms 防抖后重拉，旧内容保留不闪空
+        bridge.invoke.mockClear()
+        ws.indexVersion++
+        await vi.advanceTimersByTimeAsync(100)
+        expect(bridge.invoke).not.toHaveBeenCalled()
+        expect(t.overview).not.toBeNull()
+        await vi.advanceTimersByTimeAsync(100)
+        expect(bridge.invoke).toHaveBeenCalledTimes(1)
+    })
+})
+
+// ── 动作 ────────────────────────────────────────────────
+
+describe('enterScene', () => {
+    function sceneDetail(id: string) {
+        return {
+            id,
+            chapterId:    'ch_01',
+            chapterTitle: '第一章',
+            title:        null,
+            pov:          null,
+            mood:         null,
+            function:     null,
+            summary:      null,
+            storyTime:    null,
+            fragments:    [],
+        }
+    }
+
+    it('切换成功落地后关闭时间线；本就是当前场景也关闭', async() => {
+        setActivePinia(createPinia())
+        const ws = useWorkspaceStore()
+        const ui = useUiStore()
+        const t = useTimelineStore()
+        bridge.invoke.mockImplementation(async(cmd: string, args: { sceneId?: string }) => {
+            if (cmd === 'get_scene') return sceneDetail(args.sceneId ?? '')
+            throw new Error(`unexpected: ${cmd}`)
+        })
+        ws.root = '/book'
+        ui.timelineOpen = true
+
+        await t.enterScene('s1')
+        expect(ws.scene?.id).toBe('s1')
+        expect(ui.timelineOpen).toBe(false)
+
+        ui.timelineOpen = true
+        await t.enterScene('s1') // 已在当前场景：读完落地 → 关
+        expect(ui.timelineOpen).toBe(false)
+    })
+
+    it('切换被作废（挂起读取后被更新的导航取代）时留在时间线', async() => {
+        vi.useFakeTimers()
+        setActivePinia(createPinia())
+        const ws = useWorkspaceStore()
+        const ui = useUiStore()
+        const t = useTimelineStore()
+        let release!: (v: unknown) => void
+        bridge.invoke.mockImplementation(async(cmd: string, args: { sceneId?: string }) => {
+            if (cmd !== 'get_scene') throw new Error(`unexpected: ${cmd}`)
+            if (args.sceneId === 's2') return new Promise(resolve => { release = resolve })
+
+            return sceneDetail(args.sceneId ?? '')
+        })
+        ws.root = '/book'
+        await t.enterScene('s1')
+        expect(ui.timelineOpen).toBe(false)
+
+        ui.timelineOpen = true
+        const pending = t.enterScene('s2') // get_scene(s2) 挂起
+        await vi.advanceTimersByTimeAsync(0)
+        await ws.selectScene('s3') // 后到的普通导航作废旧读
+        release(sceneDetail('s2'))
+        await pending
+
+        expect(ws.scene?.id).toBe('s3')
+        expect(ui.timelineOpen).toBe(true) // 失败留在时间线
+    })
+})
+
+// ── 性能冒烟 ────────────────────────────────────────────
+
+describe('性能冒烟（1000 场景）', () => {
+    it('rows 与筛选计算在宽松上限内', async() => {
+        const total = 1000
+        const chapters = Array.from({ length: 100 }, (_, c) => ({ id: `ch_${String(c + 1).padStart(3, '0')}`, title: `第${c + 1}章`, volumeOrder: c < 50 ? 1 : 2 }))
+        const entities = Array.from({ length: 20 }, (_, i) => ({ id: `c_${String(i).padStart(3, '0')}`, kind: 'character', displayName: `角色${i}` }))
+        const scenes: TimelineSceneDto[] = []
+        const story: TimelineOverviewDto['story'] = []
+        for (let i = 0; i < total; i++) {
+            const ordinal = 100000 + i * 7
+            scenes.push(scene({
+                id:           `sc_${String(i).padStart(4, '0')}`,
+                readingIndex: i,
+                chapterId:    chapters[Math.floor(i / 10)].id,
+                chapterNo:    Math.floor(i / 10) + 1,
+                sceneNo:      i % 10 + 1,
+                title:        `第${i}个场景`,
+                appears:      [entities[i % 20].id],
+                time:         time({ kind: 'numeric', precision: 'day', ordinal, days: 3600 + i, label: `${ordinal}`, year: ordinal }),
+            }))
+            story.push({ kind: 'dated', time: { ordinal, days: 3600 + i, label: `${ordinal}`, precision: 'day' }, scenes: [i], gapDays: i === 0 ? null : 7 })
+        }
+
+        setActivePinia(createPinia())
+        const ws = useWorkspaceStore()
+        const t = useTimelineStore()
+        bridge.invoke.mockImplementation(async(cmd: string) => {
+            if (cmd !== 'timeline_overview') throw new Error(`unexpected: ${cmd}`)
+
+            return { ...sample, chapters, entities, scenes, story, stats: { ...sample.stats, total } }
+        })
+        ws.root = '/book'
+        await t.load()
+
+        const t0 = Date.now()
+        expect(t.totalCount).toBe(total)
+        expect(t.rows).toHaveLength(total * 2) // 每场景一组一行 + 一卡一行
+
+        t.character = 'c_005'
+        t.keyword = '个场景'
+        expect(t.visibleIndices).toHaveLength(50)
+        const rows = t.rows
+        expect(rows.length).toBeGreaterThan(50)
+        expect(t.rows.every(r => r.kind !== 'card' || r.scene.appears.includes('c_005'))).toBe(true)
+        const cost = Date.now() - t0
+        expect(cost).toBeLessThan(1000) // 给足余量，避免机器抖动
+    })
+})

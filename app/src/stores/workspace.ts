@@ -327,10 +327,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
             await api.updateScene(root.value, sceneId, patch)
             patchSceneLocal(sceneId, patch)
+            indexVersion.value++   // 自身落盘不经文件监听，时间线索据此感知
             scheduleCompile()
         }
         catch(err) {
             ElMessage.error((err as Error).message)
+        }
+    }
+
+    /** 设置场景故事时间（走后端同一条解析校验）。成功后本地同步返回值
+     *  （null = 清除）并重编译；失败已提示且不改本地，返回 false 供表单留在原地 */
+    async function setSceneStoryTime(sceneId: string, anchor?: string | null, gap?: string | null): Promise<boolean> {
+        if (!root.value) return false
+        try {
+            const storyTime = await api.setSceneStoryTime(root.value, sceneId, anchor, gap)
+            patchSceneLocal(sceneId, { storyTime })
+            indexVersion.value++   // 片段 frontmatter 落盘，时间线随之过期
+            scheduleCompile()
+
+            return true
+        }
+        catch(err) {
+            ElMessage.error((err as Error).message)
+
+            return false
         }
     }
 
@@ -408,6 +428,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const anchors = await api.setFragmentAnchor(root.value, fragmentId, entityId, role)
             const f = scene.value?.fragments.find(x => x.id === fragmentId)
             if (f) f.anchors = anchors
+            indexVersion.value++   // 自身落盘不经文件监听，时间线索据此感知
             scheduleCompile()
         }
         catch(err) {
@@ -426,6 +447,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const anchors = await api.removeFragmentAnchor(rootPath, fragmentId, entityId)
             const f = scene.value?.fragments.find(x => x.id === fragmentId)
             if (f) f.anchors = anchors
+            indexVersion.value++   // 自身落盘不经文件监听，时间线索据此感知
             scheduleCompile()
             if (role) {
                 offerUndo(`出场锚点（${entityName.value(entityId)}）`, async() => {
@@ -451,6 +473,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
             // 台账（anchoring.toml）可能新增待处置指代，右栏待审面板的角标跟新
             void refresh()
+            indexVersion.value++   // 锚点落盘改变出场 / 提及名单，时间线随之过期
             scheduleCompile()
             const pending = r.unresolved.length
                 ? `；${r.unresolved.length} 条待处置指代已列入「锚定待审」面板`
@@ -1124,6 +1147,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
    * 重载、要不要跳过（如流水线运行中）由消费方自己的策略决定。 */
     const chaptersVersion = ref(0)
 
+    /** 时间线数据的变更代数（只增不减）。时间线索引由结构文件 + 片段
+     *  frontmatter 派生，watcher 报告的相关文件事件与前端自身的落盘改动
+     *  （不经过文件监听）都在此计代；timeline store 自行决定何时重拉。 */
+    const indexVersion = ref(0)
+
+    /** 时间线索引关心的文件：片段正文头与结构 / 大纲 / 纪元表 */
+    function affectsIndex(f: string): boolean {
+        return f.startsWith('fragments/')
+            || f === 'structure.toml'
+            || f === 'chapters.toml'
+            || f === 'outline.toml'
+            || f === 'worldview/timeline.toml'
+    }
+
     /** 批处理间隔：固定间隔而非 trailing 防抖——持续写入流下最坏延迟有界（§3 Goal 1） */
     const FS_BATCH_MS = 300
     let fsPending = new Set<string>()
@@ -1154,6 +1191,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     /** §8.2 分流：场景级变更重拉当前场景，其余整树刷新；编译与统计总跟随 */
     function routeFsBatch(files: Set<string>): void {
+        if ([...files].some(f => affectsIndex(f))) indexVersion.value++
         const sceneScope = [...files].some(f => f.startsWith('fragments/') || f === 'structure.toml' || f === 'chapters.toml')
         if (sceneScope) {
             refreshDraftScenes(true)
@@ -1584,6 +1622,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         loading,
         aiWriting,
         chaptersVersion,
+        indexVersion,
         fragmentSave,
         conflicts,
         pausedDrafts:     saves.pausedDrafts,
@@ -1604,6 +1643,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         selectScene,
         cancelNavigation,
         updateScene,
+        setSceneStoryTime,
         saveFragment,
         resolveConflict,
         openConflict,
