@@ -271,13 +271,10 @@ pub fn build_scene_index(paths: &ProjectPaths) -> Result<SceneIndex, StudioError
     let eras = timeline::load_eras(paths);
     let (volumes, chapter_volumes) = load_volumes(paths);
     let entities = load_entities(paths);
-    let symbol_to_id: BTreeMap<&str, &str> = entities
-        .iter()
-        .filter_map(|e| e.symbol.as_deref().map(|s| (s, e.id.as_str())))
-        .collect();
+    let lookup = EntityLookup::new(&entities);
 
     let mut warnings = Vec::new();
-    let anchor_roles = collect_anchor_roles(paths, &structure, &symbol_to_id, &mut warnings);
+    let anchor_roles = collect_anchor_roles(paths, &structure, &lookup, &mut warnings);
 
     let mut chapters = Vec::new();
     let mut scenes = Vec::new();
@@ -424,36 +421,71 @@ struct SceneRoles {
     referenced: Vec<String>,
 }
 
+/// 锚点引用 → StableId 的解析，与解析管线的 `resolve_entity_id` 同序：
+/// 先按 StableId 直查，再按 symbol；都不是就原样保留（悬空引用由一致性检查报告）。
+struct EntityLookup<'a> {
+    ids: BTreeSet<&'a str>,
+    symbols: BTreeMap<&'a str, &'a str>,
+}
+
+impl<'a> EntityLookup<'a> {
+    fn new(entities: &'a [EntityBrief]) -> Self {
+        Self {
+            ids: entities.iter().map(|e| e.id.as_str()).collect(),
+            symbols: entities
+                .iter()
+                .filter_map(|e| e.symbol.as_deref().map(|s| (s, e.id.as_str())))
+                .collect(),
+        }
+    }
+
+    fn resolve(&self, reference: &str) -> String {
+        if self.ids.contains(reference) {
+            reference.to_string()
+        } else {
+            self.symbols
+                .get(reference)
+                .copied()
+                .unwrap_or(reference)
+                .to_string()
+        }
+    }
+}
+
 /// 汇总各场景的显式锚点：每个片段只读文件头取 frontmatter，不读正文。
 ///
 /// 同一实体在同一场景多个片段里角色不同时取最强的（appears > mentioned >
 /// referenced，与 `mutations` 的锚点合并同序）；列表按场景内首次出现排序。
-/// 锚点写的是 symbol 时解析成 StableId（与解析管线的 `resolve_entity_id` 一致）。
+/// 只走挂在章节下的场景——没挂进阅读序的场景定义不进索引，也不为它们读片段。
 fn collect_anchor_roles(
     paths: &ProjectPaths,
     structure: &StructureFile,
-    symbol_to_id: &BTreeMap<&str, &str>,
+    lookup: &EntityLookup<'_>,
     warnings: &mut Vec<String>,
 ) -> BTreeMap<String, SceneRoles> {
     // scene → (entity → (首见位置, 角色强度))
     let mut seen: BTreeMap<&str, BTreeMap<String, (usize, u8)>> = BTreeMap::new();
     let mut next_pos = 0usize;
-    for (sc_id, sc) in &structure.scene {
-        for fid in &sc.fragments {
-            for anchor in read_frontmatter_anchors(paths, fid, warnings) {
-                let raw = anchor.entity;
-                let entity = match symbol_to_id.get(raw.as_str()) {
-                    Some(id) => (*id).to_string(),
-                    None => raw,
-                };
-                let rank = anchor_role_rank(&anchor.role);
-                let slot = seen
-                    .entry(sc_id.as_str())
-                    .or_default()
-                    .entry(entity)
-                    .or_insert((next_pos, rank));
-                slot.1 = slot.1.max(rank);
-                next_pos += 1;
+    for ch_id in &structure.book.chapters {
+        let Some(chapter) = structure.chapter.get(ch_id) else {
+            continue;
+        };
+        for sc_id in &chapter.scenes {
+            let Some(scene) = structure.scene.get(sc_id) else {
+                continue;
+            };
+            for fid in &scene.fragments {
+                for anchor in read_frontmatter_anchors(paths, fid, warnings) {
+                    let entity = lookup.resolve(&anchor.entity);
+                    let rank = anchor_role_rank(&anchor.role);
+                    let slot = seen
+                        .entry(sc_id.as_str())
+                        .or_default()
+                        .entry(entity)
+                        .or_insert((next_pos, rank));
+                    slot.1 = slot.1.max(rank);
+                    next_pos += 1;
+                }
             }
         }
     }
@@ -1480,6 +1512,10 @@ fragments = ["f_0001", "f_0002"]
 [scene.sc_b]
 title = "另一场"
 fragments = ["f_0003"]
+
+[scene.sc_orphan]
+title = "不在章节里"
+fragments = ["f_orphan"]
 "#;
         std::fs::write(paths.structure_toml(), structure).unwrap();
         std::fs::create_dir_all(paths.fragments_dir()).unwrap();
@@ -1497,33 +1533,47 @@ fragments = ["f_0003"]
         );
         file(
             "f_0002",
-            "anchors:\n  - entity: c_01\n    role: appears\n  - entity: hero\n    role: appears\n",
+            "anchors:\n  - entity: c_01\n    role: appears\n  - entity: hero\n    role: appears\n  - entity: c_02\n    role: mentioned\n",
             "短正文",
         );
         file("f_0003", "", "无锚点");
 
         std::fs::create_dir_all(paths.characters_dir()).unwrap();
-        std::fs::write(
-            paths.characters_dir().join("c_hero.toml"),
-            "id = \"c_hero\"\nsymbol = \"hero\"\ndisplay_name = \"林川\"\n",
-        )
-        .unwrap();
+        for (id, body) in [
+            ("c_hero", "symbol = \"hero\"\n"),
+            ("c_02", ""),
+            // c_03 的 symbol 恰好是 c_02 的 ID：引用「c_02」必须按 ID 解析到 c_02
+            ("c_03", "symbol = \"c_02\"\n"),
+        ] {
+            std::fs::write(
+                paths.characters_dir().join(format!("{id}.toml")),
+                format!("id = \"{id}\"\n{body}display_name = \"{id}\"\n"),
+            )
+            .unwrap();
+        }
         let entities = load_entities(&paths);
-        let symbol_to_id: BTreeMap<&str, &str> = entities
-            .iter()
-            .filter_map(|e| e.symbol.as_deref().map(|s| (s, e.id.as_str())))
-            .collect();
 
         let structure = StructureFile::from_toml_str(structure).unwrap();
         let mut warnings = Vec::new();
-        let roles = collect_anchor_roles(&paths, &structure, &symbol_to_id, &mut warnings);
+        let roles = collect_anchor_roles(
+            &paths,
+            &structure,
+            &EntityLookup::new(&entities),
+            &mut warnings,
+        );
+        // 没挂在章节下的场景不为它读片段：f_orphan 不存在也不该产生 warning
         assert!(warnings.is_empty(), "{warnings:?}");
         let a = &roles["sc_a"];
         // c_01 在前一片段是提及、后一片段是出场 → 取出场；列表按场景内首见排序
         assert_eq!(a.appears, vec!["c_01", "l_01", "c_hero"]);
-        assert!(a.mentioned.is_empty());
+        assert_eq!(
+            a.mentioned,
+            vec!["c_02"],
+            "ID 优先于 symbol，与解析管线同序"
+        );
         assert!(a.referenced.is_empty());
         assert!(!roles.contains_key("sc_b"));
+        assert!(!roles.contains_key("sc_orphan"));
     }
 
     /// 坏片段不拖垮索引：读不出 / frontmatter 损坏的片段记 warning、锚点按空处理
