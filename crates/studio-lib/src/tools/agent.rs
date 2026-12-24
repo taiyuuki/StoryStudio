@@ -359,6 +359,8 @@ fn create_tool_registry_with(
         &[G::Worldview],
         DeleteWorldviewItemTool::new(ctx.clone()),
     );
+    // 全书故事时间线：按故事时间 / 阅读序查看场景排布与时间问题（只读）
+    ro(c, &[G::Worldview], GetStoryTimelineTool::new(ctx.clone()));
 
     // —— anchor：实体锚定、未锚定指代处置 ——
     wr(c, &[G::Anchor], AnchorFragmentsTool::new(ctx.clone()));
@@ -1192,12 +1194,15 @@ mod registry_contract {
         defs
     }
 
-    /// 预算守卫（全量）：正式工具数 ≤ 70，定义体积 ≤ 42,000 字符。
+    /// 预算守卫（全量）：正式工具数 ≤ 70，定义体积 ≤ 44,000 字符。
     ///
     /// 2026-12 工具集优化（77 → 69）后钉住：近重复入口会让模型在相似工具间
     /// 产生选择歧义；全量定义只在复杂任务（load_tools all）时随请求发送，
     /// 体积直接吃上下文。预算不是硬上限——确有充分理由时可上调，但必须是
     /// 有意识的决策，不允许工具集无感膨胀。兼容别名不计入正式工具数量。
+    /// 42,000 → 44,000（69 → 70 个工具）：新增 get_story_timeline——时间线
+    /// 契约要求 order/筛选/分页共 12 个可选参数，注册在 Worldview 按需分组，
+    /// 不给常驻请求增加体积。
     #[test]
     fn registry_stays_within_tool_budget() {
         let registry = test_registry();
@@ -1209,8 +1214,8 @@ mod registry_contract {
             defs.len()
         );
         assert!(
-            chars <= 42_000,
-            "工具定义体积 {} 字符超过预算 42000：精简描述或合并工具",
+            chars <= 44_000,
+            "工具定义体积 {} 字符超过预算 44000：精简描述或合并工具",
             chars
         );
     }

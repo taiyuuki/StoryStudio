@@ -40,6 +40,49 @@ enum Commands {
         full: bool,
     },
 
+    /// 查看全书故事时间线（按故事时间或阅读顺序排列场景，标注时间缺漏与矛盾）
+    Timeline {
+        #[arg(short, long, default_value = ".")]
+        dir: String,
+        /// 排列顺序：story=故事时间（默认，可比场景按时间升序分组）；
+        /// reading=阅读顺序（标注相对上一可比场景的时间步进）
+        #[arg(long, value_parser = ["story", "reading"], default_value = "story")]
+        order: String,
+        /// 只看第 N 卷（卷序号，1 起）
+        #[arg(long)]
+        volume: Option<u32>,
+        /// 只看指定章节（章节 ID，如 ch_01）
+        #[arg(long)]
+        chapter: Option<String>,
+        /// 只看涉及该实体的场景：POV / 出场 / 提及 / 指代任一命中（实体 ID）
+        #[arg(long)]
+        character: Option<String>,
+        /// 配合 --character：只认确认出场（appears 锚点），不算提及 / 指代 / POV
+        #[arg(long)]
+        character_confirmed_only: bool,
+        /// 只看该实体担任 POV 的场景（实体 ID）
+        #[arg(long)]
+        pov: Option<String>,
+        /// 只看指定时间状态的场景：dated=时间可比 / unplaced=无法定位 / unset=未设置
+        #[arg(long, value_parser = ["dated", "unplaced", "unset"])]
+        time_state: Option<String>,
+        /// 只看带时间相关诊断的场景（需要编译）
+        #[arg(long)]
+        issues: bool,
+        /// 标题 / 摘要 / ID 的关键词过滤（不区分大小写）
+        #[arg(long)]
+        keyword: Option<String>,
+        /// 跳过编译，不标注时间问题（默认会跑一次全书编译）
+        #[arg(long)]
+        no_check: bool,
+        /// 最多显示的场景数（省略 = 全部）
+        #[arg(long)]
+        limit: Option<usize>,
+        /// 输出 JSON：{ overview, indices, issues }
+        #[arg(long)]
+        json: bool,
+    },
+
     /// 导出项目为指定格式
     Export {
         #[arg(short, long, default_value = ".")]
@@ -193,6 +236,35 @@ fn main() {
         Commands::Init { name, location } => cmd_init(&name, &location),
         Commands::Repair { dir } => cmd_repair(&dir),
         Commands::Compile { dir, full } => cmd_compile(&dir, full),
+        Commands::Timeline {
+            dir,
+            order,
+            volume,
+            chapter,
+            character,
+            character_confirmed_only,
+            pov,
+            time_state,
+            issues,
+            keyword,
+            no_check,
+            limit,
+            json,
+        } => cmd_timeline(TimelineArgs {
+            dir,
+            order,
+            volume,
+            chapter,
+            character,
+            character_confirmed_only,
+            pov,
+            time_state,
+            issues,
+            keyword,
+            no_check,
+            limit,
+            json,
+        }),
         Commands::Export {
             dir,
             format,
@@ -542,6 +614,111 @@ fn cmd_compile(dir: &str, force_full: bool) -> Result<(), StudioError> {
         }
     }
 
+    Ok(())
+}
+
+// ============================================================================
+// timeline — 全书故事时间线
+// ============================================================================
+
+/// `story-studio timeline` 的参数包（字段与 clap 子命令一一对应，避免长参数列表）
+struct TimelineArgs {
+    dir: String,
+    order: String,
+    volume: Option<u32>,
+    chapter: Option<String>,
+    character: Option<String>,
+    character_confirmed_only: bool,
+    pov: Option<String>,
+    time_state: Option<String>,
+    issues: bool,
+    keyword: Option<String>,
+    no_check: bool,
+    limit: Option<usize>,
+    json: bool,
+}
+
+fn cmd_timeline(args: TimelineArgs) -> Result<(), StudioError> {
+    use std::collections::BTreeSet;
+
+    let timeline_order = match args.order.as_str() {
+        "reading" => story_studio_lib::tools::TimelineOrder::Reading,
+        _ => story_studio_lib::tools::TimelineOrder::Story,
+    };
+    let timeline_state = match args.time_state.as_deref() {
+        None => story_studio_lib::TimeState::Any,
+        Some("dated") => story_studio_lib::TimeState::Dated,
+        Some("unplaced") => story_studio_lib::TimeState::Unplaced,
+        Some("unset") => story_studio_lib::TimeState::Unset,
+        // clap 的 value_parser 已限定取值，这里只是兜底
+        Some(other) => {
+            return Err(StudioError::Config(format!(
+                "无效的 time-state {other:?}（支持: dated, unplaced, unset）"
+            )))
+        }
+    };
+
+    let project_dir = PathBuf::from(&args.dir);
+    let paths = story_studio_lib::ProjectPaths::new(&project_dir);
+    let index = story_studio_lib::build_scene_index(&paths)?;
+    let overview = story_studio_lib::timeline_overview(&index);
+
+    // 默认跑一次全书编译标出时间问题；--no-check 跳过（有问题是正常输出，不非零退出）
+    let mut issues: Vec<story_studio_lib::tools::TimelineIssue> = Vec::new();
+    let mut issue_note: Option<String> = None;
+    if !args.no_check {
+        match story_studio_lib::compile_project(&project_dir) {
+            Ok(result) => issues = story_studio_lib::tools::time_issues_of(&result),
+            Err(e) => issue_note = Some(format!("诊断不可用：{e}")),
+        }
+    }
+    let issue_scenes: BTreeSet<String> = issues
+        .iter()
+        .map(|issue| issue.scene.clone())
+        .filter(|scene| !scene.is_empty())
+        .collect();
+
+    let filter = story_studio_lib::TimelineFilter {
+        volume: args.volume,
+        chapter: args.chapter,
+        character: args.character,
+        character_confirmed_only: args.character_confirmed_only,
+        pov: args.pov,
+        time_state: timeline_state,
+        keyword: args.keyword,
+        issues_only: args.issues && !args.no_check,
+    };
+    let keep: BTreeSet<usize> = filter
+        .matching_indices(&overview, &issue_scenes)
+        .into_iter()
+        .collect();
+    let display = story_studio_lib::tools::timeline_display_order(&overview, timeline_order, &keep);
+
+    if args.json {
+        let payload = serde_json::json!({
+            "overview": overview,
+            "indices": display,
+            "issues": issues,
+        });
+        let text = serde_json::to_string_pretty(&payload)
+            .map_err(|e| StudioError::Export(format!("JSON 序列化失败: {e}")))?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    // 文本输出与 `get_story_timeline` 工具同一套排版；--limit 只影响展示窗口
+    let limit = args.limit.filter(|&n| n > 0);
+    let window = 0..display.len().min(limit.unwrap_or(display.len()));
+    let text = story_studio_lib::tools::format_timeline_text(
+        &overview,
+        timeline_order,
+        &display,
+        window,
+        !args.no_check,
+        &issues,
+        issue_note.as_deref(),
+    );
+    println!("{text}");
     Ok(())
 }
 

@@ -77,7 +77,7 @@ pub use scene_index::{
 };
 pub use story_ai_runtime::ApiMode;
 pub use story_exporter::ChapterFile;
-pub use story_project_format::StoryMeta;
+pub use story_project_format::{ProjectPaths, StoryMeta};
 pub use timeline::{
     approx_days, classify_step, format_span, is_flashback_scene, is_time_diagnostic,
     numeric_ordinal, ordinal_parts, StepInput, StepKind, TimeStep, DAYS_PER_MONTH, DAYS_PER_YEAR,

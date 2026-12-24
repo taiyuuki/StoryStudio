@@ -72,6 +72,7 @@
    | 章节/场景 | `get_structure` |
    | 大纲 | `get_outline` |
    | 世界观 | `get_worldview` |
+   | 故事时间线 | `get_story_timeline` |
    | 线索 | `get_threads` |
    | 写正文 | `prepare_writing`（一站式聚合：脉络/前情/角色状态/线索认知；续写已有场景传 `include_text=true` 可同时带上场景全文） |
    | 写新章节 | `prepare_writing`(传 chapter 脉络序号)（若有脉络） |
@@ -115,6 +116,7 @@
 | 角色再次出场 | `get_character_state` + `find_mentions`(核对历史出场，避免与已有描述矛盾、避免重复描述外貌/口癖) |
 | 整章交付前自查 | `compile_check` → `ai_check(scope=chapter)` → 主要角色 `profile_check`(档案与正文出入) → `list_unresolved_refs`（未锚定指代清零） |
 | 真名揭晓（如凶手身份公开） | 匿名占位实体用 `merge_entities` 并入正式档案；`placeholder` 代称建档的遮蔽角色用 `reveal_character_name`(display_name 换真名、代称转别名) → `compile_check` |
+| 核对时间线 / 倒叙 / 时间矛盾 | `get_story_timeline`(order=story, include_issues=true) → 需要改时间用 `update_scene`(story_time=…) |
 
 **长文本节奏**：单次 write_fragment_text 的片段应至少 800 字、含完整叙事描写；每章至少 3000 字。一次对话内可分多个片段推进，每写完一段正文同步维护该段涉及的实体/断言/关系/线索，一轮修改后 `compile_check`。
 

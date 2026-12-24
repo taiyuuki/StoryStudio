@@ -12,6 +12,7 @@
 //! - 读取型查询优先复用 `story_parser::parse_project` 的 IR + LocationIndex
 //! - 返回纯文本多行报告（非 JSON），失败返回中文短语错误信息
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use story_ai_runtime::provider::{GenerateRequest, Message};
@@ -24,7 +25,14 @@ use story_project_format::{
     ValidityDef,
 };
 
-use super::{format_brief, get_str, get_str_opt, no_args, object_schema, Page, Prop, ToolContext};
+use super::{
+    format_brief, get_str, get_str_opt, get_u32_opt, no_args, object_schema, Page, Prop,
+    ToolContext,
+};
+use crate::scene_index::{
+    restrict_story_groups, GroupKind, TimeKind, TimeState, TimelineFilter, TimelineOverview,
+};
+use crate::timeline::{format_span, StepKind, TimeStep};
 
 // ============================================================================
 // get_story_recap
@@ -1717,6 +1725,532 @@ impl Tool for GetProjectStatsTool {
 }
 
 // ============================================================================
+// get_story_timeline — 全书故事时间线（工具与 CLI `story-studio timeline` 共用）
+// ============================================================================
+
+/// 时间线输出的排列顺序
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineOrder {
+    /// 故事时间：可比场景按时间分组升序，无法定位 / 未设置的殿后
+    Story,
+    /// 阅读顺序（章 → 场景），每场标注相对上一可比场景的时间步进
+    Reading,
+}
+
+impl TimelineOrder {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("story") => Ok(Self::Story),
+            Some("reading") => Ok(Self::Reading),
+            Some(other) => Err(format!("无效的 order '{other}'（支持 story / reading）")),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Story => "story",
+            Self::Reading => "reading",
+        }
+    }
+}
+
+/// 一条与故事时间相关的诊断（已按场景挂接；`scene` 为空串 = 定位不到场景的全书级问题）
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TimelineIssue {
+    pub scene: String,
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// 从编译结果汇出时间相关问题（[`crate::timeline::is_time_diagnostic`] 过滤；
+/// 一条诊断落到多个场景时按场景展开。规则关闭 / 单条忽略已在编译结果里生效，
+/// 这里不再二次过滤）。
+pub fn time_issues_of(result: &crate::CompileResult) -> Vec<TimelineIssue> {
+    let mut out = Vec::new();
+    for (diag, scenes) in result.diagnostics.0.iter().zip(&result.diag_scenes) {
+        if !crate::timeline::is_time_diagnostic(diag.code.as_str()) {
+            continue;
+        }
+        let make = |scene: String| TimelineIssue {
+            scene,
+            severity: diag.severity.as_str().to_string(),
+            code: diag.code.as_str().to_string(),
+            message: diag.message.clone(),
+        };
+        if scenes.is_empty() {
+            out.push(make(String::new()));
+        } else {
+            out.extend(scenes.iter().cloned().map(make));
+        }
+    }
+    out
+}
+
+/// 时间线在指定顺序下的展示序列（阅读序下标）：reading 按阅读序，story 按
+/// 裁剪后的故事分组展开。工具输出与 CLI `--json` 的 `indices` 都用它对齐行序。
+pub fn timeline_display_order(
+    overview: &TimelineOverview,
+    order: TimelineOrder,
+    keep: &BTreeSet<usize>,
+) -> Vec<usize> {
+    match order {
+        TimelineOrder::Reading => keep.iter().copied().collect(),
+        TimelineOrder::Story => restrict_story_groups(&overview.story, keep)
+            .iter()
+            .flat_map(|group| group.scenes.iter().copied())
+            .collect(),
+    }
+}
+
+/// 诊断级别的中文名（与 CLI `cmd_compile` 的图标同一用途：给人读）
+fn severity_cn(severity: &str) -> String {
+    match severity {
+        "error" => "错误".to_string(),
+        "warning" => "警告".to_string(),
+        "hint" => "提示".to_string(),
+        "info" => "信息".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 摘要首句：截到第一个句末标点（含）；没有标点时整体按字符预算截断
+fn first_sentence(summary: &str) -> String {
+    let s = summary.trim();
+    let mut end = s.len();
+    for (i, c) in s.char_indices() {
+        if matches!(c, '。' | '！' | '？' | '；') {
+            end = i + c.len_utf8();
+            break;
+        }
+    }
+    format_brief(&s[..end], 60)
+}
+
+/// 阅读序时间步的行内标注：跨度复用 [`crate::timeline::format_span`]，步进用
+/// 核心层算好的 `reading[i]`（不在这里重算时间关系）。故事顺序下补「阅读序」
+/// 前缀——分组按时间排列，行内的步进说的是阅读序上相对上一可比场景的关系。
+/// 时间不可比的场景（unknown）不标注：它没有相对关系，落在哪个组已经说明了。
+fn step_annotation(step: &TimeStep, in_story_order: bool) -> String {
+    let prefix = if in_story_order { "阅读序" } else { "" };
+    let prev = step.prev.as_deref().unwrap_or("?");
+    let span = step.approx_days.map(format_span).unwrap_or_default();
+    let mut text = match step.kind {
+        StepKind::Unknown => return String::new(),
+        StepKind::First => "时间起点".to_string(),
+        StepKind::Same => format!("{prefix}与 {prev} 同一时间"),
+        StepKind::Forward => format!("{prefix}较 {prev} 前进 {span}"),
+        StepKind::Backward => format!("{prefix}较 {prev} 回退 {span}"),
+    };
+    if step.large {
+        text.push_str("，大跨度");
+    }
+    if step.narrative {
+        text.push_str("，叙事倒叙");
+    }
+    text
+}
+
+/// 渲染时间线的可读文本（`get_story_timeline` 工具与 CLI 共用同一套排版）。
+///
+/// - `display`：[`timeline_display_order`] 给出的展示序列（阅读序下标）
+/// - `window`：当前页在 `display` 里的范围（不分页时传 `0..display.len()`）
+/// - `with_issues` / `issues` / `issue_note`：是否标注时间问题、问题列表与
+///   编译不可用的说明（编译失败时 issues 为空、note 说明原因）
+pub fn format_timeline_text(
+    overview: &TimelineOverview,
+    order: TimelineOrder,
+    display: &[usize],
+    window: std::ops::Range<usize>,
+    with_issues: bool,
+    issues: &[TimelineIssue],
+    issue_note: Option<&str>,
+) -> String {
+    let stats = &overview.stats;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "故事时间线《{}》：{} 个场景 · {} 个时间可比 · {} 个无法定位 · {} 个未设置时间（order={}）",
+        overview.book_title,
+        stats.total,
+        stats.dated,
+        stats.unplaced,
+        stats.unset,
+        order.label(),
+    ));
+    if display.len() != stats.total {
+        out.push_str(&format!("；筛选命中 {} 条", display.len()));
+    }
+    out.push('\n');
+    if let Some(note) = issue_note {
+        out.push_str(note);
+        out.push('\n');
+    }
+    if stats.total == 0 {
+        out.push_str("全书还没有场景。");
+        return out;
+    }
+    if display.is_empty() {
+        out.push_str("（无匹配场景）");
+        return out;
+    }
+    let total = display.len();
+    let page: &[usize] = display.get(window.start..window.end).unwrap_or(&[]);
+    if page.is_empty() {
+        out.push_str(&format!(
+            "共 {total} 条场景；offset={} 已超出范围（可用 0–{}），本页没有内容",
+            window.start,
+            total - 1
+        ));
+        return out;
+    }
+
+    // 实体名录：ID → 显示名 / 类型；查不到名字时回退 ID（如未建档的 POV）
+    let names: BTreeMap<&str, &str> = overview
+        .entities
+        .iter()
+        .map(|e| (e.id.as_str(), e.display_name.as_str()))
+        .collect();
+    let kinds: BTreeMap<&str, &str> = overview
+        .entities
+        .iter()
+        .map(|e| (e.id.as_str(), e.kind.as_str()))
+        .collect();
+    let name_of = |id: &str| -> String {
+        names
+            .get(id)
+            .map(|name| (*name).to_string())
+            .unwrap_or_else(|| id.to_string())
+    };
+    let list_or_dash = |items: Vec<String>| -> String {
+        if items.is_empty() {
+            "—".to_string()
+        } else {
+            items.join("、")
+        }
+    };
+
+    let scene_line = |idx: usize| -> String {
+        let entry = &overview.scenes[idx];
+        let mut line = format!(
+            "- {} 第{}章·第{}场「{}」",
+            entry.id,
+            entry.chapter_no,
+            entry.scene_no,
+            entry.title.as_deref().unwrap_or("无标题"),
+        );
+        let pov = match entry.pov.as_deref() {
+            Some(p) => name_of(p),
+            None => "—".to_string(),
+        };
+        let kind_of = |id: &str| kinds.get(id).copied();
+        // 出场与地点都来自 appears 锚点，按实体类型分开列；提及单独一列
+        let appears = list_or_dash(
+            entry
+                .appears
+                .iter()
+                .filter(|id| kind_of(id.as_str()) != Some("location"))
+                .map(|id| name_of(id))
+                .collect(),
+        );
+        let places = list_or_dash(
+            entry
+                .appears
+                .iter()
+                .filter(|id| kind_of(id.as_str()) == Some("location"))
+                .map(|id| name_of(id))
+                .collect(),
+        );
+        let mentioned = list_or_dash(entry.mentioned.iter().map(|id| name_of(id)).collect());
+        line.push_str(&format!(
+            "  POV {pov}  出场 {appears}  地点 {places}  提及 {mentioned}"
+        ));
+        if let Some(summary) = entry
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            line.push_str(&format!("  摘要 {}", first_sentence(summary)));
+        }
+        if let Some(step) = overview.reading.get(entry.reading_index) {
+            let note = step_annotation(step, order == TimelineOrder::Story);
+            if !note.is_empty() {
+                line.push_str(&format!("（{note}）"));
+            }
+        }
+        if entry.flashback {
+            line.push_str(" (倒叙)");
+        }
+        // 落在无法定位 / 未设置组的场景，行内注明作者的原始标注
+        match entry.time.kind {
+            TimeKind::Fuzzy => line.push_str(&format!(" 标注「{}」", entry.time.label)),
+            TimeKind::GapOnly => {
+                if let Some(gap) = entry.time.gap.as_deref() {
+                    line.push_str(&format!(" 间隔「{gap}」"));
+                }
+            }
+            _ => {}
+        }
+        line
+    };
+
+    match order {
+        TimelineOrder::Story => {
+            // 裁剪分组复用核心层：组序与组内顺序不变，间隔按留下的相邻时间组重算
+            let keep: BTreeSet<usize> = display.iter().copied().collect();
+            let shown: BTreeSet<usize> = page.iter().copied().collect();
+            for group in restrict_story_groups(&overview.story, &keep) {
+                let in_page: Vec<usize> = group
+                    .scenes
+                    .iter()
+                    .filter(|idx| shown.contains(idx))
+                    .copied()
+                    .collect();
+                if in_page.is_empty() {
+                    continue;
+                }
+                match group.kind {
+                    GroupKind::Dated => {
+                        let label = group
+                            .time
+                            .as_ref()
+                            .map(|t| t.label.as_str())
+                            .unwrap_or_default();
+                        out.push_str(&format!("[{label}]"));
+                        if group.scenes.len() > 1 {
+                            out.push_str(&format!("  {} 个场景同时发生", group.scenes.len()));
+                        }
+                        if let Some(gap) = group.gap_days {
+                            out.push_str(&format!("  距上一时间点{}", format_span(gap)));
+                        }
+                        out.push('\n');
+                    }
+                    GroupKind::Unplaced => out.push_str("[时间无法定位]\n"),
+                    GroupKind::Unset => out.push_str("[未设置时间]\n"),
+                }
+                for idx in in_page {
+                    out.push_str(&scene_line(idx));
+                    out.push('\n');
+                }
+            }
+        }
+        TimelineOrder::Reading => {
+            for idx in page {
+                out.push_str(&scene_line(*idx));
+                out.push('\n');
+            }
+        }
+    }
+
+    if with_issues {
+        if !issues.is_empty() {
+            out.push_str(&format!("\n时间问题 {} 条：\n", issues.len()));
+            for issue in issues {
+                let scene = if issue.scene.is_empty() {
+                    "全书"
+                } else {
+                    &issue.scene
+                };
+                out.push_str(&format!(
+                    "- {scene} {} {}：{}\n",
+                    severity_cn(&issue.severity),
+                    issue.code,
+                    format_brief(&issue.message, 120),
+                ));
+            }
+        } else if issue_note.is_none() {
+            out.push_str("时间问题：无\n");
+        }
+        // 编译不可用已在头部注明（issue_note），不重复
+    }
+
+    out.push_str(&format!(
+        "显示 {}–{} / 共 {} 条",
+        window.start + 1,
+        window.start + page.len(),
+        total
+    ));
+    let end = window.start + page.len();
+    if end < total {
+        out.push_str(&format!(
+            "；还有 {} 条未列出，传 offset={end} 查看后续",
+            total - end
+        ));
+    }
+    out
+}
+
+pub struct GetStoryTimelineTool {
+    ctx: ToolContext,
+}
+impl GetStoryTimelineTool {
+    pub fn new(ctx: ToolContext) -> Self {
+        Self { ctx }
+    }
+}
+
+impl Tool for GetStoryTimelineTool {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "get_story_timeline".into(),
+            description:
+                "全书故事时间线：按故事时间或阅读顺序查看场景排布，发现时间缺漏、倒叙与矛盾。\
+            只读、不调 AI；要标注时间问题传 include_issues=true 或用 has_issues 过滤\
+            （都会跑一次全书编译）。"
+                    .into(),
+            parameters: object_schema(vec![
+                Prop::enumerated(
+                    "order",
+                    &["story", "reading"],
+                    "story=故事时间（默认）；reading=阅读顺序（标注相对上一可比场景的时间步进）",
+                    false,
+                ),
+                ("volume", "integer", "只看第 N 卷（1 起）", false).into(),
+                ("chapter", "string", "只看指定章节（章节 ID）", false).into(),
+                (
+                    "character",
+                    "string",
+                    "实体 ID：POV/出场/提及/指代任一命中即列出该场景",
+                    false,
+                )
+                    .into(),
+                (
+                    "character_confirmed_only",
+                    "boolean",
+                    "只认确认出场（appears 锚点），不算提及/指代/POV",
+                    false,
+                )
+                    .into(),
+                ("pov", "string", "只看该实体担任 POV 的场景", false).into(),
+                Prop::enumerated(
+                    "time_state",
+                    &["dated", "unplaced", "unset"],
+                    "dated=时间可比 / unplaced=无法定位 / unset=未设置",
+                    false,
+                ),
+                (
+                    "has_issues",
+                    "boolean",
+                    "只看带时间相关诊断的场景（跑一次全书编译）",
+                    false,
+                )
+                    .into(),
+                (
+                    "keyword",
+                    "string",
+                    "标题/摘要/ID 关键词（不区分大小写）",
+                    false,
+                )
+                    .into(),
+                (
+                    "include_issues",
+                    "boolean",
+                    "结果末尾列出时间问题（默认 false，跑一次全书编译）",
+                    false,
+                )
+                    .into(),
+                ("limit", "integer", "最多返回条数（默认 50）", false).into(),
+                ("offset", "integer", "跳过前多少条（分页，默认 0）", false).into(),
+            ]),
+        }
+    }
+
+    fn execute(&self, arguments: &serde_json::Value) -> Result<String, String> {
+        let order = TimelineOrder::parse(get_str_opt(arguments, "order").as_deref())?;
+        let time_state = match get_str_opt(arguments, "time_state").as_deref() {
+            None => TimeState::Any,
+            Some("dated") => TimeState::Dated,
+            Some("unplaced") => TimeState::Unplaced,
+            Some("unset") => TimeState::Unset,
+            Some(other) => {
+                return Err(format!(
+                    "无效的 time_state '{other}'（支持 dated / unplaced / unset）"
+                ))
+            }
+        };
+        let include_issues = arguments
+            .get("include_issues")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let has_issues = arguments
+            .get("has_issues")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let paths = self.ctx.paths();
+        let index = crate::scene_index::build_scene_index(&paths)
+            .map_err(|e| format!("构建场景索引失败: {e}"))?;
+        let overview = crate::scene_index::timeline_overview(&index);
+
+        // 问题集合：标注或筛选时间问题都需要一次全书编译；编译失败不拖垮查询本身
+        //（与 compile_check 同类：编译在只读闸门下执行，缓存落盘 best-effort）
+        let (issues, issue_note) = if include_issues || has_issues {
+            match crate::compile_project(&self.ctx.project_dir) {
+                Ok(result) => (time_issues_of(&result), None),
+                Err(e) => {
+                    let mut note = format!("诊断不可用：{e}");
+                    if has_issues {
+                        note.push_str("（has_issues 按无问题处理）");
+                    }
+                    (Vec::new(), Some(note))
+                }
+            }
+        } else {
+            (Vec::new(), None)
+        };
+        let issue_scenes: BTreeSet<String> = issues
+            .iter()
+            .map(|issue| issue.scene.clone())
+            .filter(|scene| !scene.is_empty())
+            .collect();
+
+        let filter = TimelineFilter {
+            volume: get_u32_opt(arguments, "volume"),
+            chapter: get_str_opt(arguments, "chapter"),
+            character: get_str_opt(arguments, "character"),
+            character_confirmed_only: arguments
+                .get("character_confirmed_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            pov: get_str_opt(arguments, "pov"),
+            time_state,
+            keyword: get_str_opt(arguments, "keyword"),
+            issues_only: has_issues,
+        };
+        let keep: BTreeSet<usize> = filter
+            .matching_indices(&overview, &issue_scenes)
+            .into_iter()
+            .collect();
+        let display = timeline_display_order(&overview, order, &keep);
+
+        let paging = Page::from_args(arguments, 50, 200);
+        let total = display.len();
+        if paging.is_beyond(total) {
+            // 头部统计之外明确说明越界，口径与其它列表工具一致
+            return Ok(format_timeline_text(
+                &overview,
+                order,
+                &display,
+                0..0,
+                false,
+                &[],
+                issue_note.as_deref(),
+            ));
+        }
+        let window = paging.window(total);
+        Ok(format_timeline_text(
+            &overview,
+            order,
+            &display,
+            window,
+            include_issues,
+            &issues,
+            issue_note.as_deref(),
+        ))
+    }
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 
@@ -2732,5 +3266,297 @@ race = "鬼修"
         // 关键词落在 İ 的小写展开里：整个 İ 被高亮，而不是切到半个字符
         let out = tool.execute(&serde_json::json!({ "query": "İ" })).unwrap();
         assert!(out.contains("【İ】风声"), "{out}");
+    }
+
+    // —— get_story_timeline ——
+
+    /// 时间线夹具：三章八场（时间推进 / 同一时间 / 倒叙回退 / 未标注回退 /
+    /// 未设置 / 模糊），与库层 tests/timeline.rs 的样例书同构，便于对照排布结果
+    const TIMELINE_STRUCTURE: &str = r#"[book]
+id = "b_root"
+title = "雨夜行"
+chapters = ["ch_01", "ch_02", "ch_03"]
+
+[chapter.ch_01]
+title = "第一章"
+scenes = ["sc_01", "sc_02", "sc_03"]
+
+[chapter.ch_02]
+title = "第二章"
+scenes = ["sc_04", "sc_05"]
+
+[chapter.ch_03]
+title = "第三章"
+scenes = ["sc_06", "sc_07", "sc_08"]
+
+[scene.sc_01]
+title = "渡口"
+pov = "c_lin"
+summary = "林川在渡口遇见沈青。"
+story_time = { year = 1023, month = 3 }
+fragments = ["f_01"]
+
+[scene.sc_02]
+title = "同一夜"
+pov = "c_shen"
+story_time = { year = 1023, month = 3 }
+fragments = ["f_02"]
+
+[scene.sc_03]
+title = "回忆：十年前"
+function = "倒叙"
+story_time = { year = 1013 }
+fragments = []
+
+[scene.sc_04]
+title = "密信"
+story_time = { year = 1023, month = 4 }
+fragments = []
+
+[scene.sc_05]
+title = "旧宅"
+story_time = { year = 1022 }
+fragments = []
+
+[scene.sc_06]
+title = "赴京"
+fragments = []
+
+[scene.sc_07]
+title = "抵京"
+story_time = { year = 1023, month = 5, day = 1 }
+fragments = []
+
+[scene.sc_08]
+title = "入夜"
+story_time = { anchor = "某个雨夜" }
+fragments = []
+"#;
+
+    /// 写入时间线夹具：结构 + 实体档案 + 带出场锚点的片段
+    fn write_timeline_fixture(dir: &std::path::Path) {
+        let paths = ProjectPaths::new(dir);
+        std::fs::write(paths.structure_toml(), TIMELINE_STRUCTURE).unwrap();
+        std::fs::create_dir_all(paths.fragments_dir()).unwrap();
+        std::fs::create_dir_all(paths.characters_dir()).unwrap();
+        std::fs::create_dir_all(paths.locations_dir()).unwrap();
+        for (id, name) in [("c_lin", "林川"), ("c_shen", "沈青"), ("c_ghost", "鬼影")] {
+            std::fs::write(
+                paths.characters_dir().join(format!("{id}.toml")),
+                format!("id = \"{id}\"\ndisplay_name = \"{name}\"\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            paths.locations_dir().join("l_jiang.toml"),
+            "id = \"l_jiang\"\ndisplay_name = \"江南\"\n",
+        )
+        .unwrap();
+        // f_01：林川出场、江南出场、鬼影只被提及；f_02：沈青出场
+        std::fs::write(
+            paths.file_for_id("f_01").unwrap(),
+            "---\nid: f_01\nanchors:\n  - entity: c_lin\n    role: appears\n  - entity: l_jiang\n    role: appears\n  - entity: c_ghost\n    role: mentioned\n---\n\n林川立在渡口。\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paths.file_for_id("f_02").unwrap(),
+            "---\nid: f_02\nanchors:\n  - entity: c_shen\n    role: appears\n---\n\n沈青拆开信。\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn story_timeline_story_order_groups_scenes_by_time() {
+        let tmp = setup_test_project();
+        write_timeline_fixture(tmp.path());
+        let tool = GetStoryTimelineTool::new(ToolContext::new(tmp.path().to_path_buf()));
+        let out = tool.execute(&serde_json::json!({})).unwrap();
+
+        assert!(out.contains("故事时间线《雨夜行》"), "{out}");
+        assert!(
+            out.contains("8 个场景 · 6 个时间可比 · 1 个无法定位 · 1 个未设置时间"),
+            "{out}"
+        );
+        assert!(out.contains("（order=story）"), "{out}");
+        // 组头：升序分组、同时间成组、模糊与未设置殿后
+        for header in [
+            "[1013 年]",
+            "[1022 年]",
+            "[1023 年 3 月]",
+            "[1023 年 4 月]",
+            "[1023 年 5 月 1 日]",
+            "[时间无法定位]",
+            "[未设置时间]",
+        ] {
+            assert!(out.contains(header), "缺少组头 {header}: {out}");
+        }
+        assert!(out.contains("2 个场景同时发生"), "{out}");
+        assert!(out.contains("距上一时间点约 9 年"), "{out}");
+        // 故事顺序：1013 回忆 → 1022 旧宅 → 1023-3 渡口
+        let pos = |id: &str| out.find(id).unwrap();
+        assert!(
+            pos("sc_03") < pos("sc_05") && pos("sc_05") < pos("sc_01"),
+            "{out}"
+        );
+        // 一页列全也标明范围
+        assert!(out.contains("显示 1–8 / 共 8 条"), "{out}");
+    }
+
+    #[test]
+    fn story_timeline_reading_order_annotates_steps() {
+        let tmp = setup_test_project();
+        write_timeline_fixture(tmp.path());
+        let tool = GetStoryTimelineTool::new(ToolContext::new(tmp.path().to_path_buf()));
+        let out = tool
+            .execute(&serde_json::json!({"order": "reading"}))
+            .unwrap();
+
+        assert!(out.contains("（order=reading）"), "{out}");
+        // 阅读序列出：sc_01 → … → sc_08
+        let pos = |id: &str| out.find(id).unwrap();
+        let ids = [
+            "sc_01", "sc_02", "sc_03", "sc_04", "sc_05", "sc_06", "sc_07", "sc_08",
+        ];
+        for pair in ids.windows(2) {
+            assert!(
+                pos(pair[0]) < pos(pair[1]),
+                "{} 应在 {} 之前: {out}",
+                pair[0],
+                pair[1]
+            );
+        }
+        // 步进标注：起点 / 同一时间 / 倒叙回退（叙事提示）/ 前进，跨度复用 format_span
+        assert!(out.contains("（时间起点）"), "{out}");
+        assert!(out.contains("（与 sc_01 同一时间）"), "{out}");
+        assert!(
+            out.contains("（较 sc_02 回退 约 10 年，大跨度，叙事倒叙）"),
+            "{out}"
+        );
+        assert!(out.contains("（较 sc_03 前进 约 10 年，大跨度）"), "{out}");
+        assert!(out.contains("（较 sc_04 回退 约 1 年，大跨度）"), "{out}");
+        // 场景行信息：POV 名、出场（人物）与地点（地点类锚点）分开、提及、
+        // 摘要首句、倒叙与模糊标注
+        assert!(
+            out.contains("POV 林川  出场 林川  地点 江南  提及 鬼影"),
+            "{out}"
+        );
+        assert!(out.contains("摘要 林川在渡口遇见沈青。"), "{out}");
+        assert!(out.contains("(倒叙)"), "{out}");
+        assert!(out.contains("标注「某个雨夜」"), "{out}");
+    }
+
+    #[test]
+    fn story_timeline_filters_by_character_time_state_and_keyword() {
+        let tmp = setup_test_project();
+        write_timeline_fixture(tmp.path());
+        let tool = GetStoryTimelineTool::new(ToolContext::new(tmp.path().to_path_buf()));
+
+        // 鬼影只被提及：默认角色筛选命中 sc_01；只认确认出场则没有
+        let out = tool
+            .execute(&serde_json::json!({"character": "c_ghost"}))
+            .unwrap();
+        assert!(out.contains("筛选命中 1 条"), "{out}");
+        assert!(out.contains("sc_01"), "{out}");
+        let out = tool
+            .execute(&serde_json::json!({
+                "character": "c_ghost",
+                "character_confirmed_only": true
+            }))
+            .unwrap();
+        assert!(out.contains("（无匹配场景）"), "{out}");
+
+        // 林川是 sc_01 的 POV + 出场：两种口径都命中
+        let out = tool
+            .execute(&serde_json::json!({
+                "character": "c_lin",
+                "character_confirmed_only": true
+            }))
+            .unwrap();
+        assert!(out.contains("筛选命中 1 条"), "{out}");
+
+        // 时间状态：模糊 / 未设置 / 可比各归其位
+        let out = tool
+            .execute(&serde_json::json!({"time_state": "unplaced"}))
+            .unwrap();
+        assert!(out.contains("sc_08") && !out.contains("sc_01"), "{out}");
+        let out = tool
+            .execute(&serde_json::json!({"time_state": "unset"}))
+            .unwrap();
+        assert!(out.contains("sc_06") && !out.contains("sc_08"), "{out}");
+        let out = tool
+            .execute(&serde_json::json!({"time_state": "dated"}))
+            .unwrap();
+        assert!(out.contains("筛选命中 6 条"), "{out}");
+
+        // 关键词命中标题与摘要
+        let out = tool
+            .execute(&serde_json::json!({"keyword": "回忆"}))
+            .unwrap();
+        assert!(
+            out.contains("sc_03") && out.contains("筛选命中 1 条"),
+            "{out}"
+        );
+        let out = tool
+            .execute(&serde_json::json!({"keyword": "渡口"}))
+            .unwrap();
+        assert!(out.contains("筛选命中 1 条"), "{out}");
+    }
+
+    #[test]
+    fn story_timeline_paginates_like_other_list_tools() {
+        let tmp = setup_test_project();
+        write_timeline_fixture(tmp.path());
+        let tool = GetStoryTimelineTool::new(ToolContext::new(tmp.path().to_path_buf()));
+
+        let out = tool.execute(&serde_json::json!({"limit": 2})).unwrap();
+        assert!(out.contains("显示 1–2 / 共 8 条"), "{out}");
+        assert!(out.contains("还有 6 条未列出"), "{out}");
+        assert!(out.contains("offset=2"), "{out}");
+        // 故事顺序前两条是 sc_03（1013）与 sc_05（1022）
+        let pos = |id: &str| out.find(id).unwrap();
+        assert!(pos("sc_03") < pos("sc_05"), "{out}");
+        assert!(!out.contains("sc_01"), "本页只应列出前两条: {out}");
+
+        let out = tool.execute(&serde_json::json!({"offset": 7})).unwrap();
+        assert!(out.contains("显示 8–8 / 共 8 条"), "{out}");
+        assert!(out.contains("sc_06"), "{out}");
+
+        let out = tool.execute(&serde_json::json!({"offset": 8})).unwrap();
+        assert!(out.contains("已超出范围"), "{out}");
+    }
+
+    #[test]
+    fn story_timeline_lists_time_issues_only_on_request() {
+        let tmp = setup_test_project();
+        write_timeline_fixture(tmp.path());
+        let tool = GetStoryTimelineTool::new(ToolContext::new(tmp.path().to_path_buf()));
+
+        // 默认不跑编译、不列问题
+        let out = tool.execute(&serde_json::json!({})).unwrap();
+        assert!(!out.contains("时间问题"), "{out}");
+        assert!(!out.contains("scene_time_regression"), "{out}");
+
+        // include_issues=true：全书编译后列出 sc_05 的未标注回退提示
+        let out = tool
+            .execute(&serde_json::json!({"include_issues": true}))
+            .unwrap();
+        assert!(out.contains("时间问题 1 条"), "{out}");
+        assert!(out.contains("- sc_05 提示 scene_time_regression"), "{out}");
+
+        // has_issues=true：只列带问题的场景（sc_03 的回退已被倒叙标记豁免）
+        let out = tool
+            .execute(&serde_json::json!({"has_issues": true}))
+            .unwrap();
+        assert!(out.contains("筛选命中 1 条"), "{out}");
+        assert!(out.contains("sc_05") && !out.contains("sc_03"), "{out}");
+    }
+
+    #[test]
+    fn story_timeline_empty_book_reports_empty() {
+        let tmp = setup_test_project();
+        let tool = GetStoryTimelineTool::new(ToolContext::new(tmp.path().to_path_buf()));
+        let out = tool.execute(&serde_json::json!({})).unwrap();
+        assert!(out.contains("全书还没有场景"), "{out}");
+        assert!(out.contains("0 个场景"), "{out}");
     }
 }
