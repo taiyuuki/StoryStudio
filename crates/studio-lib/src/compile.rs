@@ -392,8 +392,9 @@ where
 ///   （story_time_anchor）折算后相差超过 1 年（仅单纪元可比；多纪元项目
 ///   两套刻度不同源，跳过）。Warning。挂在该场景上。
 /// - `time_gap_mismatch`：story_time_gap 标注的间隔与前后场景时间锚差值
-///   脱节（如标「3天」实际跨了两年）。差值同样按覆盖范围算：只能确定下限时
-///   （有一端只到月 / 年）按下限核对，先后未定则核对不了、不报。
+///   脱节（如标「3天」实际跨了两年）。差值同样按覆盖范围算：有一端只到月 / 年时
+///   真实间隔落在一个范围里，标注值与其中某个值在容忍范围内吻合就不报；
+///   先后未定（范围重叠）则核对不了、不报。
 ///   Hint。挂在标注间隔的场景上。
 ///
 /// 三类诊断都带场景定位：一致性检查面板能跳回场景，作者能按场景逐条忽略，
@@ -574,20 +575,26 @@ fn check_timeline_conflicts(
             continue; // 模糊间隔（"数月"）合法
         };
         // 差值与时间线同一套判定：时间不可比、或两场时间范围重叠（先后未定）时核对不了
-        let (step, _) = crate::timeline::classify_step(
-            Some(&step_input_of(a, &eras)),
-            &step_input_of(b, &eras),
-        );
-        let Some(actual_days) = step.days.map(i64::abs) else {
+        let a_in = step_input_of(a, &eras);
+        let b_in = step_input_of(b, &eras);
+        let (step, _) = crate::timeline::classify_step(Some(&a_in), &b_in);
+        let Some(min_days) = step.days.map(i64::abs) else {
             continue;
         };
-        // 脱节判据：量级差 3 倍以上且较大一方超过一个月（容忍月大月小的粗粒度误差）
-        let (larger, smaller) = if actual_days >= gap_days {
-            (actual_days, gap_days)
+        // 能确定的只有下限；上限取两端离对方最远的边界。有一端只到月 / 年时真实间隔
+        // 落在这之间——标注值只要与其中的某个值吻合就不算脱节，不能只按下限判
+        let (a_range, b_range) = (a_in.range.unwrap(), b_in.range.unwrap());
+        let max_days = if step.kind == crate::timeline::StepKind::Backward {
+            a_range.end - b_range.start
         } else {
-            (gap_days, actual_days)
-        };
-        if larger > 30 && larger > smaller * 3 {
+            b_range.end - a_range.start
+        }
+        .max(min_days);
+        // 脱节判据：沿用「量级差 3 倍以上，且较大一方超过一个月」（容忍月大月小的
+        // 粗粒度误差）。标注偏大时与上限比，偏小时与下限比
+        let too_large = gap_days > max_days && gap_days > max_days * 3 && gap_days > 30;
+        let too_small = gap_days < min_days && min_days > gap_days * 3 && min_days > 30;
+        if too_large || too_small {
             report(
                 diagnostics,
                 b,
@@ -597,9 +604,9 @@ fn check_timeline_conflicts(
                     "{} 标注「距上一场景 {gap}」，但其与前一场景的时间锚差值{}——间隔标注与时间线脱节",
                     scene_label(b),
                     if step.exact {
-                        format!("约 {actual_days} 天")
+                        format!("约 {min_days} 天")
                     } else {
-                        format!("至少 {actual_days} 天")
+                        format!("至少 {min_days} 天")
                     },
                 ),
             );

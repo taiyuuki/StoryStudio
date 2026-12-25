@@ -821,6 +821,45 @@ fragments = []
     assert!(book.overview().reading[1].large, "相隔两年标大跨度");
 }
 
+/// 间隔核对拿标注值与「可能相隔的范围」比。前一场只到年时能确定的下限很小
+/// （「2025 年」→「2026 年 3 月 1 日」至少 60 天），但真实间隔可能长达十四个月：
+/// 标「1 年」说得通，不能只按下限判脱节；标「3 天」或「10 年」才是脱节
+#[test]
+fn gap_check_compares_against_the_possible_range_not_only_the_lower_bound() {
+    for (gap, mismatch) in [("1年", false), ("3天", true), ("10年", true)] {
+        let structure = format!(
+            r#"[book]
+id = "b_root"
+title = "范围间隔"
+chapters = ["ch_01"]
+
+[chapter.ch_01]
+title = "一"
+scenes = ["sc_a", "sc_b"]
+
+[scene.sc_a]
+title = "那年"
+story_time = {{ year = 2025 }}
+fragments = []
+
+[scene.sc_b]
+title = "次年三月"
+story_time = {{ year = 2026, month = 3, day = 1, gap = "{gap}" }}
+fragments = []
+"#
+        );
+        let book = Book::new("范围间隔", &structure);
+        let result = book.compile();
+        let found = time_diag(&result, "time_gap_mismatch");
+        assert_eq!(
+            found.is_some(),
+            mismatch,
+            "标注「{gap}」：{:?}",
+            found.map(|d| d.message.as_str())
+        );
+    }
+}
+
 /// 断言级问题回溯到证据场景（年龄矛盾），片段级问题落到片段所属场景（死人复活）
 #[test]
 fn assertion_and_fragment_diagnostics_map_to_scenes() {
