@@ -34,9 +34,16 @@ import { useUndo } from '@/composables/useUndo'
 
 export type { SaveState } from './fragmentSaves'
 
-/** 场景写动作的三态：saved=已落盘并同步本地；failed=后端拒绝（已提示，本地不动）；
- *  stale=回执到达时项目/会话已变（本地不动、不提示） */
+/** 场景写动作的三态：saved=已落盘并在发起时的会话里生效；failed=后端拒绝（已提示，
+ *  本地不动）；stale=回执到达时项目 / 会话已变（本地不动、不提示） */
 type SceneWriteOutcome = 'failed' | 'saved' | 'stale'
+
+/** 一次场景写入的事实。会话中途作废时，这次写入可能已经落进了原项目的文件，
+ *  也可能根本没存下——onDisk 把这两种情况分开，「存了一半」的提醒据此决定给不给 */
+interface SceneWrite {
+    outcome: SceneWriteOutcome
+    onDisk:  boolean
+}
 
 /** 场景设定表单两步保存的结果：saved=属性与时间都落盘；fields-failed / time-failed
  *  = 对应步骤被拒（已提示，表单留在原地）；stale=会话已变（第二步未发或未落地，
@@ -336,58 +343,62 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // 会话纪元裁决。两本书的场景 ID 常常相同（sc_01），只按路径比较拦不住
     // 「切书」与「同路径关闭重开」，迟到回执不得写进新会话的本地状态。
 
-    /** 场景写动作统一的会话绑定：成功回执切了项目（root 变）就整单作废；
-     *  同路径重开（session 变、root 相同）时这次写入发生在新会话的文件监听起来
-     *  之前、收不到事件，补 routeFsBatch 让本地收敛到磁盘；失败回执在会话已变时
-     *  静默（旧会话的错误与当前项目无关），否则照旧提示 */
+    /** 场景写动作统一的会话绑定：成功回执到达时会话已变，本地状态不动——切到别的
+     *  项目时什么都不做；同路径重开时这次写入发生在新会话的文件监听起来之前、收不到
+     *  事件，补 routeFsBatch 让本地收敛到磁盘。失败回执在会话已变时静默（旧项目的
+     *  错误与当前项目无关），否则照旧提示。
+     *  返回值另说明这次写入有没有真的落进发起时的项目（onDisk）——会话中途作废时，
+     *  落没落盘决定要不要提醒作者「存了一半」 */
     async function writeScene<T>(
         sceneId: string,
         call: (root: string) => Promise<T>,
         toPatch: (result: T) => ScenePatch,
-    ): Promise<SceneWriteOutcome> {
-        if (!root.value) return 'failed'
+    ): Promise<SceneWrite> {
+        if (!root.value) return { outcome: 'failed', onDisk: false }
         const rootAtCall = root.value
         const sessionAtCall = session
         try {
             const result = await call(rootAtCall)
-            if (root.value !== rootAtCall) return 'stale'
+            if (root.value !== rootAtCall) return { outcome: 'stale', onDisk: true }
             if (session !== sessionAtCall) {
                 routeFsBatch(new Set(['structure.toml']))
 
-                return 'saved'
+                return { outcome: 'stale', onDisk: true }
             }
             patchSceneLocal(sceneId, toPatch(result))
             indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
             scheduleCompile()
 
-            return 'saved'
+            return { outcome: 'saved', onDisk: true }
         }
         catch(err) {
-            if (root.value !== rootAtCall || session !== sessionAtCall) return 'stale'
+            if (root.value !== rootAtCall || session !== sessionAtCall) {
+                return { outcome: 'stale', onDisk: false }
+            }
             ElMessage.error((err as Error).message)
 
-            return 'failed'
+            return { outcome: 'failed', onDisk: false }
         }
     }
 
-    /** 更新场景属性。成功返回 true；失败已提示、本地不动，返回 false
-     *  （场景设定表单据此留在原地，不让先填好的改动随表单关闭而丢掉） */
+    /** 更新场景属性。写入在发起时的会话里生效才返回 true；失败已提示、本地不动，
+     *  返回 false（场景设定表单据此留在原地，不让先填好的改动随表单关闭而丢掉） */
     async function updateScene(sceneId: string, patch: ScenePatch): Promise<boolean> {
-        const outcome = await writeScene(sceneId, r => api.updateScene(r, sceneId, patch), () => patch)
+        const write = await writeScene(sceneId, r => api.updateScene(r, sceneId, patch), () => patch)
 
-        return outcome === 'saved'
+        return write.outcome === 'saved'
     }
 
     /** 设置场景故事时间（走后端同一条解析校验）。成功后本地同步返回值
      *  （null = 清除）并重编译；失败已提示且不改本地，返回 false 供表单留在原地 */
     async function setSceneStoryTime(sceneId: string, anchor?: string | null, gap?: string | null): Promise<boolean> {
-        const outcome = await writeScene(
+        const write = await writeScene(
             sceneId,
             r => api.setSceneStoryTime(r, sceneId, anchor, gap),
             storyTime => ({ storyTime }),
         )
 
-        return outcome === 'saved'
+        return write.outcome === 'saved'
     }
 
     /** 场景设定表单的两步保存：属性与故事时间放在同一个会话绑定下，属性回执到达
@@ -401,30 +412,31 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         const rootAtCall = root.value
         const sessionAtCall = session
         const live = () => root.value === rootAtCall && session === sessionAtCall
-        const warnAbandoned = () => ElMessage.warning('项目已切换：场景属性已保存到原项目，故事时间未保存')
 
-        // 第一步：场景属性
-        const fieldsOutcome = await writeScene(sceneId, r => api.updateScene(r, sceneId, fields), () => fields)
-        if (!live()) {
-            warnAbandoned()
+        // 中途作废时只提醒「存了一半」：属性已经在原项目落盘、时间没来得及提交。
+        // 属性被拒（什么都没存）或时间其实已经落盘，都不必惊动新会话的作者
+        const abandoned = (fieldsOnDisk: boolean, timeOnDisk: boolean): SceneMetaSaveOutcome => {
+            if (fieldsOnDisk && time && !timeOnDisk) {
+                ElMessage.warning('项目已关闭或切换：场景属性已保存到原项目，故事时间未保存')
+            }
 
             return 'stale'
         }
-        if (fieldsOutcome !== 'saved') return 'fields-failed'
+
+        // 第一步：场景属性
+        const fieldsWrite = await writeScene(sceneId, r => api.updateScene(r, sceneId, fields), () => fields)
+        if (!live()) return abandoned(fieldsWrite.onDisk, false)
+        if (fieldsWrite.outcome !== 'saved') return 'fields-failed'
 
         // 第二步：故事时间（time 为 null = 没有可提交的时间，不发请求）
         if (time) {
-            const timeOutcome = await writeScene(
+            const timeWrite = await writeScene(
                 sceneId,
                 r => api.setSceneStoryTime(r, sceneId, time.anchor, time.gap),
                 storyTime => ({ storyTime }),
             )
-            if (!live()) {
-                warnAbandoned()
-
-                return 'stale'
-            }
-            if (timeOutcome !== 'saved') return 'time-failed'
+            if (!live()) return abandoned(true, timeWrite.onDisk)
+            if (timeWrite.outcome !== 'saved') return 'time-failed'
         }
 
         return 'saved'

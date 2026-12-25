@@ -267,6 +267,9 @@ afterEach(() => {
 
 // ── 用例 ──────────────────────────────────────────────────
 
+/** 「存了一半」的提醒：属性已落进原项目，时间没来得及提交 */
+const HALF_SAVED = '项目已关闭或切换：场景属性已保存到原项目，故事时间未保存'
+
 it('切书：属性回执迟到不写新书本地状态，第二步（时间）绝不再发', async() => {
     seedBook('/book', '渡口')
     seedBook('/other', '别册渡口')
@@ -306,6 +309,10 @@ it('关闭项目：过期回执不碰已清空的本地状态、不弹错误、�
     expect(store.scene).toBeNull()
     expect(writes('set_scene_story_time')).toHaveLength(0)
     expect(ElMessage.error).not.toHaveBeenCalled()
+
+    // 属性已经存进原项目、时间没来得及提交：存了一半要提醒
+    expect(ElMessage.warning).toHaveBeenCalledTimes(1)
+    expect(ElMessage.warning).toHaveBeenCalledWith(HALF_SAVED)
 })
 
 it('同路径重开：旧回执不发时间请求，新会话经补同步收敛到磁盘上的新标题', async() => {
@@ -364,7 +371,7 @@ it('两步之间切书：结果 stale、不发时间请求、给出项目切换�
     expect(await save).toBe('stale')
 
     expect(writes('set_scene_story_time')).toHaveLength(0)
-    expect(ElMessage.warning).toHaveBeenCalledWith('项目已切换：场景属性已保存到原项目，故事时间未保存')
+    expect(ElMessage.warning).toHaveBeenCalledWith(HALF_SAVED)
 })
 
 it('时间请求在途切书：回执不写新书的 storyTime、无报错', async() => {
@@ -387,20 +394,61 @@ it('时间请求在途切书：回执不写新书的 storyTime、无报错', asy
     expect(store.scene?.storyTime).toBeNull() // 新书的时间未被改写
     expect(sceneOf('/other', 'sc_01').storyTime).toBeNull()
     expect(ElMessage.error).not.toHaveBeenCalled()
+
+    // 两步其实都存进了原项目：不算存了一半，不提醒
+    expect(ElMessage.warning).not.toHaveBeenCalled()
 })
 
-it('旧请求在切书之后失败：不弹错误', async() => {
+it('时间请求在切书之后被拒：提醒属性已存、时间未存，不弹错误', async() => {
+    seedBook('/book', '渡口')
+    seedBook('/other', '别册渡口')
+    const store = await open('/book')
+
+    const save = store.saveSceneMeta('sc_01', { title: '新标题' }, { anchor: '不合法', gap: '' })
+    settleWrite('update_scene')
+    await pump()
+    expect(writes('set_scene_story_time')).toHaveLength(1)
+
+    await store.openRoot('/other')
+    failWrite('set_scene_story_time', '时间锚无法解析')
+    expect(await save).toBe('stale')
+
+    expect(ElMessage.error).not.toHaveBeenCalled()
+    expect(ElMessage.warning).toHaveBeenCalledWith(HALF_SAVED)
+    expect(sceneOf('/book', 'sc_01').title).toBe('新标题')
+    expect(sceneOf('/book', 'sc_01').storyTime).toBeNull()
+    expect(store.scene?.title).toBe('别册渡口')
+})
+
+it('旧请求在切书之后失败：属性没存下，不能说「已保存到原项目」', async() => {
+    seedBook('/book', '渡口')
+    seedBook('/other', '别册渡口')
+    const store = await open('/book')
+
+    const save = store.saveSceneMeta('sc_01', { title: '新标题' }, { anchor: '1023', gap: '' })
+    await store.openRoot('/other')
+    failWrite('update_scene', '磁盘只读')
+    expect(await save).toBe('stale')
+
+    expect(ElMessage.error).not.toHaveBeenCalled()
+    expect(ElMessage.warning).not.toHaveBeenCalled()
+    expect(store.scene?.title).toBe('别册渡口')
+    expect(sceneOf('/book', 'sc_01').title).toBe('渡口')
+})
+
+it('没有时间要提交、第一步落盘后会话变了：两步都存下了，不提醒', async() => {
     seedBook('/book', '渡口')
     seedBook('/other', '别册渡口')
     const store = await open('/book')
 
     const save = store.saveSceneMeta('sc_01', { title: '新标题' }, null)
     await store.openRoot('/other')
-    failWrite('update_scene', '磁盘只读')
+    settleWrite('update_scene')
     expect(await save).toBe('stale')
 
+    expect(sceneOf('/book', 'sc_01').title).toBe('新标题')
     expect(ElMessage.error).not.toHaveBeenCalled()
-    expect(store.scene?.title).toBe('别册渡口')
+    expect(ElMessage.warning).not.toHaveBeenCalled()
 })
 
 it('两步都成功：saved、标题与时间都落本地、indexVersion +2', async() => {
@@ -458,7 +506,7 @@ it('直接调用旧动作 setSceneStoryTime：回执在切书后到达，不改�
     expect(ElMessage.error).not.toHaveBeenCalled()
 })
 
-it('旧动作同路径重开：写入计入新会话由补同步收敛，而不是旧回执直接改本地', async() => {
+it('旧动作同路径重开：不算在发起时的会话里生效，本地由补同步从磁盘收敛', async() => {
     seedBook('/book', '渡口')
     const store = await open('/book')
 
@@ -468,8 +516,10 @@ it('旧动作同路径重开：写入计入新会话由补同步收敛，而不�
     expect(store.scene?.storyTime).toBeNull()
 
     settleWrite('set_scene_story_time') // 磁盘先落上时间，回执才到
-    expect(await timing).toBe(true) // 写确实落了盘
+    // 写落了盘，但发起它的会话已经不在：对调用方不算成功（链式调用不会接着往下写）
+    expect(await timing).toBe(false)
+    expect(sceneOf('/book', 'sc_01').storyTime).toEqual({ anchor: '1023', gap: null })
 
     await pump()
-    expect(store.scene?.storyTime).toEqual({ anchor: '1023', gap: null }) // 从磁盘收敛而来
+    expect(store.scene?.storyTime).toEqual({ anchor: '1023', gap: null }) // routeFsBatch 补的重读
 })
