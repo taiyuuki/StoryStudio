@@ -586,6 +586,74 @@ fn parse_gap_days(gap: &str) -> Option<i64> {
     Some(n * per_day)
 }
 
+/// 加载 Knowledge Base（无文件时返回 None）
+pub(crate) fn load_knowledge_base(paths: &ProjectPaths) -> Option<KnowledgeBase> {
+    let assertions_path = paths.knowledge_dir().join("assertions.toml");
+    let evidence_path = paths.knowledge_dir().join("evidence.toml");
+
+    let has_assertions = assertions_path.exists();
+    let has_evidence = evidence_path.exists();
+
+    if !has_assertions && !has_evidence {
+        return None;
+    }
+
+    let mut kb = KnowledgeBase::new();
+
+    if has_assertions {
+        if let Ok(content) = std::fs::read_to_string(&assertions_path) {
+            if let Ok(file) = AssertionsFile::from_toml_str(&content) {
+                if let Ok(assertions) = file.to_assertions() {
+                    for a in assertions {
+                        kb.insert_assertion(a);
+                    }
+                }
+            }
+        }
+    }
+
+    if has_evidence {
+        if let Ok(content) = std::fs::read_to_string(&evidence_path) {
+            if let Ok(file) = EvidenceFile::from_toml_str(&content) {
+                for e in file.to_evidence() {
+                    kb.insert_evidence(e);
+                }
+            }
+        }
+    }
+
+    Some(kb)
+}
+
+/// 保存解析缓存（文件 hash 快照）
+fn save_parse_cache(paths: &ProjectPaths, _output: &ParseOutput) {
+    let cache_path = paths.cache_dir().join("parse-cache.bin");
+
+    // 确保 .novelstudio/cache/ 存在
+    let _ = std::fs::create_dir_all(paths.cache_dir());
+
+    // v0.1：只存文件 hash，不存 IR 快照
+    let (_, cache) = story_parser::detect_dirty(paths.root(), &story_parser::ParseCache::default());
+
+    let snapshot = CacheSnapshot {
+        hashes: cache
+            .file_hashes
+            .iter()
+            .map(|(path, hash)| (path.display().to_string(), *hash))
+            .collect(),
+    };
+
+    if let Ok(json) = serde_json::to_string(&snapshot) {
+        let _ = std::fs::write(&cache_path, json);
+    }
+}
+
+/// 缓存文件的序列化格式
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct CacheSnapshot {
+    hashes: Vec<(String, u64)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1067,72 +1135,4 @@ scenes = ["sc_01", "sc_02"]
             "中文数字暂不支持，按模糊间隔跳过"
         );
     }
-}
-
-/// 加载 Knowledge Base（无文件时返回 None）
-pub(crate) fn load_knowledge_base(paths: &ProjectPaths) -> Option<KnowledgeBase> {
-    let assertions_path = paths.knowledge_dir().join("assertions.toml");
-    let evidence_path = paths.knowledge_dir().join("evidence.toml");
-
-    let has_assertions = assertions_path.exists();
-    let has_evidence = evidence_path.exists();
-
-    if !has_assertions && !has_evidence {
-        return None;
-    }
-
-    let mut kb = KnowledgeBase::new();
-
-    if has_assertions {
-        if let Ok(content) = std::fs::read_to_string(&assertions_path) {
-            if let Ok(file) = AssertionsFile::from_toml_str(&content) {
-                if let Ok(assertions) = file.to_assertions() {
-                    for a in assertions {
-                        kb.insert_assertion(a);
-                    }
-                }
-            }
-        }
-    }
-
-    if has_evidence {
-        if let Ok(content) = std::fs::read_to_string(&evidence_path) {
-            if let Ok(file) = EvidenceFile::from_toml_str(&content) {
-                for e in file.to_evidence() {
-                    kb.insert_evidence(e);
-                }
-            }
-        }
-    }
-
-    Some(kb)
-}
-
-/// 保存解析缓存（文件 hash 快照）
-fn save_parse_cache(paths: &ProjectPaths, _output: &ParseOutput) {
-    let cache_path = paths.cache_dir().join("parse-cache.bin");
-
-    // 确保 .novelstudio/cache/ 存在
-    let _ = std::fs::create_dir_all(paths.cache_dir());
-
-    // v0.1：只存文件 hash，不存 IR 快照
-    let (_, cache) = story_parser::detect_dirty(paths.root(), &story_parser::ParseCache::default());
-
-    let snapshot = CacheSnapshot {
-        hashes: cache
-            .file_hashes
-            .iter()
-            .map(|(path, hash)| (path.display().to_string(), *hash))
-            .collect(),
-    };
-
-    if let Ok(json) = serde_json::to_string(&snapshot) {
-        let _ = std::fs::write(&cache_path, json);
-    }
-}
-
-/// 缓存文件的序列化格式
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct CacheSnapshot {
-    hashes: Vec<(String, u64)>,
 }
