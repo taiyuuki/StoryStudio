@@ -320,29 +320,47 @@ export const useTimelineStore = defineStore('timeline', () => {
     const issuesUnavailable = computed(() =>
         workspace.root !== '' && workspace.compileResult?.ok !== true)
 
-    // ── 加载（序号 + root 双重守卫，切书后迟到的回执丢弃） ────
+    // ── 加载（序号 + 会话纪元 + 索引版本三重守卫，迟到的回执不覆盖新状态） ────
     let seq = 0
+
+    // 会话纪元：root 一变（含同路径重开）同步 +1。同路径重开时 root 字符串相同，
+    // 只在回执到达时比路径拦不住上一会话的旧回执——按纪元拦
+    let epoch = 0
+    watch(
+        () => workspace.root,
+        () => { epoch++ },
+        { flush: 'sync' },
+    )
 
     async function load(): Promise<void> {
         const project = workspace.root
         if (!project) return
         const request = ++seq
+        const sessionAtCall = epoch
+
+        // 回执仍然属于发起时的项目、会话，且没有被更新的请求取代，才作数
+        const current = () =>
+            workspace.root === project && sessionAtCall === epoch && request === seq
+
+        // 这次请求读的是第几版索引：回执到达时索引已经变过，说明数据是修改之前算的，
+        // 不能拿它清掉过期标记——哪怕视图关着、没有更新的请求接手
+        const version = workspace.indexVersion
         loading.value = true
         error.value = ''
         try {
             const data = await api.timelineOverview(project)
-            if (workspace.root !== project || request !== seq) return
+            if (!current()) return
             overview.value = data
-            stale.value = false
+            stale.value = workspace.indexVersion !== version
         }
         catch(err) {
 
             // 失败保留旧数据，界面上给出错误与重试
-            if (workspace.root !== project || request !== seq) return
+            if (!current()) return
             error.value = (err as Error).message
         }
         finally {
-            if (workspace.root === project && request === seq) loading.value = false
+            if (current()) loading.value = false
         }
     }
 
@@ -369,8 +387,7 @@ export const useTimelineStore = defineStore('timeline', () => {
         else stale.value = true
     })
 
-    // 切书：数据、筛选、选中与滚动记忆清空；在途回执由 root 守卫丢弃
-    // （同路径重开的旧回执靠「切书必经空 root」的等式破坏兜底）
+    // 切书：数据、筛选、选中与滚动记忆清空；在途回执由纪元守卫作废
     watch(() => workspace.root, root => {
         if (reloadTimer) {
             clearTimeout(reloadTimer)
