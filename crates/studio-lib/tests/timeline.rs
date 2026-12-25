@@ -822,7 +822,7 @@ fragments = []
 }
 
 /// 手改 structure.toml 写出「年 + 0 月 + 日」：没有月就不看日，按整年算。
-/// 场景索引给出的精度、范围、标签要与编译检查（按序数反推的精度）一致
+/// 精度、范围、标签由场景索引与编译检查共用的那一处折算给出
 #[test]
 fn zero_month_with_a_day_is_treated_as_a_whole_year_everywhere() {
     let book = Book::new(
@@ -875,6 +875,88 @@ fragments = []
         "{:?}",
         result.diagnostics.0
     );
+}
+
+/// 手改 structure.toml 写出的越界数值时间（负年份、月或日出界）：场景索引按字段算范围，
+/// 编译检查若先把序数反推成年月日，负年份会折到别的纪元、出界的月日会进位到下一年 / 月——
+/// 同一份数据两个面板一个说「推进 1 天」，一个说「至少 7576 天」或报回退。
+/// 两处必须是同一套折算：时间线说相隔 1 天，编译检查就按 1 天核对
+#[test]
+fn out_of_range_numeric_times_agree_between_index_and_compile_checks() {
+    let cases = [
+        (
+            "负年份",
+            "year = -1, month = 12, day = 31",
+            "year = 0, month = 1, day = 1",
+        ),
+        (
+            "月出界",
+            "year = 2025, month = 100, day = 5",
+            "year = 2025, month = 12, day = 6",
+        ),
+        (
+            "日出界",
+            "year = 2025, month = 3, day = 100",
+            "year = 2025, month = 4, day = 1",
+        ),
+        (
+            "年进纪元位",
+            "year = 10000, month = 6, day = 1",
+            "year = 10000, month = 6, day = 2",
+        ),
+    ];
+    for (name, a, b) in cases {
+        for (gap, mismatch) in [("1天", false), ("10年", true)] {
+            let structure = format!(
+                r#"[book]
+id = "b_root"
+title = "越界时间"
+chapters = ["ch_01"]
+
+[chapter.ch_01]
+title = "一"
+scenes = ["sc_a", "sc_b"]
+
+[scene.sc_a]
+title = "甲"
+story_time = {{ {a} }}
+fragments = []
+
+[scene.sc_b]
+title = "乙"
+story_time = {{ {b}, gap = "{gap}" }}
+fragments = []
+"#
+            );
+            let book = Book::new("越界时间", &structure);
+            let step = &book.overview().reading[1];
+            assert_eq!(
+                (step.kind, step.days, step.exact),
+                (StepKind::Forward, Some(1), true),
+                "{name}：时间线上甲 → 乙推进 1 天"
+            );
+            let result = book.compile();
+            assert!(
+                time_diag(&result, "scene_time_regression").is_none(),
+                "{name}：时间线说推进，编译检查不该报回退：{:?}",
+                result.diagnostics.0
+            );
+            let found = time_diag(&result, "time_gap_mismatch");
+            assert_eq!(
+                found.is_some(),
+                mismatch,
+                "{name}，标注「{gap}」：{:?}",
+                found.map(|d| d.message.as_str())
+            );
+            if let Some(d) = found {
+                assert!(
+                    d.message.contains("时间锚差值约 1 天"),
+                    "{name}：编译检查说的差值要与时间线一致：{}",
+                    d.message
+                );
+            }
+        }
+    }
 }
 
 /// 间隔核对拿标注值与「可能相隔的范围」比。前一场只到年时能确定的下限很小

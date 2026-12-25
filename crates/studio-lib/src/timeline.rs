@@ -7,8 +7,9 @@
 //! - 解析不了的标签是合法数据（只展示不比较），返回 None 而非报错
 //!
 //! 编译的时间线检查（`compile::check_timeline_conflicts`）、场景索引
-//! （[`crate::scene_index`]）、CLI 与 Agent 工具都从这里取序数与判定阈值——
-//! 时间比较只有这一套实现，桌面端前端只对这里给出的序数做整数比较。
+//! （[`crate::scene_index`]）、CLI 与 Agent 工具都从这里取序数、精度、范围与判定
+//! 阈值——时间比较只有这一套实现；桌面端前端镜像同一套范围判定
+//! （`app/src/stores/timeline.ts`，用例钉在本模块的输出上）。
 
 use serde::{Deserialize, Serialize};
 use story_project_format::{ProjectPaths, WorldviewSectionFile};
@@ -32,7 +33,15 @@ pub fn load_eras(paths: &ProjectPaths) -> Vec<String> {
 /// - `1023` / `1023-9` / `1023-9-15` / `1023年9月15日` → 单纪元数值
 /// - `灵历3217` / `灵历3217-9` / `灵历3217年9月15日` → 纪元位置 × 跨度 + 年月日
 /// - 其余（"某年""很久以前"等模糊描述）→ None（合法，仅展示）
+///
+/// 只管排序与分组。要判先后、算间隔，用 [`ComparableTime::anchor`]——精度与范围
+/// 从解析出的年月日直接算，不要拿序数反推
 pub fn anchor_ordinal(anchor: &str, eras: &[String]) -> Option<i64> {
+    ComparableTime::anchor(anchor, eras).map(|t| t.ordinal)
+}
+
+/// 时间锚 → (纪元序号, 年, 月, 日)：直接取解析出的数字。月、日为 0 表示没有写到那一级
+fn anchor_ymd(anchor: &str, eras: &[String]) -> Option<(i64, i64, i64, i64)> {
     let t = anchor.trim();
     if t.is_empty() {
         return None;
@@ -40,7 +49,7 @@ pub fn anchor_ordinal(anchor: &str, eras: &[String]) -> Option<i64> {
 
     // 纯数字形态 → 单纪元
     if t.starts_with(|c: char| c.is_ascii_digit()) {
-        return ymd_ordinal(t, 0);
+        return ymd_parts(t, 0);
     }
 
     // 纪元前缀形态：最长纪元名优先（防"灵历"与"灵历新"前缀互撞）
@@ -50,17 +59,13 @@ pub fn anchor_ordinal(anchor: &str, eras: &[String]) -> Option<i64> {
         .filter_map(|(idx, era)| t.strip_prefix(era.as_str()).map(|rest| (idx, era, rest)))
         .max_by_key(|(_, era, _)| era.chars().count());
 
-    if let Some((era_idx, _era, rest)) = matched {
-        return ymd_ordinal(rest, era_idx as i64);
-    }
-
-    None
+    matched.and_then(|(era_idx, _era, rest)| ymd_parts(rest, era_idx as i64))
 }
 
-/// `year[-month[-day]]` 与其中文写法（"1023年9月15日"）→ 序数。
+/// `year[-month[-day]]` 与其中文写法（"1023年9月15日"）→ (纪元序号, 年, 月, 日)。
 /// 容忍「年」「月」字、分隔符与无数字后缀
 /// （"1025年春"按 1025 年计，季节词暂不参与比较）
-fn ymd_ordinal(s: &str, era_idx: i64) -> Option<i64> {
+fn ymd_parts(s: &str, era_idx: i64) -> Option<(i64, i64, i64, i64)> {
     let year_str = leading_num(s)?;
     let year: i64 = year_str.parse().ok()?;
     let after_year = trim_seps(
@@ -82,7 +87,7 @@ fn ymd_ordinal(s: &str, era_idx: i64) -> Option<i64> {
     let day: i64 = leading_num(after_month)
         .and_then(|d| d.parse().ok())
         .unwrap_or(0);
-    Some(era_idx * ERA_SPAN + year * YEAR_DIGITS + month * 100 + day)
+    Some((era_idx, year, month, day))
 }
 
 /// 年月日之间的分隔符（可有可无）
@@ -131,21 +136,62 @@ pub fn normalize_ymd(month: Option<u8>, day: Option<u8>) -> (Option<u8>, Option<
 }
 
 /// 数值锚 → 单纪元序数，与 [`anchor_ordinal`] 对纯数字锚的折算同一刻度
-/// （纪元 0）。编译的时间线检查与场景索引共用这一处，不各算一套。
+/// （纪元 0）。只管排序与分组；先后与间隔用 [`ComparableTime::numeric`]
 pub fn numeric_ordinal(year: i32, month: Option<u8>, day: Option<u8>) -> i64 {
-    let (month, day) = normalize_ymd(month, day);
-
-    year as i64 * YEAR_DIGITS + month.unwrap_or(0) as i64 * 100 + day.unwrap_or(0) as i64
+    ComparableTime::numeric(year, month, day).ordinal
 }
 
-/// 序数 → (纪元序号, 年, 月, 日)。只对非负序数有意义：历法标签锚解析出的
-/// 年份恒为非负，负年份数值锚请直接用字段值，不要走这里反推。
-pub fn ordinal_parts(ord: i64) -> (i64, i64, u8, u8) {
-    let era = ord.div_euclid(ERA_SPAN);
-    let rest = ord.rem_euclid(ERA_SPAN);
-    let year = rest / YEAR_DIGITS;
-    let tail = rest % YEAR_DIGITS;
-    (era, year, (tail / 100) as u8, (tail % 100) as u8)
+/// 一个可比时间落到序数刻度上的完整结果：精度、排序序数、覆盖范围。
+///
+/// 场景索引、编译的时间线检查、CLI 与 Agent 工具都从这里取：三者由同一份
+/// (纪元, 年, 月, 日) 直接算出。不要先算序数再拿序数反推年月日——序数只是
+/// 「纪元位 + 年 × 10_000 + 月 × 100 + 日」的拼数，负年份、出界的月日一反推就
+/// 走样（负年份折进别的纪元，100 个月进位成下一年），同一份数据会算出两个范围
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComparableTime {
+    /// 作者写到了哪一级：年 / 月 / 日
+    pub precision: crate::scene_index::TimePrecisionInfo,
+    /// 排序与分组用的序数
+    pub ordinal: i64,
+    /// 先后关系与间隔按它算
+    pub range: TimeRange,
+}
+
+impl ComparableTime {
+    /// (纪元序号, 年, 月, 日) → 精度、序数、范围。月、日为 0 表示作者没有写到那一级；
+    /// 月、日出界时范围按边界收拢（见 [`TimeRange::from_parts`]），序数照原数排
+    pub fn from_ymd(era: i64, year: i64, month: i64, day: i64) -> Self {
+        let precision = if month == 0 {
+            crate::scene_index::TimePrecisionInfo::Year
+        } else if day == 0 {
+            crate::scene_index::TimePrecisionInfo::Month
+        } else {
+            crate::scene_index::TimePrecisionInfo::Day
+        };
+        Self {
+            precision,
+            ordinal: era * ERA_SPAN + year * YEAR_DIGITS + month * 100 + day,
+            range: TimeRange::from_parts(era, year, month, day),
+        }
+    }
+
+    /// 数值时间（structure.toml 的 `year` / `month` / `day`）：单纪元
+    pub fn numeric(year: i32, month: Option<u8>, day: Option<u8>) -> Self {
+        let (month, day) = normalize_ymd(month, day);
+
+        Self::from_ymd(
+            0,
+            year as i64,
+            month.unwrap_or(0) as i64,
+            day.unwrap_or(0) as i64,
+        )
+    }
+
+    /// 时间锚（`1023-9-15` / `灵历3217年9月15日`）；解析不了的标签返回 None
+    pub fn anchor(anchor: &str, eras: &[String]) -> Option<Self> {
+        anchor_ymd(anchor, eras)
+            .map(|(era, year, month, day)| Self::from_ymd(era, year, month, day))
+    }
 }
 
 /// 一个可比时间在时间轴上覆盖的范围：闭区间，单位是绝对日序号。
@@ -618,6 +664,76 @@ mod tests {
             TimeRange::from_parts(0, 3, 9, 15)
         );
     }
+
+    /// 精度、序数、范围直接由年月日算：负年份、出界的月日不会像「序数反推」那样走样
+    #[test]
+    fn comparable_time_comes_from_the_fields_not_from_the_ordinal() {
+        use crate::scene_index::TimePrecisionInfo::{Day, Month, Year};
+
+        let d = |y: i64, m: u32, day: u32| days_from_civil(y, m, day);
+
+        // 负年份：就是那一年本身，不折进别的纪元
+        let eve = ComparableTime::numeric(-1, Some(12), Some(31));
+        assert_eq!(eve.precision, Day);
+        assert_eq!(
+            (eve.range.start, eve.range.end),
+            (d(-1, 12, 31), d(-1, 12, 31))
+        );
+        assert_eq!(eve.ordinal, -YEAR_DIGITS + 1231);
+
+        // 没写到的那一级：只到月覆盖整月，只到年覆盖整年，没有月就不看日
+        let march = ComparableTime::numeric(2025, Some(3), None);
+        assert_eq!(march.precision, Month);
+        assert_eq!(
+            (march.range.start, march.range.end),
+            (d(2025, 3, 1), d(2025, 3, 31))
+        );
+        let year = ComparableTime::numeric(2025, None, Some(15));
+        assert_eq!((year.precision, year.ordinal), (Year, 2025 * YEAR_DIGITS));
+
+        // 出界的月日：范围按边界收拢，序数照原数排——标签锚写出同一个日期是同一个结果
+        let numeric = ComparableTime::numeric(2025, Some(100), Some(5));
+        let label = ComparableTime::anchor("2025年100月5日", &[]).unwrap();
+        assert_eq!(numeric, label);
+        assert_eq!(numeric.precision, Day);
+        assert_eq!(numeric.range.start, d(2025, 12, 5));
+        assert_eq!(numeric.ordinal, 2025 * YEAR_DIGITS + 100 * 100 + 5);
+
+        // 年份大到占进纪元位：范围仍是纪元 0 的那一天
+        let far = ComparableTime::numeric(10000, Some(6), Some(1));
+        assert_eq!(far.range.start, d(10000, 6, 1));
+    }
+
+    /// 同一个日期，标签锚与数值时间折算出的精度、序数、范围完全相同
+    #[test]
+    fn anchor_and_numeric_times_are_the_same_comparable() {
+        use crate::scene_index::TimePrecisionInfo::Day;
+
+        let e = eras();
+        assert_eq!(
+            ComparableTime::anchor("1023-9-15", &e),
+            Some(ComparableTime::numeric(1023, Some(9), Some(15)))
+        );
+        assert_eq!(
+            ComparableTime::anchor("1025年春", &e),
+            Some(ComparableTime::numeric(1025, None, None))
+        );
+
+        let label = ComparableTime::anchor("灵历3217年9月15日", &e).unwrap();
+        assert_eq!(
+            label.ordinal,
+            anchor_ordinal("灵历3217年9月15日", &e).unwrap()
+        );
+        assert_eq!(label.precision, Day);
+        // 纪元在日序号刻度上另起一段
+        let same_day = ComparableTime::numeric(3217, Some(9), Some(15));
+        assert_eq!(
+            label.range.start - same_day.range.start,
+            (ERA_SPAN / YEAR_DIGITS) * 366
+        );
+
+        assert_eq!(ComparableTime::anchor("某个雨夜", &e), None, "模糊锚不比较");
+    }
 }
 
 #[cfg(test)]
@@ -662,11 +778,11 @@ mod step_tests {
             anchor_ordinal("1023-9-15", &[]).unwrap()
         );
         assert_eq!(numeric_ordinal(1023, None, None), 1023 * 10_000);
+        // 标签锚落在它的纪元与日期上
+        let e = ["创世".to_string(), "灵历".to_string()];
         assert_eq!(
-            ordinal_parts(
-                anchor_ordinal("灵历3217-9-15", &["创世".to_string(), "灵历".to_string()]).unwrap()
-            ),
-            (1, 3217, 9, 15)
+            ComparableTime::anchor("灵历3217-9-15", &e),
+            Some(ComparableTime::from_ymd(1, 3217, 9, 15))
         );
     }
 

@@ -178,8 +178,8 @@ pub struct SceneTimeInfo {
 }
 
 impl SceneTimeInfo {
-    /// 解析场景的故事时间，优先级与编译的时间线检查（`compile.rs` 的 `ordinal_of`）
-    /// 完全一致：可比较的标签锚 > 数值锚 > 不可比较。
+    /// 解析场景的故事时间，优先级：可比较的标签锚 > 数值锚 > 不可比较。
+    /// 编译的时间线检查经 [`Self::of_scene`] 走的也是这一份。
     ///
     /// 解析不了的标签不会让场景凭空「无法定位」：作者同时填了数值年时就按数值年
     /// 比较（标签原文保留在 `anchor` 里供展示）；只有标签、没有数值才是「无法定位」。
@@ -198,18 +198,11 @@ impl SceneTimeInfo {
 
         if let Some(anchor) = trimmed(&def.anchor) {
             info.anchor = Some(anchor.clone());
-            if let Some(ord) = timeline::anchor_ordinal(&anchor, eras) {
-                let (era, y, m, d) = timeline::ordinal_parts(ord);
+            if let Some(t) = timeline::ComparableTime::anchor(&anchor, eras) {
                 info.kind = TimeKind::Label;
-                info.precision = if m == 0 {
-                    TimePrecisionInfo::Year
-                } else if d == 0 {
-                    TimePrecisionInfo::Month
-                } else {
-                    TimePrecisionInfo::Day
-                };
-                info.ordinal = Some(ord);
-                info.range = Some(TimeRange::from_parts(era, y, m as i64, d as i64));
+                info.precision = t.precision;
+                info.ordinal = Some(t.ordinal);
+                info.range = Some(t.range);
                 info.label = anchor;
                 return info;
             }
@@ -221,24 +214,14 @@ impl SceneTimeInfo {
         }
 
         if let Some(year) = def.year {
-            // 没有月就不看日（手改出的「0 月 15 日」按整年算）：精度、序数、范围、标签
-            // 都从收拢后的月日来，与编译检查同一处
+            // 没有月就不看日（手改出的「0 月 15 日」按整年算）：精度、序数、范围
+            // 由同一处从收拢后的月日直接算，标签也从收拢后的月日来
+            let t = timeline::ComparableTime::numeric(year, def.month, def.day);
             let (month, day) = timeline::normalize_ymd(def.month, def.day);
             info.kind = TimeKind::Numeric;
-            info.precision = if day.is_some() {
-                TimePrecisionInfo::Day
-            } else if month.is_some() {
-                TimePrecisionInfo::Month
-            } else {
-                TimePrecisionInfo::Year
-            };
-            info.ordinal = Some(timeline::numeric_ordinal(year, month, day));
-            info.range = Some(TimeRange::from_parts(
-                0,
-                year as i64,
-                month.unwrap_or(0) as i64,
-                day.unwrap_or(0) as i64,
-            ));
+            info.precision = t.precision;
+            info.ordinal = Some(t.ordinal);
+            info.range = Some(t.range);
             info.label = format_numeric(year, month, day);
 
             return info;
@@ -248,6 +231,24 @@ impl SceneTimeInfo {
             info.kind = TimeKind::GapOnly;
         }
         info
+    }
+
+    /// 编译的时间线检查用：从 IR 场景节点取故事时间，与 [`Self::resolve`] 是同一份
+    /// 解析。IR 的数值时间只在写了 `year` 时存在，标签锚与间隔原样带过来，所以两处
+    /// 不会一个按年月日算范围、一个按序数反推
+    pub fn of_scene(scene: &story_ir::SceneNode, eras: &[String]) -> Self {
+        let cal = scene.story_time.as_ref();
+
+        Self::resolve(
+            Some(&StoryTimeDef {
+                year: cal.map(|c| c.year),
+                month: cal.and_then(|c| c.month),
+                day: cal.and_then(|c| c.day),
+                anchor: scene.story_time_anchor.clone(),
+                gap: scene.story_time_gap.clone(),
+            }),
+            eras,
+        )
     }
 
     /// 有时间锚（含无法定位的模糊标注）

@@ -466,37 +466,18 @@ fn check_timeline_conflicts(
             .unwrap_or_else(|| "?".to_string())
     };
 
-    // 每个场景的可比序数：历法标签锚优先（可跨纪元），退回数值时间
-    fn ordinal_of(s: &story_ir::SceneNode, eras: &[String]) -> Option<i64> {
-        s.story_time_anchor
-            .as_deref()
-            .and_then(|a| crate::timeline::anchor_ordinal(a, eras))
-            .or_else(|| {
-                s.story_time
-                    .as_ref()
-                    .map(|cal| crate::timeline::numeric_ordinal(cal.year, cal.month, cal.day))
-            })
-    }
-
-    // 步进输入：与全书时间线（scene_index::reading_steps）同一套范围与精度
+    // 步进输入：与全书时间线（scene_index）走同一份解析（SceneTimeInfo::of_scene）——
+    // 可比较的标签锚优先，退回数值时间。精度与范围直接从年月日算；不要先算序数再
+    // 反推年月日：负年份、出界的月日一反推就走样，检查结论会和时间线视图对不上
     fn step_input_of<'a>(
         s: &'a story_ir::SceneNode,
         eras: &[String],
     ) -> crate::timeline::StepInput<'a> {
-        let parts = ordinal_of(s, eras).map(crate::timeline::ordinal_parts);
-        let range = parts.map(|(era, y, m, d)| {
-            crate::timeline::TimeRange::from_parts(era, y, m as i64, d as i64)
-        });
-        let precision = match parts {
-            Some((_, _, 0, _)) => crate::scene_index::TimePrecisionInfo::Year,
-            Some((_, _, _, 0)) => crate::scene_index::TimePrecisionInfo::Month,
-            Some(_) => crate::scene_index::TimePrecisionInfo::Day,
-            None => crate::scene_index::TimePrecisionInfo::None,
-        };
+        let info = crate::scene_index::SceneTimeInfo::of_scene(s, eras);
         crate::timeline::StepInput {
             id: s.id.as_str(),
-            range,
-            precision,
+            range: info.range,
+            precision: info.precision,
             flashback: crate::timeline::is_flashback_scene(
                 s.title.as_deref(),
                 s.function.as_deref(),
