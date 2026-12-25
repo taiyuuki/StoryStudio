@@ -10,6 +10,7 @@ import { gapLabel, sameTimePhrase, useTimelineStore } from '@/stores/timeline'
 import { useDiagIgnore } from '@/composables/useDiagIgnore'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { centeredScrollTop, centeringDelta } from '@/utils/timelineScroll'
 
 // 故事时间线 — 覆盖中央栏的独立视图
 //
@@ -71,6 +72,10 @@ watch(() => ui.timelineOpen, open => {
     if (open) restoreScroll()
 })
 
+// .tl-list 的 padding-top：虚拟列表的 wrapperProps 不含包装层内边距，行的内容
+// 坐标 = 这里 + 之前各行高度之和；改 .tl-list 样式的 padding-top 要同步改这里
+const LIST_PADDING_TOP = 14
+
 /** 滚到某个场景（最早 / 最晚 / 定位当前场景）。场景被当前筛选藏起来时
  *  说明原因——静默不动会被当成按钮坏了 */
 function locateScene(id: string): void {
@@ -80,15 +85,60 @@ function locateScene(id: string): void {
 
         return
     }
-    scrollTo(idx)
+    const el = containerProps.ref.value
+    if (!el) return
 
-    // scrollTo 只对齐到顶部；再把目标行推到视野中央
+    // 目标行多半还没渲染过，只有估算行高：先按估算把窗口摆到位，让目标行
+    // 进渲染窗口（设 scrollTop 会触发容器 scroll 事件，虚拟窗口随之下帧换行）；
+    // 居中偏差留到渲染后的校正里修，这里不求一次到位
+    const expandedId = timeline.selectedId
+    let rowTop = LIST_PADDING_TOP
+    for (let i = 0; i < idx; i++) rowTop += estimateHeight(rows.value[i], expandedId)
+    const scrollTop = centeredScrollTop(
+        rowTop,
+        estimateHeight(rows.value[idx], expandedId),
+        el.clientHeight,
+        el.scrollHeight - el.clientHeight,
+    )
+    el.scrollTop = scrollTop
+    timeline.rememberScroll(timeline.order, scrollTop)
+    correctAfterRender(id, scrollTop)
+}
+
+// 等 nextTick 后再连等两帧：滚动后虚拟窗口靠 scroll 事件换行（下一帧），之后
+// ResizeObserver 才把实测行高写回——两帧过去目标行已渲染且布局稳定，量测可信
+function onStableLayout(fn: () => void): void {
+
+    // 没有 rAF 的环境（node 单测、个别 WebView）做不了帧对齐，安静跳过
+    if (typeof requestAnimationFrame !== 'function') return
+    requestAnimationFrame(() => requestAnimationFrame(fn))
+}
+
+/** 渲染后的校正：按目标行的真实位置（getBoundingClientRect）算增量补一枪。
+ *  期间用户自己滚动了（和设定值差超过 1px）就放手，不跟用户抢；
+ *  目标行没渲染出来也安静跳过 */
+function correctAfterRender(id: string, intended: number): void {
     void nextTick(() => {
-        const el = containerProps.ref.value
-        if (!el) return
-        const h = measured.get(`card:${id}`) ?? 104
-        el.scrollTop += Math.max(0, (el.clientHeight - h) / 2)
-        timeline.rememberScroll(timeline.order, el.scrollTop)
+        onStableLayout(() => {
+            const el = containerProps.ref.value
+            if (!el) return
+            if (Math.abs(el.scrollTop - intended) > 1) return
+            const rowEl = [...el.querySelectorAll<HTMLElement>('[data-row-key]')]
+                .find(node => node.dataset.rowKey === `card:${id}`)
+            if (!rowEl) return
+            const rowRect = rowEl.getBoundingClientRect()
+            const boxRect = el.getBoundingClientRect()
+            const delta = centeringDelta(
+                rowRect.top - boxRect.top,
+                rowRect.height,
+                el.clientHeight,
+                el.scrollTop,
+                el.scrollHeight - el.clientHeight,
+            )
+            if (delta === 0) return
+            el.scrollTop += delta
+            timeline.rememberScroll(timeline.order, el.scrollTop)
+        })
     })
 }
 
