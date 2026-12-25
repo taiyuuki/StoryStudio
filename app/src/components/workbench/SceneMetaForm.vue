@@ -7,9 +7,10 @@ import { storyTimeSubmit } from '@/utils/sceneMetaForm'
 
 // 场景设定表单 — 编辑器「场景设定」弹层与时间线卡片展开态共用
 //
-// 非时间字段走 updateScene（空串转 null = 清空）；故事时间走
-// setSceneStoryTime（后端同一条解析校验，前端不解析历法文本）。
-// 任何一步失败都不关表单：store 已提示，作者就地改，改动不会悄悄丢。
+// 保存走 store.saveSceneMeta：属性（空串转 null = 清空）与故事时间（后端同一条
+// 解析校验，前端不解析历法文本）两步绑定同一个会话，两步之间项目切换就绝不用
+// 新项目的路径发第二步。任何一步失败都不关表单：store 已提示，作者就地改，改动
+// 不会悄悄丢；stale = 项目已切换，表单随旧会话作废，不能再有任何动作。
 const props = defineProps<{
 
     /** 编辑目标（编辑器当前场景或时间线卡片里的场景） */
@@ -45,19 +46,15 @@ async function save() {
         return
     }
 
-    const fieldsSaved = await store.updateScene(id, {
+    // 两步放进同一次会话绑定（store 内部：属性回执到达后会话已变就绝不再发时间请求）
+    const outcome = await store.saveSceneMeta(id, {
         title:    form.title,
         pov:      form.pov || null,
         mood:     form.mood || null,
         function: form.fn || null,
         summary:  form.summary || null,
-    })
-    if (!fieldsSaved) return
-
-    if (submit.send) {
-        const timeSaved = await store.setSceneStoryTime(id, submit.anchor, submit.gap)
-        if (!timeSaved) return
-    }
+    }, submit.send ? { anchor: submit.anchor, gap: submit.gap } : null)
+    if (outcome !== 'saved') return // 失败已提示、表单留在原地；stale = 项目已切换，表单随旧会话作废
 
     // 已落盘：表单重新视作「没动过」，索引刷新带来归一化后的值（清了年，月日随之清空）时跟着回填
     markSaved()

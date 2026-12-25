@@ -34,6 +34,15 @@ import { useUndo } from '@/composables/useUndo'
 
 export type { SaveState } from './fragmentSaves'
 
+/** 场景写动作的三态：saved=已落盘并同步本地；failed=后端拒绝（已提示，本地不动）；
+ *  stale=回执到达时项目/会话已变（本地不动、不提示） */
+type SceneWriteOutcome = 'failed' | 'saved' | 'stale'
+
+/** 场景设定表单两步保存的结果：saved=属性与时间都落盘；fields-failed / time-failed
+ *  = 对应步骤被拒（已提示，表单留在原地）；stale=会话已变（第二步未发或未落地，
+ *  表单随旧会话作废，不再有任何动作） */
+export type SceneMetaSaveOutcome = 'fields-failed' | 'saved' | 'stale' | 'time-failed'
+
 /** 内置观察者的展示名（实体观察者走 entityName 回落实体名） */
 const BUILTIN_OBSERVERS: Record<string, string> = {
     reader:     '读者',
@@ -322,42 +331,103 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
+    // ── 场景写动作（跨 await 必须绑定发起时的项目与会话）────
+    // 与 runCompile / refreshIgnored 同一惯例：请求用 rootAtCall 发出，回执按
+    // 会话纪元裁决。两本书的场景 ID 常常相同（sc_01），只按路径比较拦不住
+    // 「切书」与「同路径关闭重开」，迟到回执不得写进新会话的本地状态。
+
+    /** 场景写动作统一的会话绑定：成功回执切了项目（root 变）就整单作废；
+     *  同路径重开（session 变、root 相同）时这次写入发生在新会话的文件监听起来
+     *  之前、收不到事件，补 routeFsBatch 让本地收敛到磁盘；失败回执在会话已变时
+     *  静默（旧会话的错误与当前项目无关），否则照旧提示 */
+    async function writeScene<T>(
+        sceneId: string,
+        call: (root: string) => Promise<T>,
+        toPatch: (result: T) => ScenePatch,
+    ): Promise<SceneWriteOutcome> {
+        if (!root.value) return 'failed'
+        const rootAtCall = root.value
+        const sessionAtCall = session
+        try {
+            const result = await call(rootAtCall)
+            if (root.value !== rootAtCall) return 'stale'
+            if (session !== sessionAtCall) {
+                routeFsBatch(new Set(['structure.toml']))
+
+                return 'saved'
+            }
+            patchSceneLocal(sceneId, toPatch(result))
+            indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
+            scheduleCompile()
+
+            return 'saved'
+        }
+        catch(err) {
+            if (root.value !== rootAtCall || session !== sessionAtCall) return 'stale'
+            ElMessage.error((err as Error).message)
+
+            return 'failed'
+        }
+    }
+
     /** 更新场景属性。成功返回 true；失败已提示、本地不动，返回 false
      *  （场景设定表单据此留在原地，不让先填好的改动随表单关闭而丢掉） */
     async function updateScene(sceneId: string, patch: ScenePatch): Promise<boolean> {
-        if (!root.value) return false
-        try {
-            await api.updateScene(root.value, sceneId, patch)
-            patchSceneLocal(sceneId, patch)
-            indexVersion.value++   // 自身落盘不经文件监听，时间线索据此感知
-            scheduleCompile()
+        const outcome = await writeScene(sceneId, r => api.updateScene(r, sceneId, patch), () => patch)
 
-            return true
-        }
-        catch(err) {
-            ElMessage.error((err as Error).message)
-
-            return false
-        }
+        return outcome === 'saved'
     }
 
     /** 设置场景故事时间（走后端同一条解析校验）。成功后本地同步返回值
      *  （null = 清除）并重编译；失败已提示且不改本地，返回 false 供表单留在原地 */
     async function setSceneStoryTime(sceneId: string, anchor?: string | null, gap?: string | null): Promise<boolean> {
-        if (!root.value) return false
-        try {
-            const storyTime = await api.setSceneStoryTime(root.value, sceneId, anchor, gap)
-            patchSceneLocal(sceneId, { storyTime })
-            indexVersion.value++   // 时间写进 structure.toml（不经文件监听），时间线索引随之过期
-            scheduleCompile()
+        const outcome = await writeScene(
+            sceneId,
+            r => api.setSceneStoryTime(r, sceneId, anchor, gap),
+            storyTime => ({ storyTime }),
+        )
 
-            return true
-        }
-        catch(err) {
-            ElMessage.error((err as Error).message)
+        return outcome === 'saved'
+    }
 
-            return false
+    /** 场景设定表单的两步保存：属性与故事时间放在同一个会话绑定下，属性回执到达
+     *  后会话已变（切书 / 关闭 / 同路径重开）就绝不再发时间请求——第二步若照旧读
+     *  root.value，会把旧项目的故事时间真的写进新项目的文件。失败提示由 writeScene 给 */
+    async function saveSceneMeta(
+        sceneId: string,
+        fields: ScenePatch,
+        time: { anchor: string; gap: string } | null,
+    ): Promise<SceneMetaSaveOutcome> {
+        const rootAtCall = root.value
+        const sessionAtCall = session
+        const live = () => root.value === rootAtCall && session === sessionAtCall
+        const warnAbandoned = () => ElMessage.warning('项目已切换：场景属性已保存到原项目，故事时间未保存')
+
+        // 第一步：场景属性
+        const fieldsOutcome = await writeScene(sceneId, r => api.updateScene(r, sceneId, fields), () => fields)
+        if (!live()) {
+            warnAbandoned()
+
+            return 'stale'
         }
+        if (fieldsOutcome !== 'saved') return 'fields-failed'
+
+        // 第二步：故事时间（time 为 null = 没有可提交的时间，不发请求）
+        if (time) {
+            const timeOutcome = await writeScene(
+                sceneId,
+                r => api.setSceneStoryTime(r, sceneId, time.anchor, time.gap),
+                storyTime => ({ storyTime }),
+            )
+            if (!live()) {
+                warnAbandoned()
+
+                return 'stale'
+            }
+            if (timeOutcome !== 'saved') return 'time-failed'
+        }
+
+        return 'saved'
     }
 
     /** 保存失败后的手动重试（FragmentBlock 的错误指示可点击）；必须传编辑器当前文本，fragment.text 可能已过时 */
@@ -434,7 +504,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const anchors = await api.setFragmentAnchor(root.value, fragmentId, entityId, role)
             const f = scene.value?.fragments.find(x => x.id === fragmentId)
             if (f) f.anchors = anchors
-            indexVersion.value++   // 自身落盘不经文件监听，时间线索据此感知
+            indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
             scheduleCompile()
         }
         catch(err) {
@@ -453,7 +523,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const anchors = await api.removeFragmentAnchor(rootPath, fragmentId, entityId)
             const f = scene.value?.fragments.find(x => x.id === fragmentId)
             if (f) f.anchors = anchors
-            indexVersion.value++   // 自身落盘不经文件监听，时间线索据此感知
+            indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
             scheduleCompile()
             if (role) {
                 offerUndo(`出场锚点（${entityName.value(entityId)}）`, async() => {
@@ -479,7 +549,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
             // 台账（anchoring.toml）可能新增待处置指代，右栏待审面板的角标跟新
             void refresh()
-            indexVersion.value++   // 锚点落盘改变出场 / 提及名单，时间线随之过期
+            indexVersion.value++ // 锚点落盘改变出场 / 提及名单，时间线随之过期
             scheduleCompile()
             const pending = r.unresolved.length
                 ? `；${r.unresolved.length} 条待处置指代已列入「锚定待审」面板`
@@ -999,6 +1069,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             if (root.value === project) deletedFragments.value = fresh
         }
         catch {
+
             // 找回列表不可得不打扰写作；入口打开时会再查一次
         }
     }
@@ -1473,7 +1544,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
         catch(err) {
             if (root.value !== rootAtCall || session !== sessionAtCall || request !== ignoredListSeq) return
-            ignoredListError.value = (err as Error).message   // 面板据此显示错误；旧列表仅留作兜底数据
+            ignoredListError.value = (err as Error).message // 面板据此显示错误；旧列表仅留作兜底数据
         }
     }
 
@@ -1513,8 +1584,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
                 severity:  d.severity,
                 reason:    trimmed,
             })
-            if (root.value !== rootAtCall || session !== sessionAtCall) return false   // 切了项目：不改也不提示
-            ignoredListSeq++                          // 写入即最新：作废在途的旧重读回执
+            if (root.value !== rootAtCall || session !== sessionAtCall) return false // 切了项目：不改也不提示
+            ignoredListSeq++ // 写入即最新：作废在途的旧重读回执
             ignoredDiagnostics.value = list.entries
             ignoredListError.value = ''
             ElMessage.success('已忽略该问题；原因可在下方例外表查看')
@@ -1542,7 +1613,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
             const list = await api.restoreIgnoredDiagnostic(rootAtCall, id)
             if (root.value !== rootAtCall || session !== sessionAtCall) return false
-            ignoredListSeq++                          // 写入即最新：作废在途的旧重读回执
+            ignoredListSeq++ // 写入即最新：作废在途的旧重读回执
             ignoredDiagnostics.value = list.entries
             ignoredListError.value = ''
             ElMessage.success('已恢复该问题的报告')
@@ -1650,6 +1721,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         cancelNavigation,
         updateScene,
         setSceneStoryTime,
+        saveSceneMeta,
         saveFragment,
         resolveConflict,
         openConflict,
