@@ -486,11 +486,13 @@ export interface SceneTimeInfoDto {
     kind:      'fuzzy' | 'gapOnly' | 'label' | 'numeric' | 'unset'
     precision: TimePrecision
 
-    /** 可比较序数；null = 未设置或无法可靠比较。只许做整数比较 */
+    /** 可比较序数；null = 未设置或无法可靠比较。只管排序与分组，只许做整数比较 */
     ordinal: number | null
 
-    /** 近似天数（与 ordinal 同起同落），只用于间隔量级 */
-    days:  number | null
+    /** 这个时间覆盖的范围（绝对日序号的闭区间），与 ordinal 同起同落。到日的时间
+     *  start === end；只到月的覆盖整月，只到年的覆盖整年。先后关系与间隔都按它比，
+     *  前端只做整数比较，不算历法 */
+    range: TimeRangeDto | null
 
     /** 展示标签（数值锚格式化，标签锚用作者原文，未设置为 ""） */
     label: string
@@ -528,41 +530,67 @@ export interface TimelineSceneDto {
     referenced: string[]
 }
 
+/** 时间覆盖的范围：绝对日序号的闭区间。到日的时间 start === end；
+ *  只到月的覆盖整月，只到年的覆盖整年 */
+export interface TimeRangeDto {
+    start: number
+    end:   number
+}
+
 export interface GroupTimeDto {
     ordinal:   number
-    days:      number
+    range:     TimeRangeDto
     label:     string
     precision: TimePrecision
 }
 
 export interface StoryGroupDto {
 
-    /** dated 同一时间成组；unplaced 有标注但无法定位；unset 未设置 */
+    /** dated 有可比较时间（同一时间 / 同月 / 同年成组）；unplaced 有标注但无法定位；
+     *  unset 未设置 */
     kind: 'dated' | 'unplaced' | 'unset'
     time: GroupTimeDto | null
 
     /** 组内场景的 readingIndex（阅读序稳定排列） */
     scenes: number[]
 
-    /** 与上一个有时间组的近似间隔；只对非首个 dated 组有值 */
+    /** 与上一个有时间组之间至少相隔的天数。两组时间范围重叠时（「2025 年」之后是
+     *  它年内的一天）先后未定，为 null；只对非首个 dated 组有值 */
     gapDays: number | null
+
+    /** gapDays 是不是精确值：两组都到日才是；否则只能说「至少」 */
+    gapExact: boolean
 }
 
-export type TimelineStepKind = 'backward' | 'first' | 'forward' | 'same' | 'unknown'
+export type TimelineStepKind
+    = | 'backward'
+        | 'first'
+        | 'forward'
+        | 'same'
+        | 'undetermined'
+        | 'unknown'
 
 /** 阅读序时间步：相对「阅读序在先的最近一个可比场景」 */
 export interface TimeStepDto {
     kind: TimelineStepKind
     prev: string | null
 
-    /** 与参照的近似间隔（负数 = 回退） */
-    approxDays: number | null
+    /** 与参照相隔的天数（负数 = 回退）；first / unknown / undetermined 为 null，same 为 0。
+     *  forward / backward 是可以确定的最少天数 */
+    days: number | null
 
-    /** |approxDays| >= largeJumpDays */
+    /** days 是不是精确值：两端都到日才是；否则只能说「至少」 */
+    exact: boolean
+
+    /** 可以确定的间隔 >= largeJumpDays */
     large: boolean
 
     /** 时间回退落在倒叙 / 插叙场景（叙事结构提示，不是问题） */
     narrative: boolean
+
+    /** same / undetermined 时两者的共同精度：year → 同年，month → 同月，day → 同一时间；
+     *  其余为 null */
+    precision: TimePrecision | null
 }
 
 /** timeline_overview 返回的整份时间线索引 */

@@ -31,7 +31,16 @@ vi.mock('./ui', async() => {
 })
 
 import { useUiStore } from './ui'
-import { formatSpan, restrictStoryGroups, timelineStep, useTimelineStore } from './timeline'
+import {
+    formatSpan,
+    formatSpanLower,
+    gapLabel,
+    restrictStoryGroups,
+    sameTimePhrase,
+    sharedTimeLabel,
+    timelineStep,
+    useTimelineStore,
+} from './timeline'
 import { useWorkspaceStore } from './workspace'
 import type { CompileDto, DiagDto, SceneTimeInfoDto, TimelineOverviewDto, TimelineSceneDto } from '@/api/backend'
 
@@ -42,7 +51,7 @@ function time(over: Partial<SceneTimeInfoDto> = {}): SceneTimeInfoDto {
         kind:      'unset',
         precision: 'none',
         ordinal:   null,
-        days:      null,
+        range:     null,
         label:     '',
         year:      null,
         month:     null,
@@ -102,7 +111,7 @@ const sample: TimelineOverviewDto = {
             mentioned:     ['c_ghost'],
             firstFragment: 'f_01',
             fragmentCount: 1,
-            time:          time({ kind: 'numeric', precision: 'month', ordinal: 10230300, days: 368370, label: '1023 年 3 月', year: 1023, month: 3 }),
+            time:          time({ kind: 'numeric', precision: 'month', ordinal: 10230300, range: { start: -345826, end: -345796 }, label: '1023 年 3 月', year: 1023, month: 3 }),
         }),
         scene({
             id:            'sc_02',
@@ -113,7 +122,7 @@ const sample: TimelineOverviewDto = {
             appears:       ['c_shen'],
             firstFragment: 'f_02',
             fragmentCount: 1,
-            time:          time({ kind: 'numeric', precision: 'month', ordinal: 10230300, days: 368370, label: '1023 年 3 月', year: 1023, month: 3 }),
+            time:          time({ kind: 'numeric', precision: 'month', ordinal: 10230300, range: { start: -345826, end: -345796 }, label: '1023 年 3 月', year: 1023, month: 3 }),
         }),
         scene({
             id:           'sc_03',
@@ -122,7 +131,7 @@ const sample: TimelineOverviewDto = {
             title:        '回忆：十年前',
             flashback:    true,
             function:     '倒叙',
-            time:         time({ kind: 'numeric', precision: 'year', ordinal: 10130000, days: 364680, label: '1013 年', year: 1013 }),
+            time:         time({ kind: 'numeric', precision: 'year', ordinal: 10130000, range: { start: -349537, end: -349173 }, label: '1013 年', year: 1013 }),
         }),
         scene({
             id:           'sc_04',
@@ -130,7 +139,7 @@ const sample: TimelineOverviewDto = {
             chapterId:    'ch_02',
             chapterNo:    2,
             title:        '密信',
-            time:         time({ kind: 'numeric', precision: 'month', ordinal: 10230400, days: 368400, label: '1023 年 4 月', year: 1023, month: 4 }),
+            time:         time({ kind: 'numeric', precision: 'month', ordinal: 10230400, range: { start: -345795, end: -345766 }, label: '1023 年 4 月', year: 1023, month: 4 }),
         }),
         scene({
             id:           'sc_05',
@@ -139,7 +148,7 @@ const sample: TimelineOverviewDto = {
             chapterNo:    2,
             sceneNo:      2,
             title:        '旧宅',
-            time:         time({ kind: 'numeric', precision: 'year', ordinal: 10220000, days: 367920, label: '1022 年', year: 1022 }),
+            time:         time({ kind: 'numeric', precision: 'year', ordinal: 10220000, range: { start: -346250, end: -345886 }, label: '1022 年', year: 1022 }),
         }),
         scene({
             id:           'sc_06',
@@ -156,7 +165,7 @@ const sample: TimelineOverviewDto = {
             chapterNo:    3,
             sceneNo:      2,
             title:        '抵京',
-            time:         time({ kind: 'numeric', precision: 'day', ordinal: 10230501, days: 368431, label: '1023 年 5 月 1 日', year: 1023, month: 5, day: 1 }),
+            time:         time({ kind: 'numeric', precision: 'day', ordinal: 10230501, range: { start: -345765, end: -345765 }, label: '1023 年 5 月 1 日', year: 1023, month: 5, day: 1 }),
         }),
         scene({
             id:           'sc_08',
@@ -169,15 +178,26 @@ const sample: TimelineOverviewDto = {
         }),
     ],
     story: [
-        { kind: 'dated', time: { ordinal: 10130000, days: 364680, label: '1013 年', precision: 'year' }, scenes: [2], gapDays: null },
-        { kind: 'dated', time: { ordinal: 10220000, days: 367920, label: '1022 年', precision: 'year' }, scenes: [4], gapDays: 3240 },
-        { kind: 'dated', time: { ordinal: 10230300, days: 368370, label: '1023 年 3 月', precision: 'month' }, scenes: [0, 1], gapDays: 450 },
-        { kind: 'dated', time: { ordinal: 10230400, days: 368400, label: '1023 年 4 月', precision: 'month' }, scenes: [3], gapDays: 30 },
-        { kind: 'dated', time: { ordinal: 10230501, days: 368431, label: '1023 年 5 月 1 日', precision: 'day' }, scenes: [6], gapDays: 31 },
-        { kind: 'unplaced', time: null, scenes: [7], gapDays: null },
-        { kind: 'unset', time: null, scenes: [5], gapDays: null },
+        { kind: 'dated', time: { ordinal: 10130000, range: { start: -349537, end: -349173 }, label: '1013 年', precision: 'year' }, scenes: [2], gapDays: null, gapExact: false },
+        { kind: 'dated', time: { ordinal: 10220000, range: { start: -346250, end: -345886 }, label: '1022 年', precision: 'year' }, scenes: [4], gapDays: 2923, gapExact: false },
+        { kind: 'dated', time: { ordinal: 10230300, range: { start: -345826, end: -345796 }, label: '1023 年 3 月', precision: 'month' }, scenes: [0, 1], gapDays: 60, gapExact: false },
+        { kind: 'dated', time: { ordinal: 10230400, range: { start: -345795, end: -345766 }, label: '1023 年 4 月', precision: 'month' }, scenes: [3], gapDays: 1, gapExact: false },
+        { kind: 'dated', time: { ordinal: 10230501, range: { start: -345765, end: -345765 }, label: '1023 年 5 月 1 日', precision: 'day' }, scenes: [6], gapDays: 1, gapExact: false },
+        { kind: 'unplaced', time: null, scenes: [7], gapDays: null, gapExact: false },
+        { kind: 'unset', time: null, scenes: [5], gapDays: null, gapExact: false },
     ],
-    reading: [],
+
+    // 与 Rust 输出逐字段一致（overview.sample.json 的 reading）
+    reading: [
+        { kind: 'first', prev: null, days: null, exact: false, large: false, narrative: false, precision: null },
+        { kind: 'same', prev: 'sc_01', days: 0, exact: false, large: false, narrative: false, precision: 'month' },
+        { kind: 'backward', prev: 'sc_02', days: -3347, exact: false, large: true, narrative: true, precision: null },
+        { kind: 'forward', prev: 'sc_03', days: 3378, exact: false, large: true, narrative: false, precision: null },
+        { kind: 'backward', prev: 'sc_04', days: -91, exact: false, large: false, narrative: false, precision: null },
+        { kind: 'unknown', prev: 'sc_05', days: null, exact: false, large: false, narrative: false, precision: null },
+        { kind: 'forward', prev: 'sc_05', days: 121, exact: false, large: false, narrative: false, precision: null },
+        { kind: 'unknown', prev: 'sc_07', days: null, exact: false, large: false, narrative: false, precision: null },
+    ],
     stats:   {
         total:    8,
         dated:    6,
@@ -213,7 +233,7 @@ const filterBook: TimelineOverviewDto = {
             pov:       'c_lin',
             appears:   ['c_lin', 'l_jiang'],
             mentioned: ['c_ghost'],
-            time:      time({ kind: 'numeric', precision: 'month', ordinal: 10230300, days: 368370, label: '1023 年 3 月', year: 1023, month: 3 }),
+            time:      time({ kind: 'numeric', precision: 'month', ordinal: 10230300, range: { start: -345826, end: -345796 }, label: '1023 年 3 月', year: 1023, month: 3 }),
         }),
         scene({
             id:           'sc_b',
@@ -222,7 +242,7 @@ const filterBook: TimelineOverviewDto = {
             pov:          'c_shen',
             appears:      ['c_shen'],
             referenced:   ['c_lin'],
-            time:         time({ kind: 'numeric', precision: 'month', ordinal: 10230300, days: 368370, label: '1023 年 3 月', year: 1023, month: 3 }),
+            time:         time({ kind: 'numeric', precision: 'month', ordinal: 10230300, range: { start: -345826, end: -345796 }, label: '1023 年 3 月', year: 1023, month: 3 }),
         }),
         scene({
             id:           'sc_c',
@@ -247,19 +267,61 @@ const filterBook: TimelineOverviewDto = {
             chapterNo:    2,
             sceneNo:      3,
             title:        '回忆',
-            time:         time({ kind: 'numeric', precision: 'year', ordinal: 10130000, days: 364680, label: '1013 年', year: 1013 }),
+            time:         time({ kind: 'numeric', precision: 'year', ordinal: 10130000, range: { start: -349537, end: -349173 }, label: '1013 年', year: 1013 }),
         }),
     ],
     story: [
-        { kind: 'dated', time: { ordinal: 10130000, days: 364680, label: '1013 年', precision: 'year' }, scenes: [4], gapDays: null },
-        { kind: 'dated', time: { ordinal: 10230300, days: 368370, label: '1023 年 3 月', precision: 'month' }, scenes: [0, 1], gapDays: 3690 },
-        { kind: 'unplaced', time: null, scenes: [2], gapDays: null },
-        { kind: 'unset', time: null, scenes: [3], gapDays: null },
+        { kind: 'dated', time: { ordinal: 10130000, range: { start: -349537, end: -349173 }, label: '1013 年', precision: 'year' }, scenes: [4], gapDays: null, gapExact: false },
+        { kind: 'dated', time: { ordinal: 10230300, range: { start: -345826, end: -345796 }, label: '1023 年 3 月', precision: 'month' }, scenes: [0, 1], gapDays: 3347, gapExact: false },
+        { kind: 'unplaced', time: null, scenes: [2], gapDays: null, gapExact: false },
+        { kind: 'unset', time: null, scenes: [3], gapDays: null, gapExact: false },
     ],
     reading:       [],
     stats:         { total: 5, dated: 3, unplaced: 1, unset: 1, earliest: null, latest: null },
     largeJumpDays: 360,
     warnings:      [],
+}
+
+/** 只到年的「2025 年」、只到日的「2025 年 3 月 15 日」「2025 年 1 月 31 日」与「2025 年 2 月 1 日」：
+ *  范围是绝对日序号（1970-01-01 为第 0 天） */
+const rangeBook: TimelineOverviewDto = {
+    ...sample,
+    chapters: [{ id: 'ch_01', title: '一章', volumeOrder: 0 }],
+    scenes:   [
+        scene({
+            id:    'sc_year',
+            title: '那年',
+            time:  time({ kind: 'numeric', precision: 'year', ordinal: 20250000, range: { start: 20089, end: 20453 }, label: '2025 年', year: 2025 }),
+        }),
+        scene({
+            id:           'sc_mar15',
+            readingIndex: 1,
+            sceneNo:      2,
+            title:        '三月十五',
+            time:         time({ kind: 'numeric', precision: 'day', ordinal: 20250315, range: { start: 20162, end: 20162 }, label: '2025 年 3 月 15 日', year: 2025, month: 3, day: 15 }),
+        }),
+        scene({
+            id:           'sc_jan31',
+            readingIndex: 2,
+            sceneNo:      3,
+            title:        '正月末',
+            time:         time({ kind: 'numeric', precision: 'day', ordinal: 20250131, range: { start: 20119, end: 20119 }, label: '2025 年 1 月 31 日', year: 2025, month: 1, day: 31 }),
+        }),
+        scene({
+            id:           'sc_feb01',
+            readingIndex: 3,
+            sceneNo:      4,
+            title:        '二月初一',
+            time:         time({ kind: 'numeric', precision: 'day', ordinal: 20250201, range: { start: 20120, end: 20120 }, label: '2025 年 2 月 1 日', year: 2025, month: 2, day: 1 }),
+        }),
+    ],
+    story: [
+        { kind: 'dated', time: { ordinal: 20250000, range: { start: 20089, end: 20453 }, label: '2025 年', precision: 'year' }, scenes: [0], gapDays: null, gapExact: false },
+        { kind: 'dated', time: { ordinal: 20250131, range: { start: 20119, end: 20119 }, label: '2025 年 1 月 31 日', precision: 'day' }, scenes: [2], gapDays: null, gapExact: false },
+        { kind: 'dated', time: { ordinal: 20250201, range: { start: 20120, end: 20120 }, label: '2025 年 2 月 1 日', precision: 'day' }, scenes: [3], gapDays: 1, gapExact: true },
+        { kind: 'dated', time: { ordinal: 20250315, range: { start: 20162, end: 20162 }, label: '2025 年 3 月 15 日', precision: 'day' }, scenes: [1], gapDays: 42, gapExact: true },
+    ],
+    stats: { ...sample.stats, total: 4, dated: 4, unplaced: 0, unset: 0 },
 }
 
 function diag(over: Partial<DiagDto> = {}): DiagDto {
@@ -307,6 +369,7 @@ async function setup(overview: TimelineOverviewDto | null = sample) {
 beforeEach(() => {
     bridge.listen.mockReset()
     bridge.invoke.mockReset()
+    useUiStore().timelineOpen = false // ui 是跨用例共享的单例：上一条打开过视图不能漏过来
 })
 
 afterEach(() => {
@@ -418,20 +481,41 @@ describe('筛选', () => {
         expect(t.visibleIndices).toEqual([0, 1]) // sc_a、sc_b 都在第一章
     })
 
-    it('时间范围：设了范围时 ordinal 为空的不命中', async() => {
+    it('时间范围：可比的场景按覆盖的范围与窗口相交判断，无法比较的不命中', async() => {
         const { t } = await setup(filterBook)
 
-        t.timeFrom = 10200000
-        expect(t.visibleIndices).toEqual([0, 1])
+        // 端点取自时间下拉（1013 年 / 1023 年 3 月）；只到年 / 月的端点自己也是一个范围
+        t.timeFrom = 10130000
+        expect(t.visibleIndices).toEqual([0, 1, 4])
         t.timeFrom = null
 
-        t.timeTo = 10200000
+        t.timeTo = 10130000
         expect(t.visibleIndices).toEqual([4])
         t.timeTo = null
 
+        t.timeFrom = 10230300
+        t.timeTo = 10130000 // 「1023 年 3 月」之后且「1013 年」之前：没有这样的时间
+        expect(t.visibleIndices).toEqual([])
+        t.timeFrom = null
+        t.timeTo = null
+
+        // 端点不在下拉里（索引刷新后选项变了）：退回按序数比较
         t.timeFrom = 10000000
         t.timeTo = 10999999
         expect(t.visibleIndices).toEqual([0, 1, 4]) // 模糊 / 只标间隔的场景被排除
+    })
+
+    it('时间范围：只到年的时间是一个范围，不能只拿它的起点去比', async() => {
+        const { t } = await setup(rangeBook)
+
+        // 「2025 年」覆盖 2025-03-15：窗口从「2025 年 3 月 15 日」起，它仍在窗口里
+        t.timeFrom = 20250315
+        expect(t.visibleIndices).toEqual([0, 1])
+
+        // 窗口到「2025 年 1 月 31 日」止：「2025 年 2 月 1 日」完全在窗口之外，不命中
+        t.timeFrom = null
+        t.timeTo = 20250131
+        expect(t.visibleIndices).toEqual([0, 2])
     })
 
     it('关键词：不区分大小写、匹配标题 / 摘要 / ID', async() => {
@@ -492,7 +576,11 @@ describe('故事顺序行', () => {
             'group', 'card', // 时间无法定位 → sc_08
             'group', 'card', // 未设置时间 → sc_06
         ])
-        expect(rows.filter(r => r.kind === 'group').map(r => r.gapDays)).toEqual([null, 3240, 450, 30, 31, null, null])
+
+        // 组间隔是「至少」相隔的天数：1023 年 3 月 → 1023 年 4 月只差一天（4 月 1 日 − 3 月 31 日）
+        const groups = rows.filter(r => r.kind === 'group')
+        expect(groups.map(r => r.gapDays)).toEqual([null, 2923, 60, 1, 1, null, null])
+        expect(groups.every(r => !r.gapExact)).toBe(true)
 
         // 同一时间组内两个场景
         const g2 = rows[4]
@@ -507,7 +595,7 @@ describe('故事顺序行', () => {
         const rows = t.rows
         const groups = rows.filter(r => r.kind === 'group')
         expect(groups.map(r => r.scenes.map(s => s.id))).toEqual([['sc_01', 'sc_02'], ['sc_04'], ['sc_07']])
-        expect(groups.map(r => r.gapDays)).toEqual([null, 30, 31])
+        expect(groups.map(r => r.gapDays)).toEqual([null, 1, 1])
     })
 
     it('裁剪到单一场景：只剩一个组且 gapDays 为空', async() => {
@@ -524,7 +612,19 @@ describe('故事顺序行', () => {
         const keep = new Set([0, 3, 6]) // 1023 年 3 月组只留 sc_01（下标 0）
         const kept = restrictStoryGroups(sample.story, keep)
         expect(kept.map(g => g.scenes)).toEqual([[0], [3], [6]])
-        expect(kept.map(g => g.gapDays)).toEqual([null, 30, 31])
+        expect(kept.map(g => g.gapDays)).toEqual([null, 1, 1])
+    })
+
+    it('与上一组范围重叠的组没有确定的间隔；都到日的组之间是精确值', () => {
+
+        // 「2025 年」之后是它年内的几天：间隔未定
+        const groups = rangeBook.story
+        expect(groups.slice(0, 2).map(g => g.gapDays)).toEqual([null, null])
+
+        // 裁剪掉挡在中间的年份组后，相邻的两个日子之间是精确的 1 天
+        const kept = restrictStoryGroups(groups, new Set([3, 2]))
+        expect(kept.map(g => g.gapDays)).toEqual([null, 1])
+        expect(kept[1].gapExact).toBe(true)
     })
 })
 
@@ -540,27 +640,46 @@ describe('阅读顺序行', () => {
         expect(cards.map(r => r.scene.id)).toEqual(['sc_01', 'sc_02', 'sc_03', 'sc_04', 'sc_05', 'sc_06', 'sc_07', 'sc_08'])
 
         const steps = cards.map(r => r.step)
+
+        // 逐字段等于 Rust classify_step 的输出（样例里的 reading）
+        expect(steps).toEqual(sample.reading)
         expect(steps.map(s => s?.kind)).toEqual(['first', 'same', 'backward', 'forward', 'backward', 'unknown', 'forward', 'unknown'])
-        expect(steps[1]).toMatchObject({ prev: 'sc_01', approxDays: 0 })
-        expect(steps[2]).toMatchObject({ prev: 'sc_02', approxDays: -3690, large: true, narrative: true })
-        expect(steps[3]).toMatchObject({ prev: 'sc_03', approxDays: 3720, large: true, narrative: false })
-        expect(steps[4]).toMatchObject({ prev: 'sc_04', approxDays: -480, large: true, narrative: false })
-        expect(steps[5]).toMatchObject({ prev: 'sc_05' })
-        expect(steps[6]).toMatchObject({ prev: 'sc_05', approxDays: 511, large: true })
-        expect(steps[7]).toMatchObject({ prev: 'sc_07' })
+
+        // 同一个「1023 年 3 月」只能说同月
+        expect(steps[1]).toMatchObject({ prev: 'sc_01', days: 0, precision: 'month', exact: false })
+
+        // 回到只到年的 1013 年：至少 3347 天，不是精确值
+        expect(steps[2]).toMatchObject({ prev: 'sc_02', days: -3347, exact: false, large: true, narrative: true })
+        expect(steps[4]).toMatchObject({ prev: 'sc_04', days: -91, exact: false, large: false, narrative: false })
+        expect(steps[6]).toMatchObject({ prev: 'sc_05', days: 121, exact: false, large: false })
+    })
+
+    it('验收用例：先后未定不是回退，相邻日期推进 1 天，同年不是同一时刻', async() => {
+        const { t } = await setup(rangeBook)
+        t.setOrder('reading')
+
+        const steps = t.rows.filter(r => r.kind === 'card').map(r => r.step)
+
+        // 2025 年 → 2025-03-15：范围重叠，先后未定（不是回退 74 天）；
+        // → 2025-01-31：确定回退 43 天；→ 2025-02-01：推进 1 天（不是 0 天）
+        expect(steps.map(s => s?.kind)).toEqual(['first', 'undetermined', 'backward', 'forward'])
+        expect(steps[1]).toMatchObject({ prev: 'sc_year', precision: 'year', days: null })
+        expect(steps[2]).toMatchObject({ prev: 'sc_mar15', days: -43, exact: true })
+        expect(steps[3]).toMatchObject({ prev: 'sc_jan31', days: 1, exact: true })
     })
 
     it('筛选掉中间场景后，步进在可见邻居之间重算', async() => {
 
-        // A(100) B(300) C(200, 倒叙) D(150)；B 没有关键词，筛掉后 C/D 直接与 A/C 比较
+        // A(第 10 天) B(第 30 天) C(第 20 天, 倒叙) D(第 15 天)；B 没有关键词，筛掉后 C/D 直接与 A/C 比较
+        const day = (n: number) => time({ kind: 'numeric', precision: 'day', ordinal: 20000000 + n, range: { start: n, end: n }, label: `第 ${n} 天` })
         const stepBook: TimelineOverviewDto = {
             ...sample,
             chapters: [{ id: 'ch_01', title: '一章', volumeOrder: 0 }],
             scenes:   [
-                scene({ id: 'sc_x1', summary: '主线', time: time({ kind: 'numeric', ordinal: 100, days: 10, label: '甲' }) }),
-                scene({ id: 'sc_x2', readingIndex: 1, sceneNo: 2, time: time({ kind: 'numeric', ordinal: 300, days: 30, label: '乙' }) }),
-                scene({ id: 'sc_x3', readingIndex: 2, sceneNo: 3, summary: '主线', flashback: true, time: time({ kind: 'numeric', ordinal: 200, days: 20, label: '丙' }) }),
-                scene({ id: 'sc_x4', readingIndex: 3, sceneNo: 4, summary: '主线', time: time({ kind: 'numeric', ordinal: 150, days: 15, label: '丁' }) }),
+                scene({ id: 'sc_x1', summary: '主线', time: day(10) }),
+                scene({ id: 'sc_x2', readingIndex: 1, sceneNo: 2, time: day(30) }),
+                scene({ id: 'sc_x3', readingIndex: 2, sceneNo: 3, summary: '主线', flashback: true, time: day(20) }),
+                scene({ id: 'sc_x4', readingIndex: 3, sceneNo: 4, summary: '主线', time: day(15) }),
             ],
             story: [],
             stats: { ...sample.stats, total: 4 },
@@ -572,37 +691,63 @@ describe('阅读顺序行', () => {
         let cards = t.rows.filter(r => r.kind === 'card')
         let steps = cards.map(r => r.step)
         expect(steps.map(s => s?.kind)).toEqual(['first', 'forward', 'backward', 'backward'])
-        expect(steps[2]).toMatchObject({ approxDays: -10, narrative: true })
-        expect(steps[3]).toMatchObject({ approxDays: -5, narrative: true })
+        expect(steps[2]).toMatchObject({ days: -10, exact: true, narrative: true })
+        expect(steps[3]).toMatchObject({ days: -5, exact: true, narrative: true })
 
         t.keyword = '主线' // 筛掉 sc_x2
         cards = t.rows.filter(r => r.kind === 'card')
         expect(cards.map(r => r.scene.id)).toEqual(['sc_x1', 'sc_x3', 'sc_x4'])
         steps = cards.map(r => r.step)
         expect(steps.map(s => s?.kind)).toEqual(['first', 'forward', 'backward'])
-        expect(steps[1]).toMatchObject({ prev: 'sc_x1', approxDays: 10, large: false })
-        expect(steps[2]).toMatchObject({ prev: 'sc_x3', approxDays: -5, narrative: true })
+        expect(steps[1]).toMatchObject({ prev: 'sc_x1', days: 10, exact: true, large: false })
+        expect(steps[2]).toMatchObject({ prev: 'sc_x3', days: -5, exact: true, narrative: true })
     })
 
     it('timelineStep 纯函数：未知时间不改变参照，回退落在倒叙场景是叙事提示', () => {
-        const a = { id: 'a', ordinal: 100, days: 10, flashback: false }
-        const u = { id: 'u', ordinal: null, days: null, flashback: false }
-        const b = { id: 'b', ordinal: 300, days: 30, flashback: false }
-        const c = { id: 'c', ordinal: 100, days: 10, flashback: false }
-        const d = { id: 'd', ordinal: 50, days: 5, flashback: true }
+        const day = (id: string, start: number, flashback = false) =>
+            ({ id, range: { start, end: start }, precision: 'day' as const, flashback })
+        const none = { id: 'u', range: null, precision: 'none' as const, flashback: false }
+        const a = day('a', 10)
+        const b = day('b', 30)
+        const d = day('d', 5, true)
 
         expect(timelineStep(null, a, 360)).toMatchObject({ kind: 'first' })
-        expect(timelineStep(a, u, 360)).toMatchObject({ kind: 'unknown', prev: 'a' })
-        expect(timelineStep(a, b, 360)).toMatchObject({ kind: 'forward', approxDays: 20, large: false })
-        expect(timelineStep(b, c, 360)).toMatchObject({ kind: 'backward', approxDays: -20, narrative: false })
-        expect(timelineStep(c, d, 360)).toMatchObject({ kind: 'backward', narrative: true })
-        expect(timelineStep(u, a, 360)).toMatchObject({ kind: 'unknown', prev: 'u' }) // 参照不可比：unknown 且不改变参照
-        expect(timelineStep(c, { ...c, ordinal: 100, days: 10 }, 360)).toMatchObject({ kind: 'same', approxDays: 0 })
+        expect(timelineStep(a, none, 360)).toMatchObject({ kind: 'unknown', prev: 'a' })
+        expect(timelineStep(a, b, 360)).toMatchObject({ kind: 'forward', days: 20, exact: true, large: false })
+        expect(timelineStep(b, a, 360)).toMatchObject({ kind: 'backward', days: -20, exact: true, narrative: false })
+        expect(timelineStep(a, d, 360)).toMatchObject({ kind: 'backward', narrative: true })
+        expect(timelineStep(none, a, 360)).toMatchObject({ kind: 'unknown', prev: 'u' }) // 参照不可比：unknown 且不改变参照
+        expect(timelineStep(a, day('a', 10), 360)).toMatchObject({ kind: 'same', days: 0, exact: true, precision: 'day' })
+    })
+
+    it('timelineStep 纯函数与 Rust 一致：只到年 / 月的时间按范围比较（验收用例四组）', () => {
+        const span = (id: string, start: number, end: number, precision: 'day' | 'month' | 'year') =>
+            ({ id, range: { start, end }, precision, flashback: false })
+
+        // 2025-01-01 = 20089、2025-01-31 = 20119、2025-02-01 = 20120、2025-12-31 = 20453、2026-01-01 = 20454
+        const y2025 = span('y2025', 20089, 20453, 'year')
+        const dec31 = span('dec31', 20453, 20453, 'day')
+        const jan31 = span('jan31', 20119, 20119, 'day')
+        const feb01 = span('feb01', 20120, 20120, 'day')
+        const ny = span('ny', 20454, 20454, 'day')
+
+        // 2025-12-31 → 2025 年：范围重叠，先后未定——不是「回退 391 天」
+        expect(timelineStep(dec31, y2025, 360)).toMatchObject({ kind: 'undetermined', precision: 'year', days: null })
+
+        // 2025-01-31 → 2025-02-01、2025-12-31 → 2026-01-01：各推进 1 天，不是 0 天
+        expect(timelineStep(jan31, feb01, 360)).toMatchObject({ kind: 'forward', days: 1, exact: true })
+        expect(timelineStep(dec31, ny, 360)).toMatchObject({ kind: 'forward', days: 1, exact: true })
+
+        // 2025 年 → 2025 年：同一年，但不是同一时刻
+        expect(timelineStep(y2025, { ...y2025, id: 'y2025b' }, 360)).toMatchObject({ kind: 'same', precision: 'year', exact: false, days: 0 })
+
+        // 确定推进但有一端只到年：间隔只能说下限（2026-01-01 − 2025-12-31 = 1 天）
+        expect(timelineStep(dec31, span('y2026', 20454, 20818, 'year'), 360)).toMatchObject({ kind: 'forward', days: 1, exact: false, large: false })
     })
 })
 
-describe('跨度文案（format_span 镜像）', () => {
-    it('天数 / 月 / 年的进位与四舍五入一致', () => {
+describe('跨度文案（timeline.rs 文案函数的镜像）', () => {
+    it('formatSpan：天数 / 月 / 年的进位与四舍五入一致', () => {
         expect(formatSpan(0)).toBe('0 天')
         expect(formatSpan(15)).toBe('15 天')
         expect(formatSpan(-15)).toBe('15 天')
@@ -615,6 +760,32 @@ describe('跨度文案（format_span 镜像）', () => {
         expect(formatSpan(539)).toBe('约 1 年')
         expect(formatSpan(540)).toBe('约 2 年')
         expect(formatSpan(3600)).toBe('约 10 年')
+    })
+
+    it('formatSpanLower：向下取整，「至少」必须成立', () => {
+        expect(formatSpanLower(0)).toBe('0 天')
+        expect(formatSpanLower(29)).toBe('29 天')
+        expect(formatSpanLower(59)).toBe('1 个月')
+        expect(formatSpanLower(364)).toBe('12 个月')
+        expect(formatSpanLower(365)).toBe('1 年')
+        expect(formatSpanLower(-3347)).toBe('9 年')
+        expect(formatSpanLower(730)).toBe('2 年')
+    })
+
+    it('gapLabel：精确值照实说，只能确定下限的说「至少」', () => {
+        expect(gapLabel(14, true)).toBe('14 天')
+        expect(gapLabel(-3347, false)).toBe('至少 9 年')
+        expect(gapLabel(60, false)).toBe('至少 2 个月')
+    })
+
+    it('共同精度：到日是同一时间，只到月 / 年说同月 / 同年', () => {
+        expect(sharedTimeLabel('day')).toBe('同一时间')
+        expect(sharedTimeLabel('month')).toBe('同月')
+        expect(sharedTimeLabel('year')).toBe('同年')
+        expect(sharedTimeLabel(null)).toBe('同一时间')
+        expect(sameTimePhrase('day')).toBe('同时发生')
+        expect(sameTimePhrase('month')).toBe('发生在同月')
+        expect(sameTimePhrase('year')).toBe('发生在同年')
     })
 })
 
@@ -829,9 +1000,9 @@ describe('性能冒烟（1000 场景）', () => {
                 sceneNo:      i % 10 + 1,
                 title:        `第${i}个场景`,
                 appears:      [entities[i % 20].id],
-                time:         time({ kind: 'numeric', precision: 'day', ordinal, days: 3600 + i, label: `${ordinal}`, year: ordinal }),
+                time:         time({ kind: 'numeric', precision: 'day', ordinal, range: { start: 3600 + i, end: 3600 + i }, label: `${ordinal}`, year: ordinal }),
             }))
-            story.push({ kind: 'dated', time: { ordinal, days: 3600 + i, label: `${ordinal}`, precision: 'day' }, scenes: [i], gapDays: i === 0 ? null : 7 })
+            story.push({ kind: 'dated', time: { ordinal, range: { start: 3600 + i, end: 3600 + i }, label: `${ordinal}`, precision: 'day' }, scenes: [i], gapDays: i === 0 ? null : 7, gapExact: true })
         }
 
         setActivePinia(createPinia())

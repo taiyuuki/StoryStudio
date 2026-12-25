@@ -29,7 +29,7 @@ use super::{format_brief, get_str, get_str_opt, no_args, object_schema, Page, Pr
 use crate::scene_index::{
     restrict_story_groups, GroupKind, TimeKind, TimeState, TimelineFilter, TimelineOverview,
 };
-use crate::timeline::{format_span, StepKind, TimeStep};
+use crate::timeline::{gap_label, same_time_phrase, shared_time_label, StepKind, TimeStep};
 
 // ============================================================================
 // get_story_recap
@@ -1831,11 +1831,22 @@ fn first_sentence(summary: &str) -> String {
 fn step_annotation(step: &TimeStep, in_story_order: bool) -> String {
     let prefix = if in_story_order { "阅读序" } else { "" };
     let prev = step.prev.as_deref().unwrap_or("?");
-    let span = step.approx_days.map(format_span).unwrap_or_default();
+    // 间隔：精确值照实说；只能确定下限时说「至少」（文案在 timeline::gap_label）
+    let span = step
+        .days
+        .map(|days| gap_label(days, step.exact))
+        .unwrap_or_default();
     let mut text = match step.kind {
         StepKind::Unknown => return String::new(),
         StepKind::First => "时间起点".to_string(),
-        StepKind::Same => format!("{prefix}与 {prev} 同一时间"),
+        // 同一时间 / 同月 / 同年看两者的共同精度；范围重叠但不知先后的说「先后未定」
+        StepKind::Same => {
+            format!("{prefix}与 {prev} {}", shared_time_label(step.precision))
+        }
+        StepKind::Undetermined => format!(
+            "{prefix}与 {prev} {}，先后未定",
+            shared_time_label(step.precision)
+        ),
         StepKind::Forward => format!("{prefix}较 {prev} 前进 {span}"),
         StepKind::Backward => format!("{prefix}较 {prev} 回退 {span}"),
     };
@@ -2016,18 +2027,24 @@ pub fn format_timeline_text(
                                 .map(|t| t.label.as_str())
                                 .unwrap_or_default();
                             out.push_str(&format!("[{label}]"));
-                            // 同一时间成组；跨页时组内只有一部分落在这一页，计数要分开说
+                            // 同一时间（只到月 / 年的组是同月 / 同年）成组；
+                            // 跨页时组内只有一部分落在这一页，计数要分开说
+                            let phrase = same_time_phrase(group.time.as_ref().map(|t| t.precision));
                             if in_page.len() == group.scenes.len() && group.scenes.len() > 1 {
-                                out.push_str(&format!("  {} 个场景同时发生", group.scenes.len()));
+                                out.push_str(&format!("  {} 个场景{}", group.scenes.len(), phrase));
                             } else if in_page.len() < group.scenes.len() {
                                 out.push_str(&format!(
-                                    "  共 {} 个场景同时发生（本页 {} 个）",
+                                    "  共 {} 个场景{}（本页 {} 个）",
                                     group.scenes.len(),
+                                    phrase,
                                     in_page.len()
                                 ));
                             }
                             if let Some(gap) = group.gap_days {
-                                out.push_str(&format!("  距上一时间点{}", format_span(gap)));
+                                out.push_str(&format!(
+                                    "  距上一时间点{}",
+                                    gap_label(gap, group.gap_exact)
+                                ));
                             }
                             out.push('\n');
                         }
@@ -3435,8 +3452,11 @@ fragments = []
         ] {
             assert!(out.contains(header), "缺少组头 {header}: {out}");
         }
-        assert!(out.contains("2 个场景同时发生"), "{out}");
-        assert!(out.contains("距上一时间点约 9 年"), "{out}");
+        // 「1023 年 3 月」只到月：只能说发生在同月，不是同时发生
+        assert!(out.contains("2 个场景发生在同月"), "{out}");
+        assert!(!out.contains("同时发生"), "{out}");
+        // 1013 年 → 1022 年：能确定的是 1022-01-01 − 1013-12-31（2923 天），只能说下限
+        assert!(out.contains("距上一时间点至少 8 年"), "{out}");
         // 故事顺序：1013 回忆 → 1022 旧宅 → 1023-3 渡口
         let pos = |id: &str| out.find(id).unwrap();
         assert!(
@@ -3472,13 +3492,17 @@ fragments = []
         }
         // 步进标注：起点 / 同一时间 / 倒叙回退（叙事提示）/ 前进，跨度复用 format_span
         assert!(out.contains("（时间起点）"), "{out}");
-        assert!(out.contains("（与 sc_01 同一时间）"), "{out}");
+        // 「1023 年 3 月」对「1023 年 3 月」：同月，不是同一时间
+        assert!(out.contains("（与 sc_01 同月）"), "{out}");
+        assert!(!out.contains("同一时间"), "{out}");
+        // 回到只到年的 1013 年：至少 3347 天，说下限
         assert!(
-            out.contains("（较 sc_02 回退 约 10 年，大跨度，叙事倒叙）"),
+            out.contains("（较 sc_02 回退 至少 9 年，大跨度，叙事倒叙）"),
             "{out}"
         );
-        assert!(out.contains("（较 sc_03 前进 约 10 年，大跨度）"), "{out}");
-        assert!(out.contains("（较 sc_04 回退 约 1 年，大跨度）"), "{out}");
+        assert!(out.contains("（较 sc_03 前进 至少 9 年，大跨度）"), "{out}");
+        // 退回 1022 年只隔 91 天（下限）：够不上大跨度
+        assert!(out.contains("（较 sc_04 回退 至少 3 个月）"), "{out}");
         // 场景行信息：POV 名、出场（人物）与地点（地点类锚点）分开、提及、
         // 摘要首句、倒叙与模糊标注
         assert!(
@@ -3571,15 +3595,15 @@ fragments = []
         assert!(out.contains("offset=8 已超出范围"), "{out}");
         assert!(!out.contains("显示 "), "{out}");
 
-        // 跨页时同一时间组的计数分开说：共 2 个、本页 1 个
+        // 跨页时同一组的计数分开说：共 2 个、本页 1 个
         let out = tool
             .execute(&serde_json::json!({"offset": 2, "limit": 1}))
             .unwrap();
-        assert!(out.contains("共 2 个场景同时发生（本页 1 个）"), "{out}");
+        assert!(out.contains("共 2 个场景发生在同月（本页 1 个）"), "{out}");
         let out = tool
             .execute(&serde_json::json!({"offset": 2, "limit": 2}))
             .unwrap();
-        assert!(out.contains("  2 个场景同时发生"), "{out}");
+        assert!(out.contains("  2 个场景发生在同月"), "{out}");
         assert!(!out.contains("本页"), "{out}");
     }
 

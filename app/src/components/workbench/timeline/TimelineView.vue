@@ -6,7 +6,7 @@ import TimelineCard from './TimelineCard.vue'
 import TimelineFilters from './TimelineFilters.vue'
 import TimelineStatsBar from './TimelineStatsBar.vue'
 import type { TimelineRow } from '@/stores/timeline'
-import { formatSpan, useTimelineStore } from '@/stores/timeline'
+import { gapLabel, sameTimePhrase, useTimelineStore } from '@/stores/timeline'
 import { useDiagIgnore } from '@/composables/useDiagIgnore'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -158,12 +158,14 @@ onBeforeUnmount(() => {
 // ── 键盘漫游：卡片间移动焦点 ────────────────────────────────
 function onListKeydown(e: KeyboardEvent): void {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return
+
     // 焦点在展开卡片的表单 / 控件里时，方向键与 Home / End 归它们自己（移动光标、改下拉）
     if ((e.target as HTMLElement).closest?.('.tl-card-body, input, textarea, select')) return
     const rootEl = containerProps.ref.value
     const cur = (e.target as HTMLElement).closest<HTMLElement>('[data-scene-id]')
     if (!rootEl || !cur) return
     if (e.key === 'Home' || e.key === 'End') {
+
         // 整条列表的首 / 末卡片：虚拟列表里它们多半还没渲染，先把窗口滚过去再聚焦
         e.preventDefault()
         const target = e.key === 'Home' ? firstCardRow() : lastCardRow()
@@ -207,6 +209,7 @@ const cardIds = computed(() =>
  *  虚拟列表只渲染视野附近的行——只认全书第一张的话，滚离顶部后列表里没有任何
  *  卡片能被 Tab 到，键盘用户进不来 */
 const tabStopId = computed<string | null>(() => {
+
     // 收窄写进同一个回调（Volar 不把类型收窄带进后续的嵌套函数）
     const rendered = list.value.flatMap(x => x.data.kind === 'card' ? [x.data.scene.id] : [])
 
@@ -235,10 +238,11 @@ function chapterTitleOf(chapterId: string): string {
     return timeline.chapters.find(c => c.id === chapterId)?.title ?? ''
 }
 
-function gapText(gapDays: number | null): string {
+/** 与上一时间组的间隔：只在相隔够久时显示；两组有一端只到月 / 年时是下限，说「至少」 */
+function gapText(gapDays: number | null, gapExact: boolean): string {
     if (gapDays == null || Math.abs(gapDays) < (timeline.overview?.largeJumpDays ?? 360)) return ''
 
-    return `距上一时间点 ${formatSpan(gapDays)}`
+    return `距上一时间点 ${gapLabel(gapDays, gapExact)}`
 }
 
 /** 展开卡片的纪元表（时间快捷编辑的历法提示） */
@@ -430,11 +434,11 @@ const eras = computed(() => timeline.overview?.eras ?? [])
                 <span
                   v-if="row.data.scenes.length > 1"
                   class="tl-group-sub"
-                >{{ row.data.scenes.length }} 个场景同时发生</span>
+                >{{ row.data.scenes.length }} 个场景{{ sameTimePhrase(row.data.group.time.precision) }}</span>
                 <span
-                  v-if="gapText(row.data.gapDays)"
+                  v-if="gapText(row.data.gapDays, row.data.gapExact)"
                   class="tl-group-gap"
-                >{{ gapText(row.data.gapDays) }}</span>
+                >{{ gapText(row.data.gapDays, row.data.gapExact) }}</span>
               </template>
               <template v-else-if="row.data.group.kind === 'unplaced'">
                 <span class="tl-group-time tl-group-lost">时间无法定位</span>

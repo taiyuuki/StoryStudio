@@ -40,7 +40,7 @@ function time(over: Partial<SceneTimeInfoDto> = {}): SceneTimeInfoDto {
         kind:      'unset',
         precision: 'none',
         ordinal:   null,
-        days:      null,
+        range:     null,
         label:     '',
         year:      null,
         month:     null,
@@ -75,7 +75,16 @@ function scene(over: Partial<TimelineSceneDto> = {}): TimelineSceneDto {
 }
 
 function step(over: Partial<TimeStepDto> = {}): TimeStepDto {
-    return { kind: 'forward', prev: 'sc_00', approxDays: 10, large: false, narrative: false, ...over }
+    return {
+        kind:      'forward',
+        prev:      'sc_00',
+        days:      10,
+        exact:     true,
+        large:     false,
+        narrative: false,
+        precision: null,
+        ...over,
+    }
 }
 
 function diag(over: Partial<DiagDto> = {}): DiagDto {
@@ -129,7 +138,7 @@ beforeEach(() => {
 })
 
 it('无数据字段一律隐藏，无标题显示「未命名场景」', async() => {
-    const out = await html({ scene: { time: time({ kind: 'numeric', precision: 'day', ordinal: 100, days: 10, label: '1023 年 1 月 1 日', year: 1023 }) } })
+    const out = await html({ scene: { time: time({ kind: 'numeric', precision: 'day', ordinal: 100, range: { start: 10, end: 10 }, label: '1023 年 1 月 1 日', year: 1023 }) } })
     expect(out).toContain('未命名场景')
     expect(out).not.toContain('POV')
     expect(out).not.toContain('出场')
@@ -178,27 +187,52 @@ it('正在编辑的场景有朱印标记与 aria-current', async() => {
 })
 
 it('每种时间步都有图标 + 文字线索，大跨度追加字样', async() => {
-    const first = await html({ step: step({ kind: 'first', prev: null, approxDays: null }) })
+    const first = await html({ step: step({ kind: 'first', prev: null, days: null }) })
     expect(first).toContain('时间起点')
 
-    const forward = await html({ step: step({ approxDays: 90 }) })
+    const forward = await html({ step: step({ days: 90 }) })
     expect(forward).toContain('时间推进 · 约 3 个月')
     expect(forward).not.toContain('大跨度')
 
     const narrative = await html({
-        step:  step({ kind: 'backward', approxDays: -3700, large: true, narrative: true }),
+        step:  step({ kind: 'backward', days: -3700, large: true, narrative: true }),
         scene: { flashback: true },
     })
     expect(narrative).toContain('时间回退 · 倒叙 / 插叙 · 大跨度')
 
-    const backward = await html({ step: step({ kind: 'backward', approxDays: -3700, large: true }) })
+    const backward = await html({ step: step({ kind: 'backward', days: -3700, large: true }) })
     expect(backward).toContain('时间回退 · 约 10 年 · 大跨度')
 
-    const same = await html({ step: step({ kind: 'same', approxDays: 0 }) })
+    const same = await html({ step: step({ kind: 'same', days: 0, precision: 'day' }) })
     expect(same).toContain('同一时间')
 
-    const unknown = await html({ step: step({ kind: 'unknown', prev: 'sc_00', approxDays: null }) })
+    const unknown = await html({ step: step({ kind: 'unknown', prev: 'sc_00', days: null }) })
     expect(unknown).toContain('时间未知')
+})
+
+it('只到月 / 年的时间不说同一时间，间隔只能确定下限的说「至少」，范围重叠说先后未定', async() => {
+
+    // 2025 年 → 2025 年：同一年，不是同一时刻
+    const sameYear = await html({ step: step({ kind: 'same', days: 0, exact: false, precision: 'year' }) })
+    expect(sameYear).toContain('同年')
+    expect(sameYear).not.toContain('同一时间')
+
+    const sameMonth = await html({ step: step({ kind: 'same', days: 0, exact: false, precision: 'month' }) })
+    expect(sameMonth).toContain('同月')
+
+    // 2025-12-31 → 2025 年：范围重叠，先后未定
+    const undetermined = await html({ step: step({ kind: 'undetermined', days: null, exact: false, precision: 'year' }) })
+    expect(undetermined).toContain('同年 · 先后未定')
+    expect(undetermined).not.toContain('时间回退')
+
+    // 1023 年 3 月 → 1013 年：确定回退，但只能说至少 9 年
+    const lower = await html({ step: step({ kind: 'backward', days: -3347, exact: false, large: true }) })
+    expect(lower).toContain('时间回退 · 至少 9 年 · 大跨度')
+    expect(lower).not.toContain('约 9 年')
+
+    // 两端都到日才是精确值
+    const exact = await html({ step: step({ days: 3347, exact: true }) })
+    expect(exact).toContain('时间推进 · 约 9 年')
 })
 
 it('问题 chip 带级别词与短标签；未知时间码显示 code 本身', async() => {
@@ -247,7 +281,7 @@ it('展开态显示完整摘要、名单分组、时间详情与关联问题标�
                 kind:      'numeric',
                 precision: 'month',
                 ordinal:   10230300,
-                days:      368370,
+                range:     { start: -345826, end: -345796 },
                 label:     '1023 年 3 月',
                 year:      1023,
                 month:     3,

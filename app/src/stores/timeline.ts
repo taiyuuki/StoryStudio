@@ -11,6 +11,8 @@ import { useWorkspaceStore } from './workspace'
 import type {
     DiagDto,
     StoryGroupDto,
+    TimePrecision,
+    TimeRangeDto,
     TimeStepDto,
     TimelineOverviewDto,
     TimelineSceneDto,
@@ -38,7 +40,7 @@ export interface TimelineFilterState {
 export type TimelineRow
     = | { kind: 'card'; key: string; scene: TimelineSceneDto; step: TimeStepDto | null }
         | { kind: 'chapter'; key: string; chapterId: string; no: number; title: string; volumeName: string | null }
-        | { kind: 'group'; key: string; group: StoryGroupDto; scenes: TimelineSceneDto[]; gapDays: number | null }
+        | { kind: 'group'; key: string; group: StoryGroupDto; scenes: TimelineSceneDto[]; gapDays: number | null; gapExact: boolean }
 
 /** 跨度文案 — timeline::format_span 的镜像（30 天进位月、360 天进位年，四舍五入） */
 export function formatSpan(days: number): string {
@@ -49,44 +51,101 @@ export function formatSpan(days: number): string {
     return `${abs} 天`
 }
 
+/** 跨度下限文案 — timeline::format_span_lower 的镜像：向下取整，「至少」必须成立
+ *  （59 天是「至少 1 个月」；满一年按 365 天算） */
+export function formatSpanLower(days: number): string {
+    const abs = Math.abs(days)
+    if (abs >= 365) return `${Math.floor(abs / 365)} 年`
+    if (abs >= 30) return `${Math.floor(abs / 30)} 个月`
+
+    return `${abs} 天`
+}
+
+/** 间隔怎么说 — timeline::gap_label 的镜像：精确值照实说，只能确定下限的说「至少」 */
+export function gapLabel(days: number, exact: boolean): string {
+    return exact ? formatSpan(days) : `至少 ${formatSpanLower(days)}`
+}
+
+/** 同一级上的两个时间 — timeline::shared_time_label 的镜像：到日是同一时间，
+ *  只到月 / 年只能说同月 / 同年 */
+export function sharedTimeLabel(precision: TimePrecision | null): string {
+    if (precision === 'year') return '同年'
+    if (precision === 'month') return '同月'
+
+    return '同一时间'
+}
+
+/** 同一组里的场景是什么关系 — timeline::same_time_phrase 的镜像 */
+export function sameTimePhrase(precision: TimePrecision): string {
+    if (precision === 'year') return '发生在同年'
+    if (precision === 'month') return '发生在同月'
+
+    return '同时发生'
+}
+
+/** 精度由细到粗（TimePrecisionInfo::coarser 的镜像）：取较粗的一端作共同精度 */
+const PRECISION_RANK: Record<TimePrecision, number> = { none: 0, day: 1, month: 2, year: 3 }
+
 /** 步进比较的输入形态（SceneEntry 的 time + flashback 子集） */
 export interface StepInputLike {
     id:        string
-    ordinal:   number | null
-    days:      number | null
+    range:     TimeRangeDto | null
+    precision: TimePrecision
     flashback: boolean
 }
 
-/** 阅读序时间步 — Rust classify_step 的镜像，只许用 ordinal / days / flashback / largeJumpDays。
- *  无 ordinal → unknown（且不改变参照）；首个可比 → first；ordinal 相等 → same；
- *  否则按 ordinal 比较得 forward / backward。 */
+/** 阅读序时间步 — Rust classify_step 的镜像，只许用核心层给出的范围（日序号）做整数比较。
+ *  没有范围 → unknown（且不改变参照）；首个可比 → first；范围完全重合 → same；
+ *  完全分开才是 forward / backward；其余重叠 → undetermined（先后未定）。 */
 export function timelineStep(prev: StepInputLike | null, cur: StepInputLike, largeJumpDays: number): TimeStepDto {
-    if (cur.ordinal == null || cur.days == null) {
-        return { kind: 'unknown', prev: prev?.id ?? null, approxDays: null, large: false, narrative: false }
-    }
-    if (!prev) {
-        return { kind: 'first', prev: null, approxDays: null, large: false, narrative: false }
-    }
-    if (prev.ordinal == null || prev.days == null) {
-        return { kind: 'unknown', prev: prev.id, approxDays: null, large: false, narrative: false }
-    }
-    const span = cur.days - prev.days
-    if (cur.ordinal === prev.ordinal) {
-        return { kind: 'same', prev: prev.id, approxDays: 0, large: false, narrative: false }
-    }
-    if (cur.ordinal < prev.ordinal) {
+    const rest = { days: null, exact: false, large: false, narrative: false, precision: null }
+    if (!cur.range) return { kind: 'unknown', prev: prev?.id ?? null, ...rest }
+    if (!prev) return { kind: 'first', prev: null, ...rest }
+    if (!prev.range) return { kind: 'unknown', prev: prev.id, ...rest }
 
-        // 回退落在倒叙 / 插叙场景上，或离开一段倒叙回到主线：都是叙事结构提示
+    const coarser = PRECISION_RANK[cur.precision] >= PRECISION_RANK[prev.precision] ? cur.precision : prev.precision
+    const sameSpan = cur.range.start === prev.range.start && cur.range.end === prev.range.end
+    if (sameSpan) {
         return {
-            kind:       'backward',
+            kind:       'same',
             prev:       prev.id,
-            approxDays: span,
-            large:      Math.abs(span) >= largeJumpDays,
-            narrative:  cur.flashback || prev.flashback,
+            days:       0,
+            exact:      cur.range.start === cur.range.end,
+            large:      false,
+            narrative:  false,
+            precision:  coarser,
         }
     }
 
-    return { kind: 'forward', prev: prev.id, approxDays: span, large: span >= largeJumpDays, narrative: false }
+    // 两端都到日，间隔才是精确值；有一端只到月 / 年，只能说「至少」
+    const exact = cur.range.start === cur.range.end && prev.range.start === prev.range.end
+    if (cur.range.end < prev.range.start) {
+        const gap = prev.range.start - cur.range.end
+
+        // 回退落在倒叙 / 插叙场景上，或离开一段倒叙回到主线：都是叙事结构提示
+        return {
+            kind:      'backward',
+            prev:      prev.id,
+            days:      -gap,
+            exact,
+            large:     gap >= largeJumpDays,
+            narrative: cur.flashback || prev.flashback,
+            precision: null,
+        }
+    }
+    if (cur.range.start > prev.range.end) {
+        const gap = cur.range.start - prev.range.end
+
+        return { kind: 'forward', prev: prev.id, days: gap, exact, large: gap >= largeJumpDays, narrative: false, precision: null }
+    }
+
+    return { kind: 'undetermined', prev: prev.id, ...rest, precision: coarser }
+}
+
+/** 时间范围筛选所选端点的范围（只到年 / 月的端点自己也是一个范围） */
+export interface TimeRangeBounds {
+    from: TimeRangeDto | null
+    to:   TimeRangeDto | null
 }
 
 /** 筛选语义 — TimelineFilter::matches 的镜像（timeFrom / timeTo 是前端独占范围） */
@@ -95,6 +154,7 @@ export function timelineFilterMatches(
     f: TimelineFilterState,
     chapterVolume: (chapterId: string) => number,
     withIssues: ReadonlySet<string>,
+    bounds?: TimeRangeBounds,
 ): boolean {
     if (f.volume != null && chapterVolume(scene.chapterId) !== f.volume) return false
     if (f.chapter != null && scene.chapterId !== f.chapter) return false
@@ -116,10 +176,18 @@ export function timelineFilterMatches(
     if (!stateOk) return false
     if (f.timeFrom != null || f.timeTo != null) {
 
-        // 设了范围时无法比较的场景不命中
-        if (scene.time.ordinal == null) return false
-        if (f.timeFrom != null && scene.time.ordinal < f.timeFrom) return false
-        if (f.timeTo != null && scene.time.ordinal > f.timeTo) return false
+        // 设了范围时无法比较的场景不命中。可比的场景按「覆盖的范围与筛选窗口相交」判断：
+        // 只到年 / 月的时间是一个范围，不能只拿它的起点去比（「2025 年」该落在
+        // 以「2025 年 3 月」开头的窗口里）
+        if (!scene.time.range) return false
+        if (bounds?.from) {
+            if (scene.time.range.end < bounds.from.start) return false
+        }
+        else if (f.timeFrom != null && scene.time.ordinal != null && scene.time.ordinal < f.timeFrom) return false
+        if (bounds?.to) {
+            if (scene.time.range.start > bounds.to.end) return false
+        }
+        else if (f.timeTo != null && scene.time.ordinal != null && scene.time.ordinal > f.timeTo) return false
     }
     if (f.issuesOnly && !withIssues.has(scene.id)) return false
     const kw = f.keyword.trim().toLowerCase()
@@ -143,12 +211,19 @@ export function restrictStoryGroups(
     for (const g of groups) {
         const scenes = g.scenes.filter(i => keep.has(i))
         if (scenes.length === 0) continue
-        kept.push({ ...g, scenes, gapDays: null })
+        kept.push({ ...g, scenes, gapDays: null, gapExact: false })
     }
     for (let i = 1; i < kept.length; i++) {
-        const prev = kept[i - 1]
-        const cur = kept[i]
-        if (prev.time && cur.time) cur.gapDays = (cur.time.days ?? 0) - (prev.time.days ?? 0)
+        const prev = kept[i - 1].time
+        const cur = kept[i].time
+        kept[i].gapDays = null
+        kept[i].gapExact = false
+
+        // 两组范围完全分开才有确定的间隔；重叠说明先后未定（「2025 年」之后是它年内的一天）
+        if (prev && cur && cur.range.start > prev.range.end) {
+            kept[i].gapDays = cur.range.start - prev.range.end
+            kept[i].gapExact = cur.range.start === cur.range.end && prev.range.start === prev.range.end
+        }
     }
 
     return kept
@@ -318,9 +393,14 @@ export const useTimelineStore = defineStore('timeline', () => {
         const volOf = new Map(ov.chapters.map(c => [c.id, c.volumeOrder]))
         const f = filterState.value
         const issues = scenesWithIssues.value
+
+        // 时间范围所选端点的范围：只到年 / 月的端点自己也是一个范围
+        const rangeOf = (ordinal: number | null) =>
+            timeOptions.value.find(o => o.ordinal === ordinal)?.range ?? null
+        const bounds = { from: rangeOf(f.timeFrom), to: rangeOf(f.timeTo) }
         const out: number[] = []
         for (const s of ov.scenes) {
-            if (timelineFilterMatches(s, f, id => volOf.get(id) ?? 0, issues)) out.push(s.readingIndex)
+            if (timelineFilterMatches(s, f, id => volOf.get(id) ?? 0, issues, bounds)) out.push(s.readingIndex)
         }
 
         return out
@@ -337,11 +417,12 @@ export const useTimelineStore = defineStore('timeline', () => {
         const out: TimelineRow[] = []
         groups.forEach((g, i) => {
             out.push({
-                kind:    'group',
-                key:     `g${i}`,
-                group:   g,
-                scenes:  g.scenes.map(idx => ov.scenes[idx]),
-                gapDays: g.gapDays,
+                kind:     'group',
+                key:      `g${i}`,
+                group:    g,
+                scenes:   g.scenes.map(idx => ov.scenes[idx]),
+                gapDays:  g.gapDays,
+                gapExact: g.gapExact,
             })
             for (const idx of g.scenes) {
                 out.push({ kind: 'card', key: `card:${ov.scenes[idx].id}`, scene: ov.scenes[idx], step: null })
@@ -359,8 +440,8 @@ export const useTimelineStore = defineStore('timeline', () => {
         const volName = new Map(ov.volumes.map(v => [v.order, v.name]))
         const input = (s: TimelineSceneDto) => ({
             id:        s.id,
-            ordinal:   s.time.ordinal,
-            days:      s.time.days,
+            range:     s.time.range,
+            precision: s.time.precision,
             flashback: s.flashback,
         })
         const out: TimelineRow[] = []
@@ -382,7 +463,7 @@ export const useTimelineStore = defineStore('timeline', () => {
             }
             const step = timelineStep(prev ? input(prev) : null, input(s), ov.largeJumpDays)
             out.push({ kind: 'card', key: `card:${s.id}`, scene: s, step })
-            if (s.time.ordinal != null && s.time.days != null) prev = s
+            if (s.time.range) prev = s
         }
 
         return out
@@ -391,17 +472,20 @@ export const useTimelineStore = defineStore('timeline', () => {
     const rows = computed<TimelineRow[]>(() => order.value === 'story' ? storyRows.value : readingRows.value)
 
     // ── 派生：筛选选项与统计 ────────────────────────────────
-    /** 时间范围下拉的选项：全部 dated 组去重后的时间点，按 ordinal 升序 */
-    const timeOptions = computed<{ ordinal: number; label: string }[]>(() => {
+    /** 时间范围下拉的选项：全部 dated 组去重后的时间，按 ordinal 升序；
+     *  带上各自覆盖的范围，供范围筛选按「相交」判断 */
+    const timeOptions = computed<{ ordinal: number; label: string; range: TimeRangeDto }[]>(() => {
         const ov = overview.value
         if (!ov) return []
-        const seen = new Map<number, string>()
+        const seen = new Map<number, { label: string; range: TimeRangeDto }>()
         for (const g of ov.story) {
             if (g.kind !== 'dated' || !g.time) continue
-            if (!seen.has(g.time.ordinal)) seen.set(g.time.ordinal, g.time.label)
+            if (!seen.has(g.time.ordinal)) seen.set(g.time.ordinal, { label: g.time.label, range: g.time.range })
         }
 
-        return [...seen.entries()].map(([o, label]) => ({ ordinal: o, label })).sort((a, b) => a.ordinal - b.ordinal)
+        return [...seen.entries()]
+            .map(([o, v]) => ({ ordinal: o, label: v.label, range: v.range }))
+            .sort((a, b) => a.ordinal - b.ordinal)
     })
 
     const issueSceneCount = computed(() => scenesWithIssues.value.size)

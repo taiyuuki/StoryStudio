@@ -79,8 +79,9 @@ pub use story_ai_runtime::ApiMode;
 pub use story_exporter::ChapterFile;
 pub use story_project_format::{ProjectPaths, StoryMeta};
 pub use timeline::{
-    approx_days, classify_step, format_span, is_flashback_scene, is_time_diagnostic,
-    numeric_ordinal, ordinal_parts, StepInput, StepKind, TimeStep, DAYS_PER_MONTH, DAYS_PER_YEAR,
+    classify_step, days_from_civil, format_span, format_span_lower, gap_label, is_flashback_scene,
+    is_time_diagnostic, last_day_of_month, numeric_ordinal, ordinal_parts, same_time_phrase,
+    shared_time_label, StepInput, StepKind, TimeRange, TimeStep, DAYS_PER_MONTH, DAYS_PER_YEAR,
     ERA_SPAN, LARGE_JUMP_DAYS, TIME_DIAGNOSTIC_CODES,
 };
 pub use tools::{

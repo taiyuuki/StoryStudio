@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import SceneMetaForm from '../SceneMetaForm.vue'
-import { formatSpan } from '@/stores/timeline'
+import { gapLabel, sharedTimeLabel } from '@/stores/timeline'
 import type { DiagDto, TimeStepDto, TimelineSceneDto } from '@/api/backend'
 
 // 时间线事件卡片 — 纯展示组件：数据与解析结果全部来自 props，
@@ -83,22 +83,27 @@ const fuzzyText = computed(() =>
         ? `时间无法定位${timeLabel.value ? ` · ${timeLabel.value}` : ''}`
         : '')
 
-/** 阅读顺序的时间步文案：图标 + 文字（不靠颜色传达）；大跨度追加字样 */
+/** 阅读顺序的时间步文案：图标 + 文字（不靠颜色传达）；大跨度追加字样。
+ *  间隔只能确定下限（有一端只到月 / 年）时说「至少」；同一级上的两个时间按精度说
+ *  同一时间 / 同月 / 同年；范围重叠、先后未定的照实说 */
 const stepInfo = computed(() => {
     const s = props.step
     if (!s) return null
     const large = s.large ? ' · 大跨度' : ''
+    const span = gapLabel(s.days ?? 0, s.exact)
     switch (s.kind) {
         case 'first':
             return { icon: 'fa-solid fa-flag', text: '时间起点' }
         case 'forward':
-            return { icon: 'fa-solid fa-arrow-trend-up', text: `时间推进 · ${formatSpan(s.approxDays ?? 0)}${large}` }
+            return { icon: 'fa-solid fa-arrow-trend-up', text: `时间推进 · ${span}${large}` }
         case 'backward':
             return s.narrative
                 ? { icon: 'fa-solid fa-rotate-left', text: `时间回退 · 倒叙 / 插叙${large}` }
-                : { icon: 'fa-solid fa-rotate-left', text: `时间回退 · ${formatSpan(s.approxDays ?? 0)}${large}` }
+                : { icon: 'fa-solid fa-rotate-left', text: `时间回退 · ${span}${large}` }
         case 'same':
-            return { icon: 'fa-solid fa-equals', text: '同一时间' }
+            return { icon: 'fa-solid fa-equals', text: sharedTimeLabel(s.precision) }
+        case 'undetermined':
+            return { icon: 'fa-solid fa-code-branch', text: `${sharedTimeLabel(s.precision)} · 先后未定` }
         default:
             return { icon: 'fa-solid fa-circle-question', text: '时间未知' }
     }

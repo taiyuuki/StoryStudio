@@ -381,6 +381,8 @@ where
 /// 场景时间线的三类静态冲突（RFC-0009 时间坐标系的编排层检查）：
 ///
 /// - `scene_time_regression`：阅读序靠后的场景，可比时间反而更早。
+///   先后按时间的覆盖范围判定（[`crate::timeline::classify_step`]，与时间线视图
+///   同一条）：只到年的「2025 年」与「2025 年 12 月 31 日」先后未定，不算回退。
 ///   闪回/倒叙是合法叙事手段——回退场景或它的参照场景带倒叙 / 插叙标记
 ///   （标题或叙事功能含回忆、闪回、倒叙、插叙等字样，判定见
 ///   [`crate::timeline::is_flashback_scene`]，与时间线视图的叙事结构提示
@@ -390,7 +392,9 @@ where
 ///   （story_time_anchor）折算后相差超过 1 年（仅单纪元可比；多纪元项目
 ///   两套刻度不同源，跳过）。Warning。挂在该场景上。
 /// - `time_gap_mismatch`：story_time_gap 标注的间隔与前后场景时间锚差值
-///   脱节（如标「3天」实际跨了两年）。Hint。挂在标注间隔的场景上。
+///   脱节（如标「3天」实际跨了两年）。差值同样按覆盖范围算：只能确定下限时
+///   （有一端只到月 / 年）按下限核对，先后未定则核对不了、不报。
+///   Hint。挂在标注间隔的场景上。
 ///
 /// 三类诊断都带场景定位：一致性检查面板能跳回场景，作者能按场景逐条忽略，
 /// 时间线视图靠 `CompileResult::diag_scenes` 把问题挂到事件卡片上。
@@ -461,26 +465,54 @@ fn check_timeline_conflicts(
             .unwrap_or_else(|| "?".to_string())
     };
 
-    let is_flashback = |s: &story_ir::SceneNode| -> bool {
-        crate::timeline::is_flashback_scene(s.title.as_deref(), s.function.as_deref())
-    };
-
     // 每个场景的可比序数：历法标签锚优先（可跨纪元），退回数值时间
-    let ordinal_of = |s: &story_ir::SceneNode| -> Option<i64> {
+    fn ordinal_of(s: &story_ir::SceneNode, eras: &[String]) -> Option<i64> {
         s.story_time_anchor
             .as_deref()
-            .and_then(|a| crate::timeline::anchor_ordinal(a, &eras))
-            .or_else(|| s.story_time.as_ref().map(abs_ordinal))
-    };
+            .and_then(|a| crate::timeline::anchor_ordinal(a, eras))
+            .or_else(|| {
+                s.story_time
+                    .as_ref()
+                    .map(|cal| crate::timeline::numeric_ordinal(cal.year, cal.month, cal.day))
+            })
+    }
+
+    // 步进输入：与全书时间线（scene_index::reading_steps）同一套范围与精度
+    fn step_input_of<'a>(
+        s: &'a story_ir::SceneNode,
+        eras: &[String],
+    ) -> crate::timeline::StepInput<'a> {
+        let parts = ordinal_of(s, eras).map(crate::timeline::ordinal_parts);
+        let range = parts.map(|(era, y, m, d)| {
+            crate::timeline::TimeRange::from_parts(era, y, m as i64, d as i64)
+        });
+        let precision = match parts {
+            Some((_, _, 0, _)) => crate::scene_index::TimePrecisionInfo::Year,
+            Some((_, _, _, 0)) => crate::scene_index::TimePrecisionInfo::Month,
+            Some(_) => crate::scene_index::TimePrecisionInfo::Day,
+            None => crate::scene_index::TimePrecisionInfo::None,
+        };
+        crate::timeline::StepInput {
+            id: s.id.as_str(),
+            range,
+            precision,
+            flashback: crate::timeline::is_flashback_scene(
+                s.title.as_deref(),
+                s.function.as_deref(),
+            ),
+        }
+    }
 
     // —— 1. 阅读序时序回退 ——
-    let mut prev: Option<(&story_ir::SceneNode, i64)> = None;
+    // 判定与时间线视图是同一个函数：先后确定的回退才算，先后未定（范围重叠）不报
+    let mut reference: Option<crate::timeline::StepInput<'_>> = None;
+    let mut reference_scene: Option<&story_ir::SceneNode> = None;
     for scene in &scenes {
-        let Some(ord) = ordinal_of(scene) else {
-            continue;
-        };
-        if let Some((p, p_ord)) = prev {
-            if ord < p_ord && !is_flashback(scene) && !is_flashback(p) {
+        let cur = step_input_of(scene, &eras);
+        let comparable = cur.range.is_some();
+        let (step, _) = crate::timeline::classify_step(reference.as_ref(), &cur);
+        if let Some(p) = reference_scene {
+            if step.kind == crate::timeline::StepKind::Backward && !step.narrative {
                 report(
                     diagnostics,
                     scene,
@@ -496,7 +528,11 @@ fn check_timeline_conflicts(
                 );
             }
         }
-        prev = Some((scene, ord));
+        // 未设时间与先后未定的场景之后，参照都换成当前这个可比场景
+        if comparable {
+            reference = Some(cur);
+            reference_scene = Some(scene);
+        }
     }
 
     // —— 2. 数值时间 vs 历法标签锚（仅单纪元刻度可比）——
@@ -528,20 +564,23 @@ fn check_timeline_conflicts(
     }
 
     // —— 3. 间隔标注 vs 时间锚差值 ——
-    let day_ordinal =
-        |ord: i64| -> i64 { (ord % 10_000) / 100 * 30 + ord % 100 + (ord / 10_000) * 360 };
     for window in scenes.windows(2) {
         let (a, b) = (window[0], window[1]);
         // gap 挂在靠后场景上（“与阅读序前一场景的间隔”）
-        let (Some(gap), Some(a_ord), Some(b_ord)) =
-            (&b.story_time_gap, ordinal_of(a), ordinal_of(b))
-        else {
+        let Some(gap) = &b.story_time_gap else {
             continue;
         };
         let Some(gap_days) = parse_gap_days(gap) else {
             continue; // 模糊间隔（"数月"）合法
         };
-        let actual_days = (day_ordinal(b_ord) - day_ordinal(a_ord)).abs();
+        // 差值与时间线同一套判定：时间不可比、或两场时间范围重叠（先后未定）时核对不了
+        let (step, _) = crate::timeline::classify_step(
+            Some(&step_input_of(a, &eras)),
+            &step_input_of(b, &eras),
+        );
+        let Some(actual_days) = step.days.map(i64::abs) else {
+            continue;
+        };
         // 脱节判据：量级差 3 倍以上且较大一方超过一个月（容忍月大月小的粗粒度误差）
         let (larger, smaller) = if actual_days >= gap_days {
             (actual_days, gap_days)
@@ -555,9 +594,13 @@ fn check_timeline_conflicts(
                 "time_gap_mismatch",
                 Severity::Hint,
                 format!(
-                    "{} 标注「距上一场景 {gap}」，但其与前一场景的时间锚差值约 {} 天——间隔标注与时间线脱节",
+                    "{} 标注「距上一场景 {gap}」，但其与前一场景的时间锚差值{}——间隔标注与时间线脱节",
                     scene_label(b),
-                    actual_days,
+                    if step.exact {
+                        format!("约 {actual_days} 天")
+                    } else {
+                        format!("至少 {actual_days} 天")
+                    },
                 ),
             );
         }

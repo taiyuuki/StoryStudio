@@ -23,7 +23,7 @@ use story_project_format::{
 };
 
 use crate::error::StudioError;
-use crate::timeline;
+use crate::timeline::{self, TimeRange};
 
 /// 片段文件头的读取上限：frontmatter 远小于此；只有真的超过才回退整读一次
 const FRONTMATTER_HEAD_BYTES: u64 = 16 * 1024;
@@ -137,6 +137,23 @@ pub enum TimePrecisionInfo {
     None,
 }
 
+impl TimePrecisionInfo {
+    /// 两个时间里较粗的一端：先后关系落到哪一级上说（同年 / 同月 / 同一时间）
+    pub fn coarser(self, other: Self) -> Self {
+        let rank = |p: Self| match p {
+            Self::Year => 3,
+            Self::Month => 2,
+            Self::Day => 1,
+            Self::None => 0,
+        };
+        if rank(self) >= rank(other) {
+            self
+        } else {
+            other
+        }
+    }
+}
+
 /// 场景的故事时间：作者写的原值 + 核心层折算出的可比序数
 ///
 /// 不替缺失的日期编造具体时间：只有年的写法就是年精度，间隔不会被折算成
@@ -146,10 +163,10 @@ pub enum TimePrecisionInfo {
 pub struct SceneTimeInfo {
     pub kind: TimeKind,
     pub precision: TimePrecisionInfo,
-    /// 可比较序数（None = 未设置或无法可靠比较）
+    /// 可比较序数（None = 未设置或无法可靠比较）：只管排序与分组
     pub ordinal: Option<i64>,
-    /// 近似天数，与 ordinal 同起同落；只用于间隔量级
-    pub days: Option<i64>,
+    /// 这个时间覆盖的范围，与 ordinal 同起同落；先后关系与间隔都按它算
+    pub range: Option<TimeRange>,
     /// 展示标签：数值锚格式化为「1023 年 9 月 15 日」，标签锚用作者原文；
     /// 未设置为空串
     pub label: String,
@@ -192,7 +209,7 @@ impl SceneTimeInfo {
                     TimePrecisionInfo::Day
                 };
                 info.ordinal = Some(ord);
-                info.days = Some(timeline::approx_days(era, y, m as i64, d as i64));
+                info.range = Some(TimeRange::from_parts(era, y, m as i64, d as i64));
                 info.label = anchor;
                 return info;
             }
@@ -213,7 +230,7 @@ impl SceneTimeInfo {
                 TimePrecisionInfo::Year
             };
             info.ordinal = Some(timeline::numeric_ordinal(year, def.month, def.day));
-            info.days = Some(timeline::approx_days(
+            info.range = Some(TimeRange::from_parts(
                 0,
                 year as i64,
                 def.month.unwrap_or(0) as i64,
@@ -628,8 +645,11 @@ pub struct StoryGroup {
     pub time: Option<GroupTime>,
     /// 组内场景的 readingIndex，按阅读序稳定排列
     pub scenes: Vec<usize>,
-    /// 与上一个有时间组之间的间隔（近似天数；只对非首个的 dated 组有值）
+    /// 与上一个有时间组之间**至少**相隔的天数。两组时间范围重叠时（「2025 年」
+    /// 之后是它年内的一天）先后未定，为 None
     pub gap_days: Option<i64>,
+    /// `gap_days` 是不是精确值：两组都到日才是；否则只到月 / 年，只能说「至少」
+    pub gap_exact: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -647,7 +667,8 @@ pub enum GroupKind {
 #[serde(rename_all = "camelCase")]
 pub struct GroupTime {
     pub ordinal: i64,
-    pub days: i64,
+    /// 组的时间覆盖的范围（组内场景同序数，范围也相同）
+    pub range: TimeRange,
     /// 组内第一个场景（阅读序）的展示标签
     pub label: String,
     pub precision: TimePrecisionInfo,
@@ -680,8 +701,8 @@ pub type TimeStep = timeline::TimeStep;
 /// 由场景索引排出全书时间线（纯计算，不读盘）。
 ///
 /// 故事顺序：可比场景按序数升序、同序数按阅读序；随后是无法定位的组、
-/// 未设置的组（各自保持阅读序）。阅读顺序的时间步只拿序数与近似天数做
-/// 整数比较，阈值由核心层给定。
+/// 未设置的组（各自保持阅读序）。阅读顺序的时间步按各场景时间的覆盖范围
+/// 比较（[`timeline::classify_step`]），阈值由核心层给定。
 pub fn timeline_overview(index: &SceneIndex) -> TimelineOverview {
     let story = story_groups(&index.scenes);
     let reading = reading_steps(&index.scenes);
@@ -733,8 +754,8 @@ pub fn reading_steps(scenes: &[SceneEntry]) -> Vec<TimeStep> {
         .iter()
         .map(|s| timeline::StepInput {
             id: s.id.as_str(),
-            ordinal: s.time.ordinal,
-            days: s.time.days,
+            range: s.time.range,
+            precision: s.time.precision,
             flashback: s.flashback,
         })
         .collect();
@@ -779,12 +800,13 @@ pub fn story_groups(scenes: &[SceneEntry]) -> Vec<StoryGroup> {
             kind: GroupKind::Dated,
             time: Some(GroupTime {
                 ordinal,
-                days: head.time.days.unwrap_or_default(),
+                range: head.time.range.unwrap_or_default(),
                 label: head.time.label.clone(),
                 precision: head.time.precision,
             }),
             scenes: dated[start..end].to_vec(),
             gap_days: None,
+            gap_exact: false,
         });
         start = end;
     }
@@ -795,6 +817,7 @@ pub fn story_groups(scenes: &[SceneEntry]) -> Vec<StoryGroup> {
             time: None,
             scenes: unplaced,
             gap_days: None,
+            gap_exact: false,
         });
     }
     if !unset.is_empty() {
@@ -803,16 +826,23 @@ pub fn story_groups(scenes: &[SceneEntry]) -> Vec<StoryGroup> {
             time: None,
             scenes: unset,
             gap_days: None,
+            gap_exact: false,
         });
     }
     groups
 }
 
-/// 给相邻的两个有时间组补上间隔
+/// 给相邻的两个有时间组补上间隔。两组范围完全分开（后一组的起点晚于前一组的
+/// 终点）才有确定的间隔；重叠说明先后未定（「2025 年」之后是它年内的一天），不补
 fn fill_group_gaps(groups: &mut [StoryGroup]) {
     for i in 1..groups.len() {
+        groups[i].gap_days = None;
+        groups[i].gap_exact = false;
         if let (Some(prev), Some(cur)) = (groups[i - 1].time.as_ref(), groups[i].time.as_ref()) {
-            groups[i].gap_days = Some(cur.days - prev.days);
+            if cur.range.start > prev.range.end {
+                groups[i].gap_days = Some(cur.range.start - prev.range.end);
+                groups[i].gap_exact = cur.range.is_point() && prev.range.is_point();
+            }
         }
     }
 }
@@ -837,6 +867,7 @@ pub fn restrict_story_groups(groups: &[StoryGroup], keep: &BTreeSet<usize>) -> V
         .collect();
     for group in &mut kept {
         group.gap_days = None;
+        group.gap_exact = false;
     }
     fill_group_gaps(&mut kept);
     kept
@@ -1027,7 +1058,17 @@ mod tests {
         assert_eq!(ymd.precision, TimePrecisionInfo::Day);
         assert_eq!(ymd.label, "1023 年 9 月 15 日");
         assert!(y.ordinal < ym.ordinal && ym.ordinal < ymd.ordinal);
-        assert!(y.days < ym.days && ym.days < ymd.days);
+        // 范围：只有年的覆盖整年，到日的是一个点
+        let range = |info: &SceneTimeInfo| info.range.unwrap();
+        assert_eq!(
+            (range(&y).start, range(&y).end),
+            (
+                timeline::days_from_civil(1023, 1, 1),
+                timeline::days_from_civil(1023, 12, 31)
+            )
+        );
+        assert!(range(&ymd).is_point());
+        assert!(range(&y).start < range(&ym).start && range(&ym).start < range(&ymd).start);
         // 不编造缺失的日期：只有年的写法月日就是空的
         assert_eq!((y.year, y.month, y.day), (Some(1023), None, None));
 
@@ -1044,7 +1085,10 @@ mod tests {
             ..Default::default()
         }));
         assert!(old.ordinal < label.ordinal, "后纪元整体晚于前纪元");
-        assert!(old.days < label.days);
+        assert!(
+            old.range.unwrap().end < label.range.unwrap().start,
+            "后纪元的一整年都晚于前纪元"
+        );
         let labeled_day = resolve(Some(StoryTimeDef {
             anchor: Some("灵历3217-9-15".into()),
             ..Default::default()
@@ -1375,49 +1419,67 @@ mod tests {
         );
     }
 
-    fn entry(id: &str, kind: TimeKind, ordinal: Option<i64>, days: Option<i64>) -> SceneEntry {
+    /// 一个场景条目：ordinal 只管排序，range 是它覆盖的时间范围
+    fn entry(
+        id: &str,
+        kind: TimeKind,
+        ordinal: Option<i64>,
+        range: Option<TimeRange>,
+    ) -> SceneEntry {
         SceneEntry {
             id: id.into(),
             time: SceneTimeInfo {
                 kind,
                 ordinal,
-                days,
+                range,
                 ..Default::default()
             },
             ..Default::default()
         }
     }
 
-    /// 故事顺序：升序分组，同时间成组且保持阅读序，模糊与未设置殿后
+    /// 故事顺序：升序分组，同时间成组且保持阅读序，模糊与未设置殿后；
+    /// 组间隔只在两组范围完全分开时才有
     #[test]
     fn story_groups_order_and_tie_break() {
+        let point = |day: i64| {
+            Some(TimeRange {
+                start: day,
+                end: day,
+            })
+        };
+        let span = |start: i64, end: i64| Some(TimeRange { start, end });
         let scenes = vec![
-            entry("s0", TimeKind::Numeric, Some(200), Some(20)),
+            entry("s0", TimeKind::Numeric, Some(200), point(210)),
             entry("s1", TimeKind::Unset, None, None),
-            entry("s2", TimeKind::Numeric, Some(100), Some(10)),
-            entry("s3", TimeKind::Numeric, Some(200), Some(20)),
+            entry("s2", TimeKind::Numeric, Some(100), span(110, 120)),
+            entry("s3", TimeKind::Numeric, Some(200), point(210)),
             entry("s4", TimeKind::Fuzzy, None, None),
             entry("s5", TimeKind::GapOnly, None, None),
-            entry("s6", TimeKind::Label, Some(200), Some(20)),
+            entry("s6", TimeKind::Label, Some(200), point(210)),
         ];
+        let shape = |groups: &[StoryGroup]| -> Vec<(GroupKind, Vec<&str>, Option<i64>, bool)> {
+            groups
+                .iter()
+                .map(|g| {
+                    (
+                        g.kind,
+                        g.scenes.iter().map(|&i| scenes[i].id.as_str()).collect(),
+                        g.gap_days,
+                        g.gap_exact,
+                    )
+                })
+                .collect()
+        };
         let groups = story_groups(&scenes);
-        let shape: Vec<(GroupKind, Vec<&str>, Option<i64>)> = groups
-            .iter()
-            .map(|g| {
-                (
-                    g.kind,
-                    g.scenes.iter().map(|&i| scenes[i].id.as_str()).collect(),
-                    g.gap_days,
-                )
-            })
-            .collect();
         assert_eq!(
-            shape,
+            shape(&groups),
             vec![
-                (GroupKind::Dated, vec!["s2"], None),
-                (GroupKind::Dated, vec!["s0", "s3", "s6"], Some(10)),
-                (GroupKind::Unplaced, vec!["s4"], None),
-                (GroupKind::Unset, vec!["s1", "s5"], None),
+                (GroupKind::Dated, vec!["s2"], None, false),
+                // 210 − 120：前一组是一段时间，90 天只是下限
+                (GroupKind::Dated, vec!["s0", "s3", "s6"], Some(90), false),
+                (GroupKind::Unplaced, vec!["s4"], None, false),
+                (GroupKind::Unset, vec!["s1", "s5"], None, false),
             ],
             "同序数成组、组内保持阅读序"
         );
@@ -1430,23 +1492,13 @@ mod tests {
         // 裁剪：丢掉空组，间隔按留下的相邻时间组重算
         let keep: BTreeSet<usize> = [1, 2, 3, 4].into_iter().collect();
         let restricted = restrict_story_groups(&groups, &keep);
-        let shape: Vec<(GroupKind, Vec<&str>, Option<i64>)> = restricted
-            .iter()
-            .map(|g| {
-                (
-                    g.kind,
-                    g.scenes.iter().map(|&i| scenes[i].id.as_str()).collect(),
-                    g.gap_days,
-                )
-            })
-            .collect();
         assert_eq!(
-            shape,
+            shape(&restricted),
             vec![
-                (GroupKind::Dated, vec!["s2"], None),
-                (GroupKind::Dated, vec!["s3"], Some(10)),
-                (GroupKind::Unplaced, vec!["s4"], None),
-                (GroupKind::Unset, vec!["s1"], None),
+                (GroupKind::Dated, vec!["s2"], None, false),
+                (GroupKind::Dated, vec!["s3"], Some(90), false),
+                (GroupKind::Unplaced, vec!["s4"], None, false),
+                (GroupKind::Unset, vec!["s1"], None, false),
             ]
         );
 
@@ -1463,43 +1515,56 @@ mod tests {
         assert_eq!(overview.large_jump_days, timeline::LARGE_JUMP_DAYS);
     }
 
+    /// 与上一组范围重叠的组没有确定的间隔：「2025 年」之后是它年内的一天
+    #[test]
+    fn overlapping_groups_have_no_certain_gap() {
+        let dated = |id: &str, year: i32, month: Option<u8>, day: Option<u8>| SceneEntry {
+            id: id.into(),
+            time: SceneTimeInfo::resolve(time(year, month, day).as_ref(), &[]),
+            ..Default::default()
+        };
+        let scenes = vec![
+            dated("y", 2025, None, None),
+            dated("d", 2025, Some(12), Some(31)),
+            dated("m", 2026, Some(2), None),
+        ];
+        let groups = story_groups(&scenes);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(
+            (groups[1].gap_days, groups[1].gap_exact),
+            (None, false),
+            "「2025 年」包含「2025 年 12 月 31 日」，间隔未定"
+        );
+        // 除夕 → 2026 年 2 月：确定相隔，但二月可能是一号也可能是廿八，只能说下限
+        assert_eq!((groups[2].gap_days, groups[2].gap_exact), (Some(32), false));
+    }
+
     /// 阅读顺序步进：前进 / 回退 / 同一时间 / 大跨度 / 倒叙提示，
     /// 未设时间的场景不改变参照
     type StepRow<'a> = (timeline::StepKind, Option<&'a str>, Option<i64>, bool, bool);
 
     #[test]
     fn reading_steps_follow_reading_order() {
-        let comparable = |id: &str, years: i64, extra_days: i64, flashback: bool| {
-            let days = years * 360 + extra_days;
-            entry(
-                id,
-                TimeKind::Numeric,
-                Some(years * 10_000 + if extra_days > 0 { 100 } else { 0 }),
-                Some(days),
-            )
-            .with_flashback(flashback)
-        };
+        let dated =
+            |id: &str, year: i32, month: Option<u8>, day: Option<u8>, flashback: bool| SceneEntry {
+                id: id.into(),
+                time: SceneTimeInfo::resolve(time(year, month, day).as_ref(), &[]),
+                flashback,
+                ..Default::default()
+            };
         let scenes = vec![
-            comparable("a", 100, 0, false),
+            dated("a", 100, Some(1), Some(1), false),
             entry("u", TimeKind::Unset, None, None),
-            comparable("b", 100, 30, false),
-            comparable("c", 100, 0, false),
-            comparable("d", 100, 0, false),
-            comparable("e", 90, 0, true),
-            comparable("f", 1000, 0, false),
+            dated("b", 100, Some(1), Some(15), false),
+            dated("c", 100, Some(1), Some(1), false),
+            dated("d", 100, Some(1), Some(1), false),
+            dated("e", 90, None, None, true),
+            dated("f", 1000, None, None, false),
         ];
         let steps = reading_steps(&scenes);
         let shape: Vec<StepRow<'_>> = steps
             .iter()
-            .map(|s| {
-                (
-                    s.kind,
-                    s.prev.as_deref(),
-                    s.approx_days,
-                    s.large,
-                    s.narrative,
-                )
-            })
+            .map(|s| (s.kind, s.prev.as_deref(), s.days, s.large, s.narrative))
             .collect();
         use timeline::StepKind::{Backward, First, Forward, Same, Unknown};
         assert_eq!(
@@ -1507,13 +1572,18 @@ mod tests {
             vec![
                 (First, None, None, false, false),
                 (Unknown, Some("a"), None, false, false),
-                (Forward, Some("a"), Some(30), false, false),
-                (Backward, Some("b"), Some(-30), false, false),
+                (Forward, Some("a"), Some(14), false, false),
+                (Backward, Some("b"), Some(-14), false, false),
                 (Same, Some("c"), Some(0), false, false),
-                (Backward, Some("d"), Some(-3600), true, true),
-                (Forward, Some("e"), Some(327_600), true, false),
+                // 回到 90 年（整年）：至少 3288 天（100-01-01 − 90-12-31）
+                (Backward, Some("d"), Some(-3288), true, true),
+                // 90 年（整年）→ 1000 年（整年）：至少 332_006 天
+                (Forward, Some("e"), Some(332_006), true, false),
             ]
         );
+        // 只到年的两端：间隔不是精确值；到日的两端才是
+        assert!(!steps[5].exact && !steps[6].exact);
+        assert!(steps[2].exact && steps[3].exact && steps[4].exact);
     }
 
     /// 锚点角色：场景内最强角色胜出、按首见排序、symbol 解析成 ID；只读文件头
@@ -1781,8 +1851,12 @@ fragments = []
                 (GroupKind::Unplaced, vec!["sc_02_01"]),
             ]
         );
-        // 1013 年 → 1023 年 3 月：10 年 + 3 个月
-        assert_eq!(overview.story[1].gap_days, Some(10 * 360 + 3 * 30));
+        // 1013 年 → 1023 年 3 月：确定相隔的部分是 1013 年最后一天到 1023 年 3 月 1 日，
+        // 只能说下限（3347 天）
+        assert_eq!(
+            (overview.story[1].gap_days, overview.story[1].gap_exact),
+            (Some(3347), false)
+        );
         // 阅读序：第二章比第一章晚读，但时间回退落在倒叙场景 → 叙事提示而非问题
         assert_eq!(overview.reading[1].kind, timeline::StepKind::Backward);
         assert!(overview.reading[1].narrative);
@@ -1847,12 +1921,5 @@ fragments = []
         }
         let index = build_scene_index(&paths).unwrap();
         assert!(index.warnings.is_empty(), "{:?}", index.warnings);
-    }
-
-    impl SceneEntry {
-        fn with_flashback(mut self, flashback: bool) -> Self {
-            self.flashback = flashback;
-            self
-        }
     }
 }

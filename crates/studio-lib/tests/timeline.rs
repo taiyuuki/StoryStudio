@@ -306,8 +306,12 @@ fn story_order_and_reading_steps_on_sample_book() {
             (GroupKind::Unset, s(&["sc_06"])),
         ]
     );
-    // 1022 年 → 1023 年 3 月：一年零三个月
-    assert_eq!(overview.story[2].gap_days, Some(360 + 3 * 30));
+    // 1022 年 → 1023 年 3 月：能确定的是 1022 年最后一天到 1023 年 3 月 1 日（60 天）；
+    // 前一组只到年，只能说下限
+    assert_eq!(
+        (overview.story[2].gap_days, overview.story[2].gap_exact),
+        (Some(60), false)
+    );
 
     // 统计与首尾
     assert_eq!(overview.stats.total, 8);
@@ -325,20 +329,32 @@ fn story_order_and_reading_steps_on_sample_book() {
         kinds,
         vec![First, Same, Backward, Forward, Backward, Unknown, Forward, Unknown]
     );
-    assert!(!overview.reading[1].narrative && overview.reading[1].approx_days == Some(0));
+    assert!(!overview.reading[1].narrative && overview.reading[1].days == Some(0));
+    // 同一个「1023 年 3 月」：只能说同月，不是同一时刻
+    use story_studio_lib::TimePrecisionInfo;
+    assert_eq!(
+        (overview.reading[1].precision, overview.reading[1].exact),
+        (Some(TimePrecisionInfo::Month), false)
+    );
     assert!(
         overview.reading[2].narrative,
         "倒叙场景的时间回退是叙事结构提示"
     );
     assert!(!overview.reading[4].narrative, "未标注的回退不是叙事提示");
     assert_eq!(overview.reading[2].prev.as_deref(), Some("sc_02"));
-    assert_eq!(overview.reading[2].approx_days, Some(-(10 * 360 + 3 * 30)));
+    // 回到 1013 年（整年）：至少 3347 天（1023-03-01 − 1013-12-31）
+    assert_eq!(overview.reading[2].days, Some(-3347));
     assert_eq!(overview.reading[3].prev.as_deref(), Some("sc_03"));
-    // 相隔都超过一年：三步都标大跨度
-    assert!((2..=4).all(|i| overview.reading[i].large));
+    // 跨了十年的回退与折返标大跨度；退回 1022 年（至少 91 天）不算
+    assert!(overview.reading[2].large && overview.reading[3].large);
+    assert!(!overview.reading[4].large);
     // 未设时间与模糊时间的场景不改变参照
     assert_eq!(overview.reading[6].prev.as_deref(), Some("sc_05"));
-    assert_eq!(overview.reading[6].approx_days, Some(360 + 5 * 30 + 1));
+    assert_eq!(
+        overview.reading[6].days,
+        Some(121),
+        "1022 年 → 1023 年 5 月 1 日：至少 121 天"
+    );
 }
 
 /// 时间精度原样保留：只有年 / 年月的写法不补日期，标签用作者原文
@@ -404,6 +420,175 @@ fragments = []
             (GroupKind::Dated, s(&["sc_month"])),
             (GroupKind::Dated, s(&["sc_day"])),
         ]
+    );
+}
+
+/// 只到年 / 月的时间是一个范围，不是一个时刻——验收用例四组：
+/// 不能把「2025 年」当成 2025-01-01 去和别的日期比先后
+#[test]
+fn partial_dates_compare_as_ranges_not_points() {
+    let book = Book::new(
+        "范围",
+        r#"[book]
+id = "b_root"
+title = "范围"
+chapters = ["ch_01"]
+
+[chapter.ch_01]
+title = "一"
+scenes = [
+    "sc_dec31", "sc_year", "sc_jan31", "sc_feb01",
+    "sc_eve", "sc_ny", "sc_y1", "sc_y2",
+]
+
+[scene.sc_dec31]
+title = "腊月廿九"
+story_time = { year = 2025, month = 12, day = 31 }
+fragments = []
+
+[scene.sc_year]
+title = "那年"
+story_time = { year = 2025 }
+fragments = []
+
+[scene.sc_jan31]
+title = "正月末"
+story_time = { year = 2025, month = 1, day = 31 }
+fragments = []
+
+[scene.sc_feb01]
+title = "二月初一"
+story_time = { year = 2025, month = 2, day = 1 }
+fragments = []
+
+[scene.sc_eve]
+title = "除夕"
+story_time = { year = 2025, month = 12, day = 31 }
+fragments = []
+
+[scene.sc_ny]
+title = "元日"
+story_time = { year = 2026, month = 1, day = 1 }
+fragments = []
+
+[scene.sc_y1]
+title = "前一年"
+story_time = { year = 2025 }
+fragments = []
+
+[scene.sc_y2]
+title = "又一年"
+story_time = { year = 2025 }
+fragments = []
+"#,
+    );
+    let overview = book.overview();
+    let step = |id: &str| {
+        let idx = overview.scenes.iter().position(|s| s.id == id).unwrap();
+        &overview.reading[idx]
+    };
+
+    use story_studio_lib::TimePrecisionInfo;
+    // 2025-12-31 → 2025 年：只到年的时间和年内某一天先后未定，不是「回退 391 天」
+    let s = step("sc_year");
+    assert_eq!(
+        (s.kind, s.precision, s.days),
+        (StepKind::Undetermined, Some(TimePrecisionInfo::Year), None),
+        "{s:?}"
+    );
+    // 2025-01-31 → 2025-02-01、2025-12-31 → 2026-01-01：各推进 1 天，不是 0 天
+    let s = step("sc_feb01");
+    assert_eq!(
+        (s.kind, s.days, s.exact),
+        (StepKind::Forward, Some(1), true)
+    );
+    let s = step("sc_ny");
+    assert_eq!(
+        (s.kind, s.days, s.exact),
+        (StepKind::Forward, Some(1), true)
+    );
+    // 2025 年 → 2025 年：同一年，但不是同一时刻
+    let s = step("sc_y2");
+    assert_eq!(
+        (s.kind, s.precision, s.exact, s.days),
+        (
+            StepKind::Same,
+            Some(TimePrecisionInfo::Year),
+            false,
+            Some(0)
+        ),
+        "{s:?}"
+    );
+    // 2026-01-01 → 2025 年：整年都在元日之前，这是确定的回退（至少 1 天）
+    let s = step("sc_y1");
+    assert_eq!(
+        (s.kind, s.days, s.exact),
+        (StepKind::Backward, Some(-1), false),
+        "{s:?}"
+    );
+
+    use story_studio_lib::tools::{format_timeline_text, timeline_display_order, TimelineOrder};
+    let all: BTreeSet<usize> = (0..overview.scenes.len()).collect();
+    let display = timeline_display_order(&overview, TimelineOrder::Reading, &all);
+    let text = format_timeline_text(
+        &overview,
+        TimelineOrder::Reading,
+        &display,
+        0..display.len(),
+        false,
+        &[],
+        None,
+    );
+    assert!(
+        text.contains("与 sc_y1 同年"),
+        "只到年的两个时间是同年：{text}"
+    );
+    assert!(
+        !text.contains("同一时间"),
+        "只到年的两个时间不是同一时刻：{text}"
+    );
+    assert!(
+        text.contains("与 sc_dec31 同年，先后未定"),
+        "范围重叠要说先后未定：{text}"
+    );
+    assert!(
+        text.contains("较 sc_ny 回退 至少 1 天"),
+        "只能确定下限的间隔说「至少」：{text}"
+    );
+
+    // 编译的时间回退检查是同一条判定：先后未定的（sc_year）不报，
+    // 确定回退的（sc_y1）照报——且只报这一条
+    let result = book.compile();
+    assert_eq!(time_issue_scenes(&result), set(&["sc_y1"]));
+
+    // 故事顺序：2025 年 → 2025 年 1 月 31 日 → 2025 年 2 月 1 日 → 2025 年 12 月 31 日
+    // → 2026 年 1 月 1 日。与上一组范围重叠的组（「2025 年」之后是它年内的一天）
+    // 没有确定的间隔；其余组之间是精确天数
+    let s = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        story_shape(&overview),
+        vec![
+            (GroupKind::Dated, s(&["sc_year", "sc_y1", "sc_y2"])),
+            (GroupKind::Dated, s(&["sc_jan31"])),
+            (GroupKind::Dated, s(&["sc_feb01"])),
+            (GroupKind::Dated, s(&["sc_dec31", "sc_eve"])),
+            (GroupKind::Dated, s(&["sc_ny"])),
+        ]
+    );
+    assert_eq!(
+        (overview.story[1].gap_days, overview.story[1].gap_exact),
+        (None, false),
+        "「2025 年」与「2025 年 1 月 31 日」范围重叠，间隔未定"
+    );
+    assert_eq!(
+        (
+            overview.story[2].gap_days,
+            overview.story[2].gap_exact,
+            overview.story[3].gap_days,
+            overview.story[4].gap_days,
+        ),
+        (Some(1), true, Some(333), Some(1)),
+        "都到日的组之间是精确天数"
     );
 }
 
@@ -892,7 +1077,9 @@ fn editing_time_reorders_timeline_without_touching_structure_or_text() {
         (Some(1023), Some(15))
     );
     let overview = book.overview();
-    assert_eq!(overview.reading[4].kind, StepKind::Forward);
+    // 密信只到月（1023 年 4 月），4 月 15 日落在它这个月里：先后未定——不再是回退
+    assert_eq!(overview.reading[4].kind, StepKind::Undetermined);
+    assert_eq!(overview.reading[4].prev.as_deref(), Some("sc_04"));
     assert_eq!(overview.reading[6].kind, StepKind::Forward);
     assert!(
         book.time_issue_scenes().is_empty(),
@@ -1135,14 +1322,19 @@ fn overview_json_shape() {
     assert_eq!(json["story"][0]["kind"], "dated");
     assert_eq!(json["story"][0]["time"]["label"], "1013 年");
     assert_eq!(json["story"][2]["scenes"], serde_json::json!([0, 1]));
-    assert_eq!(json["story"][2]["gapDays"], 450);
+    assert_eq!(json["story"][2]["gapDays"], 60);
+    assert_eq!(json["story"][2]["gapExact"], false);
     assert_eq!(json["story"][5]["kind"], "unplaced");
     assert_eq!(json["story"][6]["kind"], "unset");
     assert_eq!(json["reading"][2]["kind"], "backward");
     assert_eq!(json["reading"][2]["narrative"], true);
     assert_eq!(json["reading"][2]["prev"], "sc_02");
-    assert_eq!(json["reading"][2]["approxDays"], -3690);
+    assert_eq!(json["reading"][2]["days"], -3347);
+    assert_eq!(json["reading"][2]["exact"], false);
     assert_eq!(json["reading"][2]["large"], true);
+    // 同一个「1023 年 3 月」：同月，不是同一时刻
+    assert_eq!(json["reading"][1]["kind"], "same");
+    assert_eq!(json["reading"][1]["precision"], "month");
     assert_eq!(json["scenes"][0]["time"]["kind"], "numeric");
     assert_eq!(json["scenes"][0]["time"]["ordinal"], 10_230_300);
     assert_eq!(
@@ -1157,6 +1349,14 @@ fn overview_json_shape() {
     assert_eq!(json["scenes"][0]["sceneNo"], 1);
     assert_eq!(json["scenes"][7]["time"]["kind"], "fuzzy");
     assert_eq!(json["scenes"][5]["time"]["kind"], "unset");
+    // 时间覆盖的范围（日序号）：只到月的覆盖整月，未设置的没有
+    let range = &json["scenes"][0]["time"]["range"];
+    assert_eq!(
+        (range["start"].is_i64(), range["end"].is_i64()),
+        (true, true)
+    );
+    assert_ne!(range["start"], range["end"]);
+    assert_eq!(json["scenes"][5]["time"]["range"], serde_json::Value::Null);
     assert_eq!(json["largeJumpDays"], 360);
     // 完整样例打印出来给前端对照（cargo test -- --nocapture）
     eprintln!("TIMELINE_OVERVIEW_JSON={json}");
@@ -1203,9 +1403,10 @@ fn thousand_scene_project_builds_quickly() {
     assert_eq!(overview.stats.earliest.as_ref().unwrap().scene, "sc_099_09");
     assert_eq!(overview.stats.latest.as_ref().unwrap().scene, "sc_000_00");
     assert_eq!(overview.reading[0].kind, StepKind::First);
-    assert!(overview.reading[1..]
-        .iter()
-        .all(|s| s.kind == StepKind::Backward && !s.narrative && s.large));
+    // 相邻两年、都只到年：确定是回退，但只能确定至少 1 天，够不上大跨度
+    assert!(overview.reading[1..].iter().all(|s| {
+        s.kind == StepKind::Backward && !s.narrative && s.days == Some(-1) && !s.large
+    }));
     // 出场锚点逐场景汇总：3 段 × 2 个出场实体，去重后 2 个；只提及的不算
     assert!(overview.scenes.iter().all(|s| {
         s.appears == vec!["c_hero".to_string(), "c_shen".to_string()]
