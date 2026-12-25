@@ -121,9 +121,20 @@ pub const DAYS_PER_YEAR: i64 = 360;
 /// 只是叙事结构提示，不是诊断——倒叙与跳时间都是合法写法。
 pub const LARGE_JUMP_DAYS: i64 = DAYS_PER_YEAR;
 
+/// 数值时间的月、日收拢成规范形态：没有月（None 或 0）就不看日。手改 structure.toml
+/// 写出「2025 年 0 月 15 日」时按整年算——排序、范围、精度、展示标签都取这一份，
+/// 场景索引与编译检查不会一个说「到日」、一个说「到年」
+pub fn normalize_ymd(month: Option<u8>, day: Option<u8>) -> (Option<u8>, Option<u8>) {
+    let month = month.filter(|m| *m > 0);
+
+    (month, day.filter(|d| *d > 0).filter(|_| month.is_some()))
+}
+
 /// 数值锚 → 单纪元序数，与 [`anchor_ordinal`] 对纯数字锚的折算同一刻度
 /// （纪元 0）。编译的时间线检查与场景索引共用这一处，不各算一套。
 pub fn numeric_ordinal(year: i32, month: Option<u8>, day: Option<u8>) -> i64 {
+    let (month, day) = normalize_ymd(month, day);
+
     year as i64 * YEAR_DIGITS + month.unwrap_or(0) as i64 * 100 + day.unwrap_or(0) as i64
 }
 

@@ -80,9 +80,9 @@ pub use story_exporter::ChapterFile;
 pub use story_project_format::{ProjectPaths, StoryMeta};
 pub use timeline::{
     classify_step, days_from_civil, format_span, format_span_lower, gap_label, is_flashback_scene,
-    is_time_diagnostic, last_day_of_month, numeric_ordinal, ordinal_parts, same_time_phrase,
-    shared_time_label, StepInput, StepKind, TimeRange, TimeStep, DAYS_PER_MONTH, DAYS_PER_YEAR,
-    ERA_SPAN, LARGE_JUMP_DAYS, TIME_DIAGNOSTIC_CODES,
+    is_time_diagnostic, last_day_of_month, normalize_ymd, numeric_ordinal, ordinal_parts,
+    same_time_phrase, shared_time_label, StepInput, StepKind, TimeRange, TimeStep, DAYS_PER_MONTH,
+    DAYS_PER_YEAR, ERA_SPAN, LARGE_JUMP_DAYS, TIME_DIAGNOSTIC_CODES,
 };
 pub use tools::{
     agent_chat_global_streaming, agent_chat_streaming, cancel_agent, create_tool_registry,

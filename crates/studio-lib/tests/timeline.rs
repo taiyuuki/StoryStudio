@@ -15,7 +15,7 @@ use story_studio_lib::diagnostic_ignore::{ignore_diagnostic, IgnoreRequest};
 use story_studio_lib::mutations;
 use story_studio_lib::{
     build_scene_index, compile_project, story_groups, timeline_overview, GroupKind, StepKind,
-    TimeKind, TimelineOverview,
+    TimeKind, TimePrecisionInfo, TimelineOverview,
 };
 
 /// 测试项目：临时目录 + 便捷写入
@@ -819,6 +819,62 @@ fragments = []
     assert!(time_diag(&result, "scene_time_regression").is_none());
     assert_eq!(time_issue_scenes(&result), set(&["sc_b"]));
     assert!(book.overview().reading[1].large, "相隔两年标大跨度");
+}
+
+/// 手改 structure.toml 写出「年 + 0 月 + 日」：没有月就不看日，按整年算。
+/// 场景索引给出的精度、范围、标签要与编译检查（按序数反推的精度）一致
+#[test]
+fn zero_month_with_a_day_is_treated_as_a_whole_year_everywhere() {
+    let book = Book::new(
+        "零月",
+        r#"[book]
+id = "b_root"
+title = "零月"
+chapters = ["ch_01"]
+
+[chapter.ch_01]
+title = "一"
+scenes = ["sc_a", "sc_b"]
+
+[scene.sc_a]
+title = "甲"
+story_time = { year = 2025, month = 0, day = 15 }
+fragments = []
+
+[scene.sc_b]
+title = "乙"
+story_time = { year = 2025, month = 0, day = 20 }
+fragments = []
+"#,
+    );
+    let overview = book.overview();
+    for scene in &overview.scenes {
+        assert_eq!(
+            scene.time.precision,
+            TimePrecisionInfo::Year,
+            "{}",
+            scene.id
+        );
+        assert_eq!(scene.time.label, "2025 年", "{}", scene.id);
+        assert_eq!(
+            scene
+                .time
+                .range
+                .map(|r| (r.end - r.start + 1, r.is_point())),
+            Some((365, false)),
+            "{} 覆盖整年",
+            scene.id
+        );
+    }
+    // 同一个整年：同年，而不是「同一时间」
+    assert_eq!(overview.reading[1].kind, StepKind::Same);
+    assert_eq!(overview.reading[1].precision, Some(TimePrecisionInfo::Year));
+    let result = book.compile();
+    assert!(
+        result.diagnostics.0.is_empty(),
+        "{:?}",
+        result.diagnostics.0
+    );
 }
 
 /// 间隔核对拿标注值与「可能相隔的范围」比。前一场只到年时能确定的下限很小

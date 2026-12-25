@@ -221,22 +221,26 @@ impl SceneTimeInfo {
         }
 
         if let Some(year) = def.year {
+            // 没有月就不看日（手改出的「0 月 15 日」按整年算）：精度、序数、范围、标签
+            // 都从收拢后的月日来，与编译检查同一处
+            let (month, day) = timeline::normalize_ymd(def.month, def.day);
             info.kind = TimeKind::Numeric;
-            info.precision = if def.day.is_some() {
+            info.precision = if day.is_some() {
                 TimePrecisionInfo::Day
-            } else if def.month.is_some() {
+            } else if month.is_some() {
                 TimePrecisionInfo::Month
             } else {
                 TimePrecisionInfo::Year
             };
-            info.ordinal = Some(timeline::numeric_ordinal(year, def.month, def.day));
+            info.ordinal = Some(timeline::numeric_ordinal(year, month, day));
             info.range = Some(TimeRange::from_parts(
                 0,
                 year as i64,
-                def.month.unwrap_or(0) as i64,
-                def.day.unwrap_or(0) as i64,
+                month.unwrap_or(0) as i64,
+                day.unwrap_or(0) as i64,
             ));
-            info.label = format_numeric(year, def.month, def.day);
+            info.label = format_numeric(year, month, day);
+
             return info;
         }
 
