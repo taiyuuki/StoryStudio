@@ -273,6 +273,24 @@ describe('时间线加载竞态', () => {
         expect(t.loading).toBe(false)
     })
 
+    it('视图关着时同路径 openRoot：没有新请求接手，上一会话在途的回执只有会话纪元拦得住', async() => {
+        vi.useFakeTimers()
+        const disk = { title: '恢复前' }
+        const { ws, t } = await bootViaApi(disk)
+        const inflight = t.load() // 视图关着时发起的一次加载（重试 / 兜底）
+        expect(pending).toHaveLength(1)
+
+        await ws.openRoot('/book') // 同一路径重新打开；视图关着 → 不发起新请求
+        expect(pending).toHaveLength(1) // 没有更新的请求取代它，序号守卫拦不住
+        expect(t.overview).toBeNull()
+
+        pending[0](book('上一会话')) // 这时才到：路径相同，只有会话号知道这已是新会话
+        await inflight
+        expect(t.overview).toBeNull() // 不落进新会话
+        expect(t.loading).toBe(false)
+        expect(t.stale).toBe(false)
+    })
+
     it('关闭项目时在途的回执：不落回已清空的视图', async() => {
         const { ws, t } = await boot()
         const p = t.load()

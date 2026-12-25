@@ -324,9 +324,10 @@ export const useTimelineStore = defineStore('timeline', () => {
     let seq = 0
 
     // 会话纪元：项目一变或 workspace 的会话一变（openRoot 提交 / closeProject）都同步 +1，
-    // 上一会话的在途回执一律作废。只盯 root 不够——同路径重开时它不变（GitPanel 恢复
-    // 存档、首页再次打开同一本书）；只盯会话号也不够：切走再切回同一路径、回执到达时
-    // 路径又对上了，得靠中途那次 root 变化作废
+    // 上一会话的在途回执一律作废。起作用的是会话号：同路径重开时 root 不变（GitPanel
+    // 恢复存档、首页再次打开同一本书），只有会话号知道这已是新会话。root 一并盯上是
+    // 防御性的冗余——store 里 root 每次变化都先走 nextSession，但直接改 root 的调用方
+    // （测试、将来的新入口）不该因此漏掉作废
     let epoch = 0
     watch(
         [() => workspace.root, () => workspace.sessionVersion],
