@@ -22,35 +22,34 @@ authors = ["Taiyuuki"]
 
 [workspace.dependencies]
 # 序列化
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_yaml = "0.9"
-toml = "0.8"
-toml_edit = "0.20.2"
+toml = "0.8.23"
+toml_edit = "0.20.7"
 
 # 中文 → 拼音（项目目录名 slug 化，RFC-0003）
 pinyin = "0.11"
 
 # 错误处理
-thiserror = "2.0.19"
+thiserror = "2.0.24"
 
 # CLI
-clap = { version = "4.6.4", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 
 # 多模式匹配（RFC-0006 §8.3）
-aho-corasick = "1"
+aho-corasick = "1.1.5"
 
 # HTTP 客户端（AI Provider）
-reqwest = { version = "0.13.4", features = ["json", "blocking", "stream"] }
-serde_json = "1.0.151"
-tokio = { version = "1.53.1", features = ["sync", "rt", "rt-multi-thread"] }
-futures = "0.3.33"
+reqwest = { version = "0.13.5", features = ["json", "blocking", "stream"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["sync", "rt", "rt-multi-thread"] }
+futures = "0.3.34"
 
 # 日志
-tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
 
 # 测试
-pretty_assertions = "1"
 tempfile = "3"
 
 # 内部 crate 路径（workspace 内引用）
