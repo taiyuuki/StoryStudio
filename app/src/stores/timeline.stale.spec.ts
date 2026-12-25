@@ -11,6 +11,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const bridge = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: bridge.listen }))
+vi.mock('element-plus', () => ({
+    ElMessage:    { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
+    ElMessageBox: {},
+}))
+vi.mock('./book', () => ({ useBookStore: () => ({ running: false }) }))
 
 vi.mock('./ui', async() => {
     const { reactive } = await import('vue')
@@ -72,7 +77,74 @@ const requests = () => bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'timel
 afterEach(() => {
     disposePinia(pinia)
     vi.useRealTimers()
+    vi.unstubAllGlobals()
 })
+
+/** 走真实的 openRoot（GitPanel 恢复存档、首页再次打开同一本书都是这条路径）：
+ *  workspace 要读项目树与当前场景，这里把其余命令补齐；磁盘标题由用例控制 */
+async function bootViaApi(disk: { title: string }) {
+
+    // openRoot 会从 localStorage 找回暂存草稿（workspace 自己的机制，与本用例无关）
+    vi.stubGlobal('localStorage', {
+        getItem:    () => null,
+        setItem:    () => {},
+        removeItem: () => {},
+        clear:      () => {},
+    })
+    pinia = createPinia()
+    setActivePinia(pinia)
+    pending = []
+    bridge.invoke.mockImplementation((cmd: string, args: { sceneId?: string } = {}) => {
+        if (cmd === 'open_project' || cmd === 'refresh_workspace') {
+            return Promise.resolve({
+                root:           '/book',
+                name:           disk.title,
+                author:         null,
+                language:       null,
+                bookId:         'b_root',
+                bookTitle:      disk.title,
+                chapters:       [{ id: 'ch_01', title: '一', scenes: [{ id: 'sc_01', chapterId: 'ch_01', title: '甲', pov: null, mood: null, summary: null, fragmentCount: 1, wordCount: 1 }] }],
+                entities:       [],
+                relations:      [],
+                threads:        [],
+                unresolvedRefs: [],
+                totalWords:     1,
+            })
+        }
+        if (cmd === 'get_scene') {
+            return Promise.resolve({
+                id:                  args.sceneId,
+                chapterId:           'ch_01',
+                chapterTitle:        '一',
+                title:               '甲',
+                pov:                 null,
+                mood:                null,
+                function:            null,
+                summary:             null,
+                storyTime:           null,
+                unreadableFragments: [],
+                fragments:           [],
+            })
+        }
+        if (cmd === 'compile_project') return Promise.resolve({ ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: {} })
+        if (cmd === 'list_ignored_diagnostics') return Promise.resolve({ entries: [], suppressedCount: 0 })
+        if (cmd === 'mcp_server_status') return Promise.resolve({ running: false })
+        if (cmd === 'watch_start') return Promise.resolve({ state: 'running', root: '/book', attempt: 0, reason: null })
+        if (cmd === 'watch_stop' || cmd === 'stats_sync_clock') return Promise.resolve(undefined)
+        if (cmd === 'deleted_fragments') return Promise.resolve([])
+        if (cmd === 'stats_summary') {
+            return Promise.resolve({ dailyGoal: 0, today: { manual: 0, ai: 0 }, streakDays: 0, recentDays: [], total: { manual: 0, ai: 0 } })
+        }
+        if (cmd === 'timeline_overview') {
+            return new Promise(resolve => { pending.push(resolve) })
+        }
+        throw new Error(`unexpected command: ${cmd}`)
+    })
+    useUiStore().timelineOpen = false
+    await useWorkspaceStore().openRoot('/book')
+
+    return { ws: useWorkspaceStore(), t: useTimelineStore(), ui: useUiStore() }
+}
 
 describe('时间线加载竞态', () => {
     it('加载在途时关闭视图、随后外部修改：旧回执不得清掉过期标记', async() => {
@@ -170,6 +242,35 @@ describe('时间线加载竞态', () => {
         expect(t.overview).toBeNull()
         expect(t.loading).toBe(false)
         expect(requests()).toBe(1)
+    })
+
+    it('同路径 openRoot（恢复存档 / 首页再次打开同一本书）：上一会话在途的回执不落地，视图开着就重新加载', async() => {
+        vi.useFakeTimers()
+        const disk = { title: '恢复前' }
+        const { ws, t, ui } = await bootViaApi(disk)
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        pending[0](book('恢复前'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.overview?.bookTitle).toBe('恢复前')
+
+        const stale = t.load() // 一次重拉在途
+        disk.title = '恢复后' // 磁盘在这期间变了（git restore）
+        await ws.openRoot('/book') // GitPanel.restore 的写法：同一路径重新打开
+        expect(t.overview).toBeNull() // 当作新会话：旧数据清空
+
+        pending[1](book('恢复前·上一会话的回执')) // 这时才到：root 相同、也没有更新的请求拦它
+        await stale
+        expect(t.overview).toBeNull() // 不能落进新会话
+        expect(t.stale).toBe(false)
+
+        // 视图开着：新会话自己发起加载
+        expect(pending).toHaveLength(3)
+        expect(t.loading).toBe(true)
+        pending[2](book('恢复后'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.overview?.bookTitle).toBe('恢复后')
+        expect(t.loading).toBe(false)
     })
 
     it('关闭项目时在途的回执：不落回已清空的视图', async() => {

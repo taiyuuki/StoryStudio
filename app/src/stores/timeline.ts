@@ -323,11 +323,13 @@ export const useTimelineStore = defineStore('timeline', () => {
     // ── 加载（序号 + 会话纪元 + 索引版本三重守卫，迟到的回执不覆盖新状态） ────
     let seq = 0
 
-    // 会话纪元：root 一变（含同路径重开）同步 +1。同路径重开时 root 字符串相同，
-    // 只在回执到达时比路径拦不住上一会话的旧回执——按纪元拦
+    // 会话纪元：项目一变或 workspace 的会话一变（openRoot 提交 / closeProject）都同步 +1，
+    // 上一会话的在途回执一律作废。只盯 root 不够——同路径重开时它不变（GitPanel 恢复
+    // 存档、首页再次打开同一本书）；只盯会话号也不够：切走再切回同一路径、回执到达时
+    // 路径又对上了，得靠中途那次 root 变化作废
     let epoch = 0
     watch(
-        () => workspace.root,
+        [() => workspace.root, () => workspace.sessionVersion],
         () => { epoch++ },
         { flush: 'sync' },
     )
@@ -387,8 +389,9 @@ export const useTimelineStore = defineStore('timeline', () => {
         else stale.value = true
     })
 
-    // 切书：数据、筛选、选中与滚动记忆清空；在途回执由纪元守卫作废
-    watch(() => workspace.root, root => {
+    // 切换会话：换了项目，或同一项目重开（恢复存档后磁盘内容可能已不同）——数据、
+    // 筛选、选中与滚动记忆清空，视图开着就重新加载；在途回执由纪元守卫作废
+    watch([() => workspace.root, () => workspace.sessionVersion], ([root]) => {
         if (reloadTimer) {
             clearTimeout(reloadTimer)
             reloadTimer = null

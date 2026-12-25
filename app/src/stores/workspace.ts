@@ -156,6 +156,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // 迟到响应（编译/例外表）与跨 await 的旧交互不得落进新会话。
     let session = 0
 
+    /** 会话纪元的响应式镜像：别的 store / 组件据此判断「还是不是同一个会话」。
+     *  只按 root 比较，同路径重开（GitPanel 恢复存档、首页再次打开同一本书）时拦不住 */
+    const sessionVersion = ref(0)
+
+    function nextSession(): void {
+        session++
+        sessionVersion.value++
+    }
+
     async function openRoot(dir: string): Promise<boolean> {
         if (!saves.canLeave()) return false
         const request = ++opening
@@ -165,7 +174,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             if (request !== opening || !saves.canLeave()) return false
             navigation++
             watching++
-            session++
+            nextSession()
             closeConflict()
             root.value = data.root
             saves.recover(data.root)
@@ -251,7 +260,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         opening++
         navigation++
         watching++
-        session++
+        nextSession()
         closeConflict()
         loading.value = false
         root.value = ''
@@ -1712,6 +1721,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         aiWriting,
         chaptersVersion,
         indexVersion,
+        sessionVersion,
         fragmentSave,
         conflicts,
         pausedDrafts:     saves.pausedDrafts,
