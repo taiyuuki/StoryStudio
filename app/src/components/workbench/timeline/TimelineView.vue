@@ -72,10 +72,6 @@ watch(() => ui.timelineOpen, open => {
     if (open) restoreScroll()
 })
 
-// .tl-list 的 padding-top：虚拟列表的 wrapperProps 不含包装层内边距，行的内容
-// 坐标 = 这里 + 之前各行高度之和；改 .tl-list 样式的 padding-top 要同步改这里
-const LIST_PADDING_TOP = 14
-
 /** 滚到某个场景（最早 / 最晚 / 定位当前场景）。场景被当前筛选藏起来时
  *  说明原因——静默不动会被当成按钮坏了 */
 function locateScene(id: string): void {
@@ -92,7 +88,7 @@ function locateScene(id: string): void {
     // 进渲染窗口（设 scrollTop 会触发容器 scroll 事件，虚拟窗口随之下帧换行）；
     // 居中偏差留到渲染后的校正里修，这里不求一次到位
     const expandedId = timeline.selectedId
-    let rowTop = LIST_PADDING_TOP
+    let rowTop = listPaddingTop(el)
     for (let i = 0; i < idx; i++) rowTop += estimateHeight(rows.value[i], expandedId)
     const scrollTop = centeredScrollTop(
         rowTop,
@@ -102,7 +98,15 @@ function locateScene(id: string): void {
     )
     el.scrollTop = scrollTop
     timeline.rememberScroll(timeline.order, scrollTop)
-    correctAfterRender(id, scrollTop)
+    correctAfterRender(id, scrollIntent)
+}
+
+/** 行的内容坐标从包装层的上内边距之后算起（虚拟列表的 wrapperProps 不含包装层
+ *  内边距）。从实际样式里读，免得这里和 .tl-list 的样式各写一份、改了一处漏一处 */
+function listPaddingTop(el: HTMLElement): number {
+    const list = el.firstElementChild as HTMLElement | null
+
+    return list ? Number.parseFloat(getComputedStyle(list).paddingTop) || 0 : 0
 }
 
 // 等 nextTick 后再连等两帧：滚动后虚拟窗口靠 scroll 事件换行（下一帧），之后
@@ -115,14 +119,14 @@ function onStableLayout(fn: () => void): void {
 }
 
 /** 渲染后的校正：按目标行的真实位置（getBoundingClientRect）算增量补一枪。
- *  期间用户自己滚动了（和设定值差超过 1px）就放手，不跟用户抢；
- *  目标行没渲染出来也安静跳过 */
-function correctAfterRender(id: string, intended: number): void {
+ *  期间用户自己滚过就放手，不跟用户抢；目标行没渲染出来也安静跳过。
+ *  `intent` 是发起定位时的滚动意图号：拿位置差判断「用户滚过」不行——行高实测
+ *  写回会让内容位移，而那正是最需要校正的时候 */
+function correctAfterRender(id: string, intent: number): void {
     void nextTick(() => {
         onStableLayout(() => {
             const el = containerProps.ref.value
-            if (!el) return
-            if (Math.abs(el.scrollTop - intended) > 1) return
+            if (!el || scrollIntent !== intent) return
             const rowEl = [...el.querySelectorAll<HTMLElement>('[data-row-key]')]
                 .find(node => node.dataset.rowKey === `card:${id}`)
             if (!rowEl) return
@@ -187,11 +191,31 @@ const onRowResize = (entries: ResizeObserverEntry[]) => {
     }
 }
 
+// ── 滚动意图：用户自己滚过（滚轮、触摸、拖滚动条、滚动键）就让定位的校正放手 ──
+let scrollIntent = 0
+
+/** 这些按键会滚动容器（方向键另有漫游处理，在 onListKeydown 里计） */
+const SCROLL_KEYS = new Set(['PageUp', 'PageDown', ' ', 'Spacebar'])
+
+function markScrollIntent(): void {
+    scrollIntent++
+}
+
+function onScrollKey(e: KeyboardEvent): void {
+    if (SCROLL_KEYS.has(e.key)) scrollIntent++
+}
+
 onMounted(() => {
     if (typeof ResizeObserver !== 'undefined') {
         ro = new ResizeObserver(onRowResize)
         void nextTick(syncObserver)
     }
+
+    const el = containerProps.ref.value
+    el?.addEventListener('wheel', markScrollIntent, { passive: true })
+    el?.addEventListener('touchmove', markScrollIntent, { passive: true })
+    el?.addEventListener('pointerdown', markScrollIntent, { passive: true })
+    el?.addEventListener('keydown', onScrollKey)
 
     // 首次挂载（视图刚打开）：store 的 timelineOpen 监听可能已发起加载，
     // 这里只兜底没数据又没在途的情况
@@ -203,6 +227,11 @@ onBeforeUnmount(() => {
     ro?.disconnect()
     ro = null
     keyToEl.clear()
+    const el = containerProps.ref.value
+    el?.removeEventListener('wheel', markScrollIntent)
+    el?.removeEventListener('touchmove', markScrollIntent)
+    el?.removeEventListener('pointerdown', markScrollIntent)
+    el?.removeEventListener('keydown', onScrollKey)
 })
 
 // ── 键盘漫游：卡片间移动焦点 ────────────────────────────────
@@ -214,6 +243,7 @@ function onListKeydown(e: KeyboardEvent): void {
     const rootEl = containerProps.ref.value
     const cur = (e.target as HTMLElement).closest<HTMLElement>('[data-scene-id]')
     if (!rootEl || !cur) return
+    scrollIntent++
     if (e.key === 'Home' || e.key === 'End') {
 
         // 整条列表的首 / 末卡片：虚拟列表里它们多半还没渲染，先把窗口滚过去再聚焦
