@@ -405,8 +405,8 @@ const eras = computed(() => timeline.overview?.eras ?? [])
   >
     <div class="paper-texture" />
 
-    <!-- 顶栏（宽窗口下与编辑器工具栏同高；中央栏放不下时分成两行，不裁切控件——
-         排布见 .tl-topbar 的容器查询） -->
+    <!-- 顶栏（宽窗口下与编辑器工具栏同高；排布随中央栏宽度走，见 .tl-topbar 的容器查询：
+         ≥900px 一行、默认两行、≤400px 三行、≤560px 按钮只留图标，任何宽度不溢出不裁切） -->
     <div class="tl-topbar-box">
       <header class="tl-topbar">
         <button
@@ -764,11 +764,13 @@ const eras = computed(() => timeline.overview?.eras ?? [])
   display: grid;
 
   // 默认按两行排：第一行 回到正文 / 标题 / 视图切换，第二行 排列顺序 / 工具（右对齐）。
-  // 放不下只是「一行放不下」，不会有控件被挤出或裁切
+  // 排列顺序必须跨左两列：它若独占第一列，会把第一列撑到自己的宽度（约 125px），
+  // 而「回到正文」只需要 ~90px——标题与视图切换被整体右推，窄栏下直接溢出。
+  // 跨列后第一列只由「回到正文」决定，排列顺序在第二行左对齐
   grid-template-columns: auto minmax(0, 1fr) auto;
   grid-template-areas:
     'back title view'
-    'order tools tools';
+    'order order tools';
   align-items: center;
   align-content: center;
   gap: 6px 16px;
@@ -787,10 +789,34 @@ const eras = computed(() => timeline.overview?.eras ?? [])
   }
 }
 
-// 中央栏很窄：按钮只留图标（title 仍是完整说明），把位置让给切换控件
+// 中央栏较窄：按钮只留图标（title 仍是完整说明），把位置让给切换控件；
+// 视图切换三项是不换行的整体（约 190px），内边距收小后 ~175px，188px 里也放得下
 @container tl-topbar (max-width: 560px) {
   .tl-btn-text {
     display: none;
+  }
+
+  .tl-view-seg .tl-seg-item {
+    padding: 0 6px;
+  }
+}
+
+// 更窄（右栏展开 + 900px 窗口时中央栏只有 220px）改三行：回到正文 + 标题 + 工具 /
+// 视图切换独占一行 / 排列顺序独占一行。两行排布里「排列顺序 + 工具」并排至少要
+// ~330px，344px 与 220px 的中央栏都放不下；拆开独占一行后各自都远小于内容宽
+@container tl-topbar (max-width: 400px) {
+  .tl-topbar {
+    grid-template-areas:
+      'back title tools'
+      'view view view'
+      'order order order';
+  }
+
+  // 独占一行的分段控件居中；背景条不随轨道拉伸。选择器带 .tl-topbar 提一级特异性：
+  // 容器查询不参与级联排序，下面的单类规则（start / end）会盖掉同特异性的查询内规则
+  .tl-topbar .tl-view-seg,
+  .tl-topbar .tl-order-seg {
+    justify-self: center;
   }
 }
 
@@ -809,6 +835,12 @@ const eras = computed(() => timeline.overview?.eras ?? [])
     font-size: 14px;
     color: var(--ink-accent);
     white-space: nowrap;
+
+    // 标题轨道被挤窄时以省略号收场：溢出会画到右邻的视图切换控件下面
+    // （nowrap 文字的溢出不会撑大滚动宽度，只会盖住别的控件，必须在这里截住）
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .tl-title-book {
@@ -831,10 +863,12 @@ const eras = computed(() => timeline.overview?.eras ?? [])
 
 .tl-view-seg {
   grid-area: view;
+  justify-self: end;
 }
 
 .tl-order-seg {
   grid-area: order;
+  justify-self: start;
 }
 
 .tl-seg-item {

@@ -653,6 +653,56 @@ it('切换控件可键盘操作：在按钮上回车即切换，切换后焦点�
     expect(segItems(viewSeg(m.root))[1]).toBe(heatBtn)
 })
 
+// 顶栏的窄栏排布（grid areas / 容器查询）锚在这些类名与分组上，node 里量不了布局，
+// 但锚点本身必须在：五个控件组一个不少、排列顺序与定位只在时间线视图
+it('顶栏结构：回到正文 / 视图切换 / 诊断三个视图都在，排列顺序与定位只在时间线视图', async() => {
+    const m = await mount()
+    pinia = m.pinia
+    const controls = (root: HostNode) => ({
+        back:     byText(root, 'button', '回到正文'),
+        viewSeg:  q(root, '[aria-label="视图"]')[0],
+        orderSeg: q(root, '[aria-label="排列顺序"]')[0],
+        locate:   byText(root, 'button', '定位当前场景'),
+        diag:     byText(root, 'button', '诊断'),
+
+        // grid areas 依赖的类名锚点（各恰好一个；order 在另两个视图下随 v-if 消失）
+        backEl:      q(root, '.tl-back'),
+        viewSegEl:   q(root, '.tl-view-seg'),
+        orderSegEl:  q(root, '.tl-order-seg'),
+        toolsEl:     q(root, '.tl-tools'),
+        titleMainEl: q(root, '.tl-title-main'),
+    })
+
+    const tl = controls(m.root)
+    expect(tl.back, '回到正文').toBeDefined()
+    expect(tl.viewSeg).toBeDefined()
+    expect(tl.orderSeg).toBeDefined()
+    expect(tl.locate).toBeDefined()
+    expect(tl.diag).toBeDefined()
+    expect(tl.backEl).toHaveLength(1)
+    expect(tl.viewSegEl).toHaveLength(1)
+    expect(tl.orderSegEl).toHaveLength(1)
+    expect(tl.toolsEl).toHaveLength(1)
+    expect(tl.titleMainEl).toHaveLength(1)
+
+    // 出场热度 / 叙事结构：排列顺序与定位收起，其余照常（窄栏排布在两种视图下都要成立）
+    for (const mode of ['出场热度', '叙事结构'] as const) {
+        await clickView(m.root, mode)
+        const c = controls(m.root)
+        expect(c.orderSeg, mode).toBeUndefined()
+        expect(c.locate, mode).toBeUndefined()
+        expect(c.back, mode).toBeDefined()
+        expect(c.viewSeg, mode).toBeDefined()
+        expect(c.diag, mode).toBeDefined()
+        expect(c.orderSegEl, mode).toHaveLength(0)
+        expect(c.viewSegEl, mode).toHaveLength(1)
+        expect(c.toolsEl, mode).toHaveLength(1)
+    }
+
+    await clickView(m.root, '时间线')
+    expect(controls(m.root).orderSeg).toBeDefined()
+})
+
 // ══════════════════════════════════════════════════════════════
 // 往返保持
 // ══════════════════════════════════════════════════════════════
