@@ -5,7 +5,8 @@ Story Studio 的设计文档集。RFC-0001 ~ RFC-0018 写于 2026-07-10 ~ 07-12�
 `RFC-xxxx §x.x` 引用的出处。
 
 状态于 2026-10-12 对照代码库逐篇核对；RFC-0009 / 0012 的时间线部分于 2026-12-24
-随「全书故事时间线」落地更新。RFC-0019 起为代码期设计文档
+随「全书故事时间线」落地更新，RFC-0012 的 §3.3 / §3.4 于 2026-12-27 随时间线入口的
+「出场热度 / 叙事结构」视图更新。RFC-0019 起为代码期设计文档
 （为已落地功能补设计，或为新功能先立设计再实现）。
 
 ## 状态一览
@@ -23,7 +24,7 @@ Story Studio 的设计文档集。RFC-0001 ~ RFC-0018 写于 2026-07-10 ~ 07-12�
 | [0009](RFC-0009.md) | Timeline | ✅ Implemented | StoryTime + 纪元历法；全书时间线查询已落地（studio-lib 场景索引，见文内落地注记） |
 | [0010](RFC-0010.md) | AI Runtime | ✅ Implemented | 配置形态已演进为全局档案制（见文内说明） |
 | [0011](RFC-0011.md) | Plugin System | ❌ Not Implemented | RFC 自身声明 v0.1 不做，trait 已预留 |
-| [0012](RFC-0012.md) | Graph | ⚠️ Partially | 关系图与 §3.2 时间线视图已落地（桌面端中央时间线视图 + CLI `timeline` + Agent 工具 `get_story_timeline`）；§3.3 热度图 / §3.4 叙事结构视图未做 |
+| [0012](RFC-0012.md) | Graph | ⚠️ Partially | §3.1 关系图、§3.2 时间线视图（桌面端中央视图 + CLI `timeline` + Agent 工具 `get_story_timeline`）、§3.3 出场热度图与 §3.4 叙事结构视图均已落地（后两者是时间线入口下的只读桌面视图，见文内落地注记）；§4 统一图数据模型与 §5.2 图筛选未做 |
 | [0013](RFC-0013.md) | Export | ⚠️ Partially | 仅 Markdown；EPUB / PDF / HTML 与 Keep 模式未做 |
 | [0014](RFC-0014.md) | World Model | ✅ Implemented | Location / Item / Organization |
 | [0015](RFC-0015.md) | Knowledge Extraction & Evidence Mode | ✅ Implemented | 断言 / 证据 / 抽取提交链路 |
