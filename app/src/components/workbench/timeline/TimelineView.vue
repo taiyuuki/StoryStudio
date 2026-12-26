@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, toRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRef, useId, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useVirtualList } from '@vueuse/core'
 import TimelineCard from './TimelineCard.vue'
 import TimelineFilters from './TimelineFilters.vue'
 import TimelineStatsBar from './TimelineStatsBar.vue'
+import AppearanceHeatmap from './heatmap/AppearanceHeatmap.vue'
+import NarrativeStructure from './narrative/NarrativeStructure.vue'
+import { chapterIdsFor, rangeLabel } from './timelineViews'
+import type { TimelineViewMode } from './timelineViews'
 import type { TimelineRow } from '@/stores/timeline'
 import { gapLabel, sameTimePhrase, useTimelineStore } from '@/stores/timeline'
 import { useDiagIgnore } from '@/composables/useDiagIgnore'
@@ -14,14 +18,53 @@ import { centeredScrollTop, centeringDelta } from '@/utils/timelineScroll'
 
 // 故事时间线 — 覆盖中央栏的独立视图
 //
-// 顶栏 / 筛选行 / 统计条 / 可滚动时间轴。长列表走 @vueuse/core 的
+// 顶栏 / 筛选行 / 范围说明 / 可滚动时间轴。长列表走 @vueuse/core 的
 // useVirtualList：行高「实测优先、估算兜底」（ResizeObserver 量测写回
 // 响应式 Map），上千场景时挂载的卡片保持在几十个的量级。
 // 选中是时间线自己的状态（不改 workspace.scene），回正文才切场景。
+//
+// 同一个入口下还有两个只读视图（角色出场热度图、叙事结构），用顶栏的分段控件切换。
+// 三者共用筛选行、范围说明与索引警告；切换只是换掉中央的那一块，编辑器照旧在底下
+// 挂着，时间线自己的顺序 / 选中 / 滚动记忆 / 筛选一个都不动。
 const timeline = useTimelineStore()
 const workspace = useWorkspaceStore()
 const ui = useUiStore()
 const { askIgnore } = useDiagIgnore()
+
+// ── 视图模式：时间线 / 出场热度 / 叙事结构 ──────────────────
+// 模式是偏好不是数据：放在组件里（视图常驻，切书 / 同路径重开都保持），不进 store，
+// 也不随会话清空——会话切换清的是数据，不是作者正看着哪个视图
+const viewMode = ref<TimelineViewMode>('timeline')
+
+/** 三个视图各自的入口文案与说明；切换控件的顺序即此顺序 */
+const VIEW_MODES: readonly { mode: TimelineViewMode; label: string; title: string }[] = [
+    { mode: 'timeline', label: '时间线', title: '按故事时间或阅读顺序逐场查看' },
+    { mode: 'heatmap', label: '出场热度', title: '角色 × 章节：每个角色在哪几章确认出场' },
+    { mode: 'narrative', label: '叙事结构', title: '按阅读顺序看每一章的场景分别承担什么叙事功能' },
+]
+
+function setViewMode(mode: TimelineViewMode): void {
+    viewMode.value = mode
+}
+
+// 两个只读视图不认筛选条件，只认章节范围：由卷 / 章筛选推导（未选卷章 = 全书章节）。
+// overview 为空时是空集，派生值不跨项目残留
+const chapterIds = computed(() => chapterIdsFor(timeline.overview, timeline.volume, timeline.chapter))
+const rangeText = computed(() => rangeLabel(timeline.overview, timeline.volume, timeline.chapter))
+
+/** 有章节才有范围可说（空项目直接是空态，不多一行「全部章节 · 0 章」） */
+const hasRange = computed(() => (timeline.overview?.chapters.length ?? 0) > 0)
+
+// ── 索引警告：overview.warnings 是后端给出的「不阻断的数据问题」 ──
+// 只如实转述索引给的警告，不下结论（数据缺失 ≠ 角色没出场）；没有警告时整块不占位
+const warnings = computed(() => timeline.overview?.warnings ?? [])
+const warningsOpen = ref(false)
+const warnListId = useId()
+
+// 警告条展开着的时候切书 / 重开：新项目的警告列表不该一上来就替旧项目的「开着」背书
+watch(() => timeline.overview, ov => {
+    if (!ov) warningsOpen.value = false
+})
 
 // ── 虚拟列表：实测高度优先，按行类型估算兜底 ────────────────
 // 实测行高放响应式 Map：itemHeight 在虚拟列表的计算里读取它，量测
@@ -70,6 +113,12 @@ watch(() => timeline.order, restoreScroll)
 // 里会把滚动容器的位置清零，不能指望它自己记得
 watch(() => ui.timelineOpen, open => {
     if (open) restoreScroll()
+})
+
+// 从热度图 / 叙事结构切回时间线也是同一种往返：时间线主体常驻挂载、只是被 v-show
+// 藏起来（保住已渲染的卡片、展开态与容器上的监听），显示回来后把记住的位置放回去
+watch(viewMode, mode => {
+    if (mode === 'timeline') restoreScroll()
 })
 
 /** 滚到某个场景（最早 / 最晚 / 定位当前场景）。场景被当前筛选藏起来时
@@ -205,33 +254,53 @@ function onScrollKey(e: KeyboardEvent): void {
     if (SCROLL_KEYS.has(e.key)) scrollIntent++
 }
 
+function attachScrollIntent(el: HTMLElement): void {
+    el.addEventListener('wheel', markScrollIntent, { passive: true })
+    el.addEventListener('touchmove', markScrollIntent, { passive: true })
+    el.addEventListener('pointerdown', markScrollIntent, { passive: true })
+    el.addEventListener('keydown', onScrollKey)
+}
+
+function detachScrollIntent(el: HTMLElement): void {
+    el.removeEventListener('wheel', markScrollIntent)
+    el.removeEventListener('touchmove', markScrollIntent)
+    el.removeEventListener('pointerdown', markScrollIntent)
+    el.removeEventListener('keydown', onScrollKey)
+}
+
+// 监听只对挂上的那个元素有效，而滚动容器是会换的：索引被清空（切书 / 同路径重开）、
+// 空项目、筛选无结果时主体整段被 v-if 链卸掉，数据回来时挂上的是新元素。只在
+// onMounted 挂一次的话，新元素上没有监听——滚动意图与翻页键计数从此失效，「定位
+// 当前场景」的校正会开始跟用户抢滚动。所以盯住容器元素本身：换了就摘旧挂新
+watch(containerProps.ref, (el, prev) => {
+    if (prev && prev !== el) detachScrollIntent(prev)
+    if (!el) return
+    attachScrollIntent(el)
+
+    // 新容器从 0 开始：把当前顺序记住的位置放回去（切书时 store 已清零，恢复到的就是 0）
+    restoreScroll()
+})
+
 onMounted(() => {
     if (typeof ResizeObserver !== 'undefined') {
         ro = new ResizeObserver(onRowResize)
         void nextTick(syncObserver)
     }
 
-    const el = containerProps.ref.value
-    el?.addEventListener('wheel', markScrollIntent, { passive: true })
-    el?.addEventListener('touchmove', markScrollIntent, { passive: true })
-    el?.addEventListener('pointerdown', markScrollIntent, { passive: true })
-    el?.addEventListener('keydown', onScrollKey)
-
     // 首次挂载（视图刚打开）：store 的 timelineOpen 监听可能已发起加载，
     // 这里只兜底没数据又没在途的情况
     if (!timeline.overview && !timeline.loading && workspace.root) void timeline.load()
-    restoreScroll()
 })
 
 onBeforeUnmount(() => {
     ro?.disconnect()
     ro = null
     keyToEl.clear()
+
+    // 容器上的监听平时由上面的 watch 跟着元素走；卸载时 watch 先停、子树后卸，
+    // 这一次要在这里摘
     const el = containerProps.ref.value
-    el?.removeEventListener('wheel', markScrollIntent)
-    el?.removeEventListener('touchmove', markScrollIntent)
-    el?.removeEventListener('pointerdown', markScrollIntent)
-    el?.removeEventListener('keydown', onScrollKey)
+    if (el) detachScrollIntent(el)
 })
 
 // ── 键盘漫游：卡片间移动焦点 ────────────────────────────────
@@ -336,74 +405,143 @@ const eras = computed(() => timeline.overview?.eras ?? [])
   >
     <div class="paper-texture" />
 
-    <!-- 顶栏（与编辑器工具栏同高对齐） -->
-    <header class="tl-topbar">
-      <button
-        class="ink-btn ink-btn--sm"
-        title="回到正文继续写作（Ctrl/Cmd+Shift+T 也可切换时间线）"
-        @click="ui.timelineOpen = false"
-      >
-        <i class="fa-solid fa-arrow-left" />
-        回到正文
-      </button>
+    <!-- 顶栏（宽窗口下与编辑器工具栏同高；中央栏放不下时分成两行，不裁切控件——
+         排布见 .tl-topbar 的容器查询） -->
+    <div class="tl-topbar-box">
+      <header class="tl-topbar">
+        <button
+          class="ink-btn ink-btn--sm tl-back"
+          title="回到正文继续写作（Ctrl/Cmd+Shift+T 也可切换时间线）"
+          @click="ui.timelineOpen = false"
+        >
+          <i class="fa-solid fa-arrow-left" />
+          <span class="tl-btn-text">回到正文</span>
+        </button>
 
-      <div class="tl-title">
-        <span class="tl-title-main seal-font">故事时间线</span>
-        <span class="tl-title-book">{{ timeline.overview?.bookTitle || workspace.ws?.bookTitle || '' }}</span>
-      </div>
+        <div class="tl-title">
+          <span class="tl-title-main seal-font">故事时间线</span>
+          <span class="tl-title-book">{{ timeline.overview?.bookTitle || workspace.ws?.bookTitle || '' }}</span>
+        </div>
 
-      <div
-        class="tl-seg"
-        role="group"
-        aria-label="排列顺序"
-      >
-        <button
-          class="tl-seg-item"
-          :class="{ 'is-active': timeline.order === 'story' }"
-          :aria-pressed="timeline.order === 'story'"
-          title="按事件发生的时间先后排列（倒叙 / 插叙一眼可见）"
-          @click="timeline.setOrder('story')"
+        <!-- 视图：时间线 / 出场热度 / 叙事结构。三者共用筛选行、范围说明与索引警告 -->
+        <div
+          class="tl-seg tl-view-seg"
+          role="group"
+          aria-label="视图"
         >
-          故事顺序
-        </button>
-        <button
-          class="tl-seg-item"
-          :class="{ 'is-active': timeline.order === 'reading' }"
-          :aria-pressed="timeline.order === 'reading'"
-          title="按章节阅读顺序排列，卡片带时间步标记"
-          @click="timeline.setOrder('reading')"
-        >
-          阅读顺序
-        </button>
-      </div>
+          <button
+            v-for="v in VIEW_MODES"
+            :key="v.mode"
+            type="button"
+            class="tl-seg-item"
+            :class="{ 'is-active': viewMode === v.mode }"
+            :aria-pressed="viewMode === v.mode"
+            :title="v.title"
+            @click="setViewMode(v.mode)"
+          >
+            {{ v.label }}
+          </button>
+        </div>
 
-      <div class="tl-tools">
-        <button
-          class="ink-btn ink-btn--sm"
-          :disabled="!workspace.scene"
-          title="把正在编辑的场景滚到视野中央"
-          @click="locateCurrent"
+        <!-- 排列顺序只管时间线视图 -->
+        <div
+          v-if="viewMode === 'timeline'"
+          class="tl-seg tl-order-seg"
+          role="group"
+          aria-label="排列顺序"
         >
-          <i class="fa-solid fa-location-dot" />
-          定位当前场景
-        </button>
-        <button
-          class="ink-btn ink-btn--sm tl-diag-btn"
-          title="打开右侧栏的诊断面板"
-          @click="ui.activePanel = 'diagnostics'"
-        >
-          <i class="fa-solid fa-clipboard-list" />
-          诊断
-          <span
-            v-if="timeline.issueDiagCount > 0"
-            class="tl-diag-badge num"
-          >{{ timeline.issueDiagCount }}</span>
-        </button>
-      </div>
-    </header>
+          <button
+            class="tl-seg-item"
+            :class="{ 'is-active': timeline.order === 'story' }"
+            :aria-pressed="timeline.order === 'story'"
+            title="按事件发生的时间先后排列（倒叙 / 插叙一眼可见）"
+            @click="timeline.setOrder('story')"
+          >
+            故事顺序
+          </button>
+          <button
+            class="tl-seg-item"
+            :class="{ 'is-active': timeline.order === 'reading' }"
+            :aria-pressed="timeline.order === 'reading'"
+            title="按章节阅读顺序排列，卡片带时间步标记"
+            @click="timeline.setOrder('reading')"
+          >
+            阅读顺序
+          </button>
+        </div>
+
+        <div class="tl-tools">
+          <!-- 定位当前场景只管时间线视图 -->
+          <button
+            v-if="viewMode === 'timeline'"
+            class="ink-btn ink-btn--sm"
+            :disabled="!workspace.scene"
+            title="把正在编辑的场景滚到视野中央"
+            @click="locateCurrent"
+          >
+            <i class="fa-solid fa-location-dot" />
+            <span class="tl-btn-text">定位当前场景</span>
+          </button>
+          <button
+            class="ink-btn ink-btn--sm tl-diag-btn"
+            title="打开右侧栏的诊断面板"
+            @click="ui.activePanel = 'diagnostics'"
+          >
+            <i class="fa-solid fa-clipboard-list" />
+            <span class="tl-btn-text">诊断</span>
+            <span
+              v-if="timeline.issueDiagCount > 0"
+              class="tl-diag-badge num"
+            >{{ timeline.issueDiagCount }}</span>
+          </button>
+        </div>
+      </header>
+    </div>
 
     <TimelineFilters />
-    <TimelineStatsBar @locate="locateScene" />
+
+    <!-- 范围说明：三个视图共用一条，说的就是传给热度图 / 叙事结构的章节范围 -->
+    <p
+      v-if="hasRange"
+      class="tl-range"
+    >
+      <span class="tl-range-cap">范围 ·</span> {{ rangeText }}
+    </p>
+
+    <TimelineStatsBar
+      v-if="viewMode === 'timeline'"
+      @locate="locateScene"
+    />
+
+    <!-- 索引警告：后端给出的「不阻断的数据问题」，逐条如实转述；没有警告时整块不占位 -->
+    <div
+      v-if="warnings.length > 0"
+      class="tl-warn"
+    >
+      <button
+        type="button"
+        class="tl-warn-toggle"
+        :aria-expanded="warningsOpen"
+        :aria-controls="warnListId"
+        @click="warningsOpen = !warningsOpen"
+      >
+        <i class="fa-solid fa-triangle-exclamation" />
+        <span>索引有 {{ warnings.length }} 处数据问题，统计可能不完整</span>
+        <span class="tl-warn-action">· {{ warningsOpen ? '收起' : '展开' }}</span>
+      </button>
+      <ul
+        v-if="warningsOpen"
+        :id="warnListId"
+        class="tl-warn-list"
+      >
+        <li
+          v-for="(w, i) in warnings"
+          :key="i"
+        >
+          {{ w }}
+        </li>
+      </ul>
+    </div>
 
     <!-- 一致性检查未完成：时间问题集合为空，如实提示 -->
     <p
@@ -423,6 +561,7 @@ const eras = computed(() => timeline.overview?.eras ?? [])
     <div
       v-if="!timeline.overview && timeline.loading"
       class="tl-state"
+      data-state="loading"
     >
       <i class="fa-solid fa-circle-notch fa-spin" />
       <p>正在铺开时间线…</p>
@@ -432,6 +571,7 @@ const eras = computed(() => timeline.overview?.eras ?? [])
     <div
       v-else-if="!timeline.overview && timeline.error"
       class="tl-state"
+      data-state="error"
     >
       <i class="fa-solid fa-circle-exclamation" />
       <p>时间线加载失败：{{ timeline.error }}</p>
@@ -443,10 +583,24 @@ const eras = computed(() => timeline.overview?.eras ?? [])
       </button>
     </div>
 
+    <!-- 无数据：不在加载、也没有错误，索引却是空的（项目没打开）——说清楚，不留白 -->
+    <div
+      v-else-if="!timeline.overview"
+      class="tl-state"
+      data-state="no-data"
+    >
+      <i class="fa-solid fa-book" />
+      <p>时间线还没有数据</p>
+      <p class="tl-state-sub">
+        项目打开后会自动加载全书的场景索引
+      </p>
+    </div>
+
     <!-- 空项目 -->
     <div
-      v-else-if="timeline.overview && timeline.overview.scenes.length === 0"
+      v-else-if="timeline.overview.scenes.length === 0"
       class="tl-state"
+      data-state="empty"
     >
       <i class="fa-solid fa-feather" />
       <p>这本书还没有场景</p>
@@ -460,8 +614,9 @@ const eras = computed(() => timeline.overview?.eras ?? [])
 
     <!-- 筛选无结果 -->
     <div
-      v-else-if="timeline.overview && cardIds.length === 0"
+      v-else-if="cardIds.length === 0"
       class="tl-state"
+      data-state="no-match"
     >
       <i class="fa-solid fa-filter" />
       <p>没有符合条件的场景</p>
@@ -473,99 +628,118 @@ const eras = computed(() => timeline.overview?.eras ?? [])
       </button>
     </div>
 
-    <!-- 时间轴主体（虚拟列表 + 左侧轴线） -->
-    <div
-      v-else-if="timeline.overview"
-      class="tl-body"
-      @keydown="onListKeydown"
-    >
+    <template v-else-if="timeline.overview">
+      <!-- 时间轴主体（虚拟列表 + 左侧轴线）：常驻挂载，切到别的视图时只是 v-show 藏起，
+           回来时恢复滚动位置（见 watch(viewMode)） -->
       <div
-        v-bind="containerProps"
-        class="tl-scroll"
-        @scroll="rememberScroll"
+        v-show="viewMode === 'timeline'"
+        class="tl-body"
+        @keydown="onListKeydown"
       >
         <div
-          v-bind="wrapperProps"
-          class="tl-list"
+          v-bind="containerProps"
+          class="tl-scroll"
+          @scroll="rememberScroll"
         >
           <div
-            class="tl-axis"
-            aria-hidden="true"
-          />
-          <div
-            v-for="row in list"
-            :key="row.data.key"
-            :data-row-key="row.data.key"
-            class="tl-row"
+            v-bind="wrapperProps"
+            class="tl-list"
           >
-            <span
-              class="tl-node"
-              :class="{ 'is-group': row.data.kind === 'group' }"
+            <div
+              class="tl-axis"
               aria-hidden="true"
             />
-
-            <!-- 故事顺序：时间分组标题 -->
             <div
-              v-if="row.data.kind === 'group'"
-              class="tl-group"
+              v-for="row in list"
+              :key="row.data.key"
+              :data-row-key="row.data.key"
+              class="tl-row"
             >
-              <template v-if="row.data.group.kind === 'dated' && row.data.group.time">
-                <span class="tl-group-time">{{ row.data.group.time.label }}<template v-if="precisionSuffix(row.data.group.time.precision)">{{ precisionSuffix(row.data.group.time.precision) }}</template></span>
-                <span
-                  v-if="row.data.scenes.length > 1"
-                  class="tl-group-sub"
-                >{{ row.data.scenes.length }} 个场景{{ sameTimePhrase(row.data.group.time.precision) }}</span>
-                <span
-                  v-if="gapText(row.data.gapDays, row.data.gapExact)"
-                  class="tl-group-gap"
-                >{{ gapText(row.data.gapDays, row.data.gapExact) }}</span>
-              </template>
-              <template v-else-if="row.data.group.kind === 'unplaced'">
-                <span class="tl-group-time tl-group-lost">时间无法定位</span>
-                <span class="tl-group-sub">标了时间，但历法解析不了，未参与排序</span>
-              </template>
-              <template v-else>
-                <span class="tl-group-time tl-group-unset">未设置时间</span>
-              </template>
-            </div>
-
-            <!-- 阅读顺序：章节标题行 -->
-            <div
-              v-else-if="row.data.kind === 'chapter'"
-              class="tl-chapter"
-            >
-              <span class="tl-chapter-no seal-font">第{{ row.data.no }}章</span>
-              <span class="tl-chapter-title">{{ row.data.title }}</span>
               <span
-                v-if="row.data.volumeName"
-                class="tl-chapter-vol"
-              >{{ row.data.volumeName }}</span>
-            </div>
+                class="tl-node"
+                :class="{ 'is-group': row.data.kind === 'group' }"
+                aria-hidden="true"
+              />
 
-            <!-- 事件卡片 -->
-            <TimelineCard
-              v-else
-              :scene="row.data.scene"
-              :step="row.data.step"
-              :chapter-title="chapterTitleOf(row.data.scene.chapterId)"
-              :chapter-no="row.data.scene.chapterNo"
-              :issues="timeline.issuesByScene.get(row.data.scene.id) ?? []"
-              :expanded="timeline.selectedId === row.data.scene.id"
-              :editing="workspace.scene?.id === row.data.scene.id"
-              :selected="timeline.selectedId === row.data.scene.id"
-              :tabindex-value="tabindexOf(row.data.scene.id)"
-              :entity-name="timeline.entityName"
-              :entity-kind="timeline.entityKind"
-              :eras="eras"
-              @toggle="toggleCard(row.data.scene.id)"
-              @enter="timeline.enterScene(row.data.scene.id)"
-              @ignore="askIgnore"
-              @open-diag="ui.activePanel = 'diagnostics'"
-            />
+              <!-- 故事顺序：时间分组标题 -->
+              <div
+                v-if="row.data.kind === 'group'"
+                class="tl-group"
+              >
+                <template v-if="row.data.group.kind === 'dated' && row.data.group.time">
+                  <span class="tl-group-time">{{ row.data.group.time.label }}<template v-if="precisionSuffix(row.data.group.time.precision)">{{ precisionSuffix(row.data.group.time.precision) }}</template></span>
+                  <span
+                    v-if="row.data.scenes.length > 1"
+                    class="tl-group-sub"
+                  >{{ row.data.scenes.length }} 个场景{{ sameTimePhrase(row.data.group.time.precision) }}</span>
+                  <span
+                    v-if="gapText(row.data.gapDays, row.data.gapExact)"
+                    class="tl-group-gap"
+                  >{{ gapText(row.data.gapDays, row.data.gapExact) }}</span>
+                </template>
+                <template v-else-if="row.data.group.kind === 'unplaced'">
+                  <span class="tl-group-time tl-group-lost">时间无法定位</span>
+                  <span class="tl-group-sub">标了时间，但历法解析不了，未参与排序</span>
+                </template>
+                <template v-else>
+                  <span class="tl-group-time tl-group-unset">未设置时间</span>
+                </template>
+              </div>
+
+              <!-- 阅读顺序：章节标题行 -->
+              <div
+                v-else-if="row.data.kind === 'chapter'"
+                class="tl-chapter"
+              >
+                <span class="tl-chapter-no seal-font">第{{ row.data.no }}章</span>
+                <span class="tl-chapter-title">{{ row.data.title }}</span>
+                <span
+                  v-if="row.data.volumeName"
+                  class="tl-chapter-vol"
+                >{{ row.data.volumeName }}</span>
+              </div>
+
+              <!-- 事件卡片 -->
+              <TimelineCard
+                v-else
+                :scene="row.data.scene"
+                :step="row.data.step"
+                :chapter-title="chapterTitleOf(row.data.scene.chapterId)"
+                :chapter-no="row.data.scene.chapterNo"
+                :issues="timeline.issuesByScene.get(row.data.scene.id) ?? []"
+                :expanded="timeline.selectedId === row.data.scene.id"
+                :editing="workspace.scene?.id === row.data.scene.id"
+                :selected="timeline.selectedId === row.data.scene.id"
+                :tabindex-value="tabindexOf(row.data.scene.id)"
+                :entity-name="timeline.entityName"
+                :entity-kind="timeline.entityKind"
+                :eras="eras"
+                @toggle="toggleCard(row.data.scene.id)"
+                @enter="timeline.enterScene(row.data.scene.id)"
+                @ignore="askIgnore"
+                @open-diag="ui.activePanel = 'diagnostics'"
+              />
+            </div>
           </div>
         </div>
       </div>
-    </div>
+
+      <!-- 只读视图：按需挂载（切走即卸，弹层 / 临时选中随之清掉）；跳转一律走 timeline.enterScene -->
+      <AppearanceHeatmap
+        v-if="viewMode === 'heatmap'"
+        :overview="timeline.overview"
+        :visible-indices="timeline.visibleIndices"
+        :chapter-ids="chapterIds"
+        @enter="timeline.enterScene"
+      />
+      <NarrativeStructure
+        v-if="viewMode === 'narrative'"
+        :overview="timeline.overview"
+        :visible-indices="timeline.visibleIndices"
+        :chapter-ids="chapterIds"
+        @enter="timeline.enterScene"
+      />
+    </template>
   </section>
 </template>
 
@@ -578,17 +752,54 @@ const eras = computed(() => timeline.overview?.eras ?? [])
 }
 
 // ── 顶栏 ────────────────────────────────────────────────
-.tl-topbar {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  height: 46px;
-  padding: 0 16px;
+// 顶栏的排布跟「中央栏有多宽」走（窗口宽度在这里不算数：右栏展开后中央栏可能只有
+// 420px 左右）。容器查询只能作用于后代，所以专门包一层做容器；条件写在下面
+.tl-topbar-box {
   flex-shrink: 0;
+  container-name: tl-topbar;
+  container-type: inline-size;
+}
+
+.tl-topbar {
+  display: grid;
+
+  // 默认按两行排：第一行 回到正文 / 标题 / 视图切换，第二行 排列顺序 / 工具（右对齐）。
+  // 放不下只是「一行放不下」，不会有控件被挤出或裁切
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    'back title view'
+    'order tools tools';
+  align-items: center;
+  align-content: center;
+  gap: 6px 16px;
+
+  // 不再固定高度：两行时要长高，单行时仍与编辑器工具栏同高
+  min-height: 46px;
+  padding: 0 16px;
   border-bottom: 1px solid var(--divider);
 }
 
+// 宽得下：全部排成一行
+@container tl-topbar (min-width: 900px) {
+  .tl-topbar {
+    grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+    grid-template-areas: 'back title view order tools';
+  }
+}
+
+// 中央栏很窄：按钮只留图标（title 仍是完整说明），把位置让给切换控件
+@container tl-topbar (max-width: 560px) {
+  .tl-btn-text {
+    display: none;
+  }
+}
+
+.tl-back {
+  grid-area: back;
+}
+
 .tl-title {
+  grid-area: title;
   display: flex;
   align-items: baseline;
   gap: 10px;
@@ -618,6 +829,14 @@ const eras = computed(() => timeline.overview?.eras ?? [])
   background: var(--surface-2);
 }
 
+.tl-view-seg {
+  grid-area: view;
+}
+
+.tl-order-seg {
+  grid-area: order;
+}
+
 .tl-seg-item {
   display: inline-flex;
   align-items: center;
@@ -640,10 +859,11 @@ const eras = computed(() => timeline.overview?.eras ?? [])
 }
 
 .tl-tools {
+  grid-area: tools;
+  justify-self: end;
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-left: auto;
 }
 
 .tl-diag-btn {
@@ -657,6 +877,80 @@ const eras = computed(() => timeline.overview?.eras ?? [])
   color: var(--btn-primary-color);
   font-size: 10px;
   line-height: 14px;
+}
+
+// ── 范围说明（三个视图共用一条） ────────────────────────
+.tl-range {
+  flex-shrink: 0;
+  padding: 4px 16px;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--ink-muted);
+  border-bottom: 1px solid var(--divider);
+}
+
+.tl-range-cap {
+  color: var(--ink-sec);
+  letter-spacing: 0.08em;
+}
+
+// ── 索引警告（沿用 .tl-check-note 的语言） ──────────────
+.tl-warn {
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--ink-warning) 8%, transparent);
+  border-bottom: 1px solid var(--divider);
+}
+
+.tl-warn-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 16px;
+  border: none;
+  background: transparent;
+  color: var(--ink-warning);
+  font-family: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.2s;
+
+  &:hover {
+    background: color-mix(in srgb, var(--ink-warning) 14%, transparent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ink-accent);
+    outline-offset: -2px;
+  }
+
+  i {
+    font-size: 11px;
+  }
+}
+
+.tl-warn-action {
+  flex-shrink: 0;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.tl-warn-list {
+  padding: 0 16px 8px 35px;
+  list-style: none;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--ink-warning);
+
+  li {
+    overflow-wrap: anywhere;
+
+    &::before {
+      content: '·';
+      margin-right: 8px;
+    }
+  }
 }
 
 // ── 提示条 ──────────────────────────────────────────────
@@ -693,6 +987,12 @@ const eras = computed(() => timeline.overview?.eras ?? [])
 
   p {
     margin: 0;
+  }
+
+  // 空态的补充说明：正常字距，不当标题念
+  .tl-state-sub {
+    font-size: 12px;
+    letter-spacing: normal;
   }
 }
 
