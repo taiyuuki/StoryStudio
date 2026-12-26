@@ -271,6 +271,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         ignoredListError.value = ''
         deletedFragments.value = []
 
+        // 时间线是盖在这本书编辑器上的视图，关项目就收掉。带着「开着」的状态回首页
+        // 再打开另一本书，新工作台里编辑器是 inert、时间线却没挂上（它只在开关由关变开
+        // 时挂载）。同路径重开走的是 openRoot，不在这里，视图开着照旧重新加载
+        ui.timelineOpen = false
+
         // MCP 服务跟随「当前打开的项目」：关闭项目即停服务，
         // 避免外部 Agent 仍能读写已关闭的书；偏好保留，重开项目自动恢复
         void api.mcpServerStop().catch(() => {})

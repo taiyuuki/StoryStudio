@@ -272,3 +272,20 @@ it('反复开关时间线：未保存草稿与冲突稿原样，不产生多余�
     await vi.advanceTimersByTimeAsync(0)
     expect(store.draftFor('f')).toBeUndefined() // 放行后正常收尾，不因开关受影响
 })
+
+it('关闭项目时收掉时间线开关：回首页再打开另一本书，不带过去；同路径重开不算关项目', async() => {
+    const store = await open()
+    useTimelineStore()
+    const ui = useUiStore()
+
+    ui.timelineOpen = true
+    expect(store.closeProject()).toBe(true)
+
+    // 带过去的话：新工作台以「时间线开着」挂载，编辑器 inert、时间线却没挂上
+    expect(ui.timelineOpen).toBe(false)
+
+    // 同路径重开（恢复存档、首页再次打开同一本书）走的是 openRoot：视图开着就重新加载，开关不动
+    ui.timelineOpen = true
+    await store.openRoot('/book')
+    expect(ui.timelineOpen).toBe(true)
+})
