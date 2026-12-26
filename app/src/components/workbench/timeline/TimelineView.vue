@@ -818,6 +818,13 @@ const eras = computed(() => timeline.overview?.eras ?? [])
   .tl-topbar .tl-order-seg {
     justify-self: center;
   }
+
+  // 极窄时标题轨道只剩 20–40px，装不下完整主字（~70px）：flex-shrink: 0 在这里只会
+  // 把文字怼到右邻的工具按钮上（重叠比省略更糟），恢复收缩让省略号接管。
+  // 两级类名同样是提特异性——基础规则 .tl-title .tl-title-main 在文件更靠后
+  .tl-topbar .tl-title .tl-title-main {
+    flex-shrink: 1;
+  }
 }
 
 .tl-back {
@@ -841,6 +848,11 @@ const eras = computed(() => timeline.overview?.eras ?? [])
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+
+    // 书名先让位：主字与书名默认等比收缩，420px 档主字会被挤成「故事时…」——
+    // 书名是次要信息且自带省略处理，收缩全部让给它，主字保持完整。
+    // 极窄档（≤400px，标题轨道可能只剩二三十px）在下面容器查询里恢复收缩
+    flex-shrink: 0;
   }
 
   .tl-title-book {
