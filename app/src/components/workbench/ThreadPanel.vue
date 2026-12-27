@@ -4,9 +4,11 @@ import { ElMessage } from 'element-plus'
 import KnowledgeMatrixDialog from './KnowledgeMatrixDialog.vue'
 import type { ThreadDto, ThreadKnowledgeDto, VolumeGroupDto } from '@/api/backend'
 import { api } from '@/api/backend'
+import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 
 const store = useWorkspaceStore()
+const ui = useUiStore()
 
 const matrixOpen = ref(false)
 const creating = ref(false)
@@ -288,6 +290,15 @@ function removeKnowledge(t: ThreadDto, k: ThreadKnowledgeDto) {
         >
           <i class="fa-solid fa-table-cells" />
           认知矩阵
+        </button>
+        <button
+          class="ink-btn ink-btn--sm"
+          data-action="thread-board"
+          title="伏笔追踪：找出尚未回收、长期没有动静的线索"
+          @click="ui.boardOpen = true"
+        >
+          <i class="fa-solid fa-diagram-project" />
+          伏笔追踪
         </button>
         <button
           class="ink-btn ink-btn--sm ink-btn--primary"
@@ -725,6 +736,11 @@ function removeKnowledge(t: ThreadDto, k: ThreadKnowledgeDto) {
   display: flex;
   align-items: center;
   justify-content: space-between;
+
+  /* 三个入口（认知矩阵 / 伏笔追踪 / 新线索）在窄面板里放不下时整行换行，
+     不把按钮文字压成两行 */
+  flex-wrap: wrap;
+  gap: 4px 8px;
   font-size: 12px;
 }
 
@@ -732,6 +748,11 @@ function removeKnowledge(t: ThreadDto, k: ThreadKnowledgeDto) {
   display: flex;
   align-items: center;
   gap: 6px;
+
+  /* 入口按钮一律单行文字：宁可整行换行，不在按钮里折行 */
+  .ink-btn {
+    white-space: nowrap;
+  }
 }
 
 .tp-create {
