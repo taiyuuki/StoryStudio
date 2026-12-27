@@ -468,9 +468,12 @@ function onKeydown(e: KeyboardEvent): void {
 
 <style scoped lang="scss">
 // 看板会盖在工作台中央栏上（可能只有 344–420px 宽）：一切可换行、min-width: 0、
-// 不设固定宽度。小字号强调色与叙事结构视图同一种调法（纯 token 过不了 AA，
-// 向正文墨色调两成，仍全部由主题 token 调出）
+// 不设固定宽度；作为覆盖层要撑满父容器（验收实测发现不加 flex: 1 / width: 100%
+// 时，在 flex 容器里会收缩到内容宽）。小字号强调色与叙事结构视图同一种调法
+// （纯 token 过不了 AA，向正文墨色调两成，仍全部由主题 token 调出）
 .tb-view {
+  flex: 1 1 auto;
+  width: 100%;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -812,9 +815,10 @@ function onKeydown(e: KeyboardEvent): void {
   color: var(--ink-sec);
 }
 
+// 状态徽标用中性色：红色留给沉寂警示（危险语义在卡上只有一种）
 .tb-badge.is-status {
-  border: 1px solid color-mix(in srgb, var(--tb-accent-ink) 40%, transparent);
-  color: var(--tb-accent-ink);
+  border: 1px solid var(--divider);
+  color: var(--ink-sec);
 }
 
 // 沉寂徽标：醒目 + 阈值小字
