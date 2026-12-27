@@ -350,6 +350,76 @@ it(':key 随会话变化（root | sessionVersion）重新挂载，清掉看板�
     expect(boardKeys).toEqual(['/book|0', '/book|1', '/book2|1'])
 })
 
+it('覆盖层接线：enter / pickChapter / retry 事件各自回到 store 对应动作', async() => {
+    const { root, store, ui } = await mountWorkbench()
+    const board = useThreadBoardStore()
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() }) // 不把假计时器漏给后面的用例
+    const pending: ((value: unknown) => void)[] = []
+    bridge.invoke.mockImplementation((cmd: string) => {
+        if (cmd === 'thread_board_overview') return new Promise(resolve => { pending.push(resolve) })
+
+        return Promise.reject(new Error(`unexpected: ${cmd}`))
+    })
+    const minimalOverview = {
+        reference:  { source: 'none', sceneId: null, chapterId: null, chapterNo: null, totalChapters: 1 },
+        chapters:   [{ id: 'ch_02', title: '二章', volumeOrder: 1 }],
+        threads:    [],
+        thresholds: { main: 10, minor: 20 },
+        warnings:   [],
+    }
+    ui.boardOpen = true
+    await vi.advanceTimersByTimeAsync(0)
+    expect(pending).toHaveLength(1)
+    pending[0](minimalOverview)
+    await vi.advanceTimersByTimeAsync(0)
+    const el = boardSection(root)!
+
+    // retry 事件 → store.retry（= 立即重拉，不等防抖）
+    const retry = el.props.onRetry as () => void
+    retry()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(pending).toHaveLength(2) // retry 自己发的请求，没有防抖延迟
+    pending[1](minimalOverview)
+    await vi.advanceTimersByTimeAsync(0)
+
+    // pickChapter 事件 → store.pickChapter：手选章生效，以章为参照重拉（防抖）
+    const pick = el.props.onPickChapter as (id: string) => void
+    pick('ch_02')
+    expect(board.pickedChapter).toBe('ch_02')
+    expect(board.reference).toEqual({ scene: null, chapter: 'ch_02' })
+    await vi.advanceTimersByTimeAsync(200)
+    expect(pending).toHaveLength(3)
+    pending[2](minimalOverview)
+    await vi.advanceTimersByTimeAsync(0)
+
+    // enter 事件 → store.enter：场景真的切过去才关看板（切不过去看板保持，见 store 规格）
+    bridge.invoke.mockImplementation((cmd: string, args: { sceneId?: string } = {}) => {
+        if (cmd === 'get_scene') {
+            return Promise.resolve({
+                id:                  args.sceneId,
+                chapterId:           'ch_09',
+                chapterTitle:        '九章',
+                title:               '甲',
+                pov:                 null,
+                mood:                null,
+                function:            null,
+                summary:             null,
+                storyTime:           null,
+                unreadableFragments: [],
+                fragments:           [],
+            })
+        }
+
+        return Promise.reject(new Error(`unexpected: ${cmd}`))
+    })
+    const enter = el.props.onEnter as (id: string) => void
+    enter('sc_09_2')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(store.scene?.id).toBe('sc_09_2') // 跳转是走 selectScene，不是改参照
+    expect(ui.boardOpen).toBe(false) // 场景切过去 → 关看板
+})
+
 it('覆盖层接线：store 的状态传给看板，refresh / close 事件回到 store', async() => {
     const { root, ui } = await mountWorkbench()
     const board = useThreadBoardStore()
