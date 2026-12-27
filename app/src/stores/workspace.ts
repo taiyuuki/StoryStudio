@@ -524,7 +524,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
             await api.deleteFragment(rootAtCall, sceneAtCall, fragmentId)
             if (root.value !== rootAtCall || session !== sessionAtCall) return
-            scene.value.fragments = scene.value.fragments.filter(f => f.id !== fragmentId)
+
+            // 本地过滤只作用于发起时所在的场景：确认 / 请求期间当前场景可能已经
+            // 变了（同会话切换、被外部删掉置空），不能把别的场景里同 ID 的片段
+            // 从界面上抹掉，也不能在 null 上炸出错误提示；切回原场景时经正常
+            // 链路（读场景 / 文件事件）重读到盘面
+            const current = scene.value
+            if (current?.id === sceneAtCall) {
+                current.fragments = current.fragments.filter(f => f.id !== fragmentId)
+            }
             void refresh()
             void refreshDeletedFragments()
             scheduleCompile()
