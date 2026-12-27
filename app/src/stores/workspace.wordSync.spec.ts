@@ -255,6 +255,26 @@ describe('纯片段事件的字数同步', () => {
         expect(wordsCalls).toEqual([['f_0001']])
     })
 
+    it('一个批次覆盖多个场景：一次请求，两个场景都落地、全书正确', async() => {
+        const ws = await open([
+            { id: 'sc_01', wordCount: 10 },
+            { id: 'sc_02', wordCount: 10, fragmentId: 'f_0002' },
+        ])
+
+        disk.words = [
+            { sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 2, wordCount: 21 },
+            { sceneId: 'sc_02', chapterId: 'ch_01', fragmentCount: 1, wordCount: 34 },
+        ]
+        await notify(['fragments/f_0001.md', 'fragments/f_0002.md'])
+
+        expect(wordsCalls).toEqual([['f_0001', 'f_0002']]) // 一次请求、ID 按出现序
+        const scenes = ws.ws?.chapters[0]?.scenes ?? []
+        expect(scenes[0]?.wordCount).toBe(21)
+        expect(scenes[1]?.wordCount).toBe(34)
+        expect(ws.ws?.totalWords).toBe(55) // 全书 = 21 + 34
+        expect(invokeCount('refresh_workspace')).toBe(0)
+    })
+
     it('AI 暂存合成的纯片段大批次（含重复路径）：只发一次字数请求且 ID 去重', async() => {
         const ws = await open([{ id: 'sc_01', wordCount: 10 }])
 
@@ -340,20 +360,45 @@ describe('迟到回执守卫', () => {
         expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(10)
     })
 
-    it('字数请求在途时又来了新批次：旧回执作废，新回执落地', async() => {
+    it('在途时又来了不同场景的批次：两个回执各自落地，s1 不被 s2 的批次作废', async() => {
+        const ws = await open([
+            { id: 'sc_01', wordCount: 10 },
+            { id: 'sc_02', wordCount: 10, fragmentId: 'f_0002' },
+        ])
+
+        disk.wordsHang = true
+        await notify(['fragments/f_0001.md']) // 批次 A（场景 sc_01）挂起
+        await notify(['fragments/f_0002.md']) // 批次 B（场景 sc_02，更新批次）也挂起
+        expect(wordsCalls).toEqual([['f_0001'], ['f_0002']])
+
+        settleWords(0, [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 30 }]) // A 这时才回（慢盘）
+        await vi.advanceTimersByTimeAsync(0)
+        settleWords(1, [{ sceneId: 'sc_02', chapterId: 'ch_01', fragmentCount: 1, wordCount: 55 }]) // B 后回
+        await vi.advanceTimersByTimeAsync(0)
+
+        const scenes = ws.ws?.chapters[0]?.scenes ?? []
+        expect(scenes[0]?.wordCount).toBe(30) // A 不因「有更新的请求」被整体丢弃
+        expect(scenes[1]?.wordCount).toBe(55)
+        expect(ws.ws?.totalWords).toBe(85) // 全书 = 30 + 55
+    })
+
+    it('同一场景的旧回执不覆盖新回执：先放新批次再放旧批次，树与全书保持新值', async() => {
         const ws = await open([{ id: 'sc_01', wordCount: 10 }])
 
         disk.wordsHang = true
-        await notify(['fragments/f_0001.md']) // 请求 1 挂起
+        await notify(['fragments/f_0001.md']) // 请求 A（旧）挂起
+        await notify(['fragments/f_0001.md']) // 请求 B（新）挂起
+        expect(wordsCalls).toHaveLength(2)
 
-        disk.wordsHang = false
-        disk.words = [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 77 }]
-        await notify(['fragments/f_0001.md']) // 请求 2（更新批次）当场回执
-        expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(77)
-
-        settleWords(0, [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 99 }]) // 请求 1 迟到
+        settleWords(1, [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 77 }]) // B 先回（新值）
         await vi.advanceTimersByTimeAsync(0)
-        expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(77) // 旧回执不覆盖
+        expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(77)
+        expect(ws.ws?.totalWords).toBe(77)
+
+        settleWords(0, [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 99 }]) // A 后回（更旧）
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(77) // 同场景旧不盖新
+        expect(ws.ws?.totalWords).toBe(77)
     })
 })
 
