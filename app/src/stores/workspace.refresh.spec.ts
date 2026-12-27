@@ -120,6 +120,12 @@ function baseInvoke(cmd: string, args: { root?: string } = {}) {
     }
     if (cmd === 'compile_project') return Promise.resolve({ ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: {} })
     if (cmd === 'list_ignored_diagnostics') return Promise.resolve({ entries: [], suppressedCount: 0 })
+
+    // 纯片段批次的定向字数同步（D 轮新增的只读查询）：回执与快照同口径（sc_01 / 1 字），
+    // 让「纯片段批次不发 refresh_workspace」的断言继续只钉分流行为本身
+    if (cmd === 'scene_words_for_fragments') {
+        return Promise.resolve({ scenes: [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 1 }], unknownFragmentIds: [], unreadableFragmentIds: [] })
+    }
     if (cmd === 'mcp_server_status') return Promise.resolve({ running: false })
     if (cmd === 'watch_start') return Promise.resolve({ state: 'running', root: args.root, attempt: 0, reason: null })
     if (cmd === 'watch_stop' || cmd === 'stats_sync_clock') return Promise.resolve(undefined)

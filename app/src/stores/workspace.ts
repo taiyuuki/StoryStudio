@@ -2,7 +2,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { type FragmentDraft, useFragmentSaves } from './fragmentSaves'
+import { type FragmentDraft, countWords, useFragmentSaves } from './fragmentSaves'
 import { useUiStore } from './ui'
 import { useBookStore } from './book'
 import type {
@@ -19,7 +19,9 @@ import type {
     IgnoredDiagnosticDto,
     RelationDto,
     SceneDetailDto,
+    SceneDto,
     ScenePatch,
+    SceneWordsReportDto,
     ThreadDto,
     WatchStatusDto,
     WordStatsSummaryDto,
@@ -90,6 +92,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const saves = useFragmentSaves(root, scene, () => {
         scheduleCompile()
         void refreshStats()
+
+        // 手写落盘后章节树与全书字数立即跟上（不等文件监听）：只读当前场景
+        // 的片段做一次定向字数同步，不扫全书
+        void syncSceneWords(scene.value?.fragments.map(f => f.id) ?? [])
     })
     const { fragmentSave, conflicts, saveFragment, editFragment, draftFor } = saves
 
@@ -149,6 +155,32 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // 与片段 foot 的字数同口径（Rust count_words），不混用前端全字符统计
     const sceneWordCount = computed(() =>
         scene.value?.fragments.reduce((sum, f) => sum + (f.wordCount ?? 0), 0) ?? 0)
+
+    /** 当前场景的草稿标注（写作进度看板的行内标记用）：有任何未保存片段时给
+     *  实时字数——有草稿的片段按草稿正文的 countWords（f.wordCount 只在保存
+     *  回执时更新，草稿期间仍是已保存口径，直接用会虚低），其余片段用已保存
+     *  字数；null = 没有草稿。树 / 全书是磁盘口径（见 applySceneWords），这
+     *  里故意把「正在写、还没存」的部分单独标出。纯 computed：只在草稿变化
+     *  时重算，每次按键只算一个片段的字数，不触发任何请求，也不在进度看板
+     *  的指纹里 */
+    const draftWords = computed<number | null>(() => {
+        const cur = scene.value
+        if (!cur) return null
+        let total = 0
+        let hasDraft = false
+        for (const f of cur.fragments) {
+            const d = draftFor(f.id)
+            if (d) {
+                hasDraft = true
+                total += countWords(d.local)
+            }
+            else {
+                total += f.wordCount ?? 0
+            }
+        }
+
+        return hasDraft ? total : null
+    })
     const errorCount = computed(() => {
         const d = compileResult.value
         if (!d?.ok) return 0
@@ -189,6 +221,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         entityAppliedTicket.clear()
         entityLandedSeq = 0
         entityWrites.clear()
+
+        // 字数同步的按场景落地序号、刷新基准与补拉集合同理：旧会话的序号不得
+        // 压制新会话的回执落地，旧刷新的在途标记不得拦截新会话的同步记账
+        sceneWordsLanded.clear()
+        refreshWordsFloor = 0
+        refreshPendingWords.clear()
+        refreshWordsActive = false
     }
 
     async function openRoot(dir: string): Promise<boolean> {
@@ -278,23 +317,60 @@ export const useWorkspaceStore = defineStore('workspace', () => {
      *  一律作废不落地；失败回执在请求已作废时静默（旧项目 / 旧会话的错误与
      *  当前作者无关），仍然有效的失败照旧提示。落地时按发起时的实体写入
      *  落地序号补丁快照（见 patchEntityWrites）：发起之后才落地的实体保存
-     *  可能没进快照，照单全收会把已保存的实体改回旧值 */
+     *  可能没进快照，照单全收会把已保存的实体改回旧值。与定向字数同步的
+     *  互相覆盖防护见「字数同步」一段：发起时记字数请求序号并标记在途，
+     *  成功落地时抬基准、补拉在途期间改过的片段 */
     async function refresh(): Promise<void> {
         if (!root.value) return
         const rootAtCall = root.value
         const sessionAtCall = session
         const request = ++refreshSeq
         const landedAtCall = entityLandedSeq
+
+        // 字数同步与整树刷新的互相覆盖防护（状态与说明在「字数同步」一段）
+        const wordsAtCall = sceneWordsSeq
+        refreshWordsActive = true
         try {
             const fresh = await api.refreshWorkspace(rootAtCall)
 
-            // 旧项目 / 旧会话 / 已有更新请求的响应丢弃（runCompile 同款守卫）
-            if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) return
+            // 旧项目 / 旧会话 / 已有更新请求的响应丢弃（runCompile 同款守卫）。
+            // 被作废时若有更新的刷新接棒，字数防护的补拉集合与在途标记归它
+            // 所有、不动；否则结束标记并清集合（旧树仍在，在途字数回执照常落地）
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) {
+                if (request === refreshSeq) {
+                    refreshWordsActive = false
+                    refreshPendingWords.clear()
+                }
+
+                return
+            }
             ws.value = patchEntityWrites(fresh, landedAtCall)
+
+            // 快照成功落地：字数落地基准抬到发起时的序号——发起更早的字数回执
+            // 读的是刷新之前的盘，不得写进刚落地的新树（方向 1）；刷新在途期间
+            // 发起过字数同步的片段补一次定向同步，用刷新之后的磁盘值覆盖快照
+            // 里可能的旧字数（方向 2）。先结束在途标记再补拉：补拉本身不必再
+            // 被记入集合
+            refreshWordsFloor = Math.max(refreshWordsFloor, wordsAtCall)
+            const pendingWords = [...refreshPendingWords]
+            refreshPendingWords.clear()
+            refreshWordsActive = false
+            if (pendingWords.length > 0) void syncSceneWords(pendingWords)
         }
         catch(err) {
-            if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) return
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) {
+                if (request === refreshSeq) {
+                    refreshWordsActive = false
+                    refreshPendingWords.clear()
+                }
+
+                return
+            }
             ElMessage.error((err as Error).message)
+
+            // 刷新失败：旧树仍在，基准不抬、在途字数回执照常落地；只清补拉集合
+            refreshWordsActive = false
+            refreshPendingWords.clear()
         }
     }
 
@@ -1463,6 +1539,113 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
+    // ── 字数同步（纯片段事件 / 自动保存的章节树与全书字数跟随）──
+    // 场景重读（refreshSceneFromDisk）只更新编辑器里的 scene.value；
+    // ws.chapters 与 ws.totalWords 平时只靠整树刷新（refresh_workspace 快照，
+    // total_words = 所有场景 word_count 之和）更新。纯片段事件刻意不整树
+    // 刷新（轻量优化，既有测试钉着），章节树与全书字数因此停在旧值。
+    // scene_words_for_fragments 恰好补上这块：对受影响的一批片段完整重读
+    // 所属场景，回执 { sceneId, chapterId, fragmentCount, wordCount } 与
+    // 章节树同一口径，前端只做内存落地、不读盘。
+
+    // 回执裁决：批次可能连发（连续保存、事件批次叠加），回执到达顺序不保证
+    // 等于发起顺序。与 refresh 的「只认最新一次」不同——快照是整树、整体丢
+    // 一份旧的无所谓；这里的回执只带受影响场景，有更新的批次在途时把整份回
+    // 执丢掉，会漏掉别的场景的更新（s1 的回执被 s2 的批次作废，s1 停在旧值）。
+    // 因此：落地只按「发起时的项目 + 会话」守卫，回执内部再按场景裁决——
+    // 每场景记最后一次已落地的请求序号，序号更小的同场景条目不再写入（同场
+    // 景旧不盖新），不同场景互不影响。Map 按场景 ID 有界，会话切换时由
+    // nextSession 清空
+    //
+    // 与整树刷新的互相覆盖：两份回执都是绝对值，但发起 / 落地先后不受控——
+    // 方向 1：字数请求先发（读盘较早、回执慢），刷新后发先落地，字数回执再
+    // 到会把新树里那一幕改回旧值 → refresh 落地时把基准抬到发起时的字数序号，
+    // 基准之前的回执整体不落地；方向 2：刷新先发（快照较早、回执慢），字数
+    // 同步先落地，快照落地时整树替换会把新字数盖回旧值 → 刷新在途期间发起
+    // 的字数同步把片段 ID 记入集合，刷新成功落地后对这些 ID 补一次定向同步
+    // （用刷新之后的盘面覆盖快照）。刷新失败 / 被作废两份都作废：基准不抬、
+    // 集合只清，在途字数回执照常落地。三样状态都随会话切换清空
+    let sceneWordsSeq = 0
+
+    /** 每场景最后一次已落地的字数请求序号：序号更小的同场景回执不再写入 */
+    const sceneWordsLanded = new Map<string, number>()
+
+    /** 整树刷新的落地基准：发起序号不大于它的字数回执读的是刷新之前的盘，
+     *  整体不落地（refresh 成功落地时抬到发起时的 sceneWordsSeq） */
+    let refreshWordsFloor = 0
+
+    /** 整树刷新在途期间发起过字数同步的片段 ID：刷新成功落地后补一次定向
+     *  同步（失败 / 被作废只清空，旧树仍在） */
+    const refreshPendingWords = new Set<string>()
+
+    /** 是否有整树刷新在途（发起后、结算前）：字数同步据此把 ID 记入补拉集合 */
+    let refreshWordsActive = false
+
+    /** 定向字数同步：对一批片段问后端受影响场景的最新字数并落进章节树。
+     *  请求用发起时的 root 发出，回执按「发起时的项目 + 会话」裁决 */
+    async function syncSceneWords(fragmentIds: string[]): Promise<void> {
+        if (!root.value || fragmentIds.length === 0) return
+        const ids = [...new Set(fragmentIds)] // AI 暂存合成的批次可能带重复路径
+        const rootAtCall = root.value
+        const sessionAtCall = session
+
+        // 整树刷新在途：这次同步读的盘与即将落地的新树先后不定，等刷新成功
+        // 落地后对这些片段补一次（方向 2，见上方「互相覆盖」说明）
+        if (refreshWordsActive) {
+            for (const id of ids) refreshPendingWords.add(id)
+        }
+
+        const request = ++sceneWordsSeq
+        try {
+            const report = await api.sceneWordsForFragments(rootAtCall, ids)
+
+            // 旧项目 / 旧会话的回执丢弃；仍有效的回执逐场景落地（见上）
+            if (root.value !== rootAtCall || session !== sessionAtCall) return
+            applySceneWords(report, request)
+        }
+        catch {
+
+            // 仍然有效（项目 / 会话未变）的请求失败：整树刷新兜底（快照自带
+            // 全部字数；刷新本身失败会照旧提示），不让字数悄悄停在旧值。
+            // 项目 / 会话已变则静默——旧项目的错误与当前作者无关
+            if (root.value !== rootAtCall || session !== sessionAtCall) return
+            void refresh()
+        }
+    }
+
+    /** 把字数回执落进章节树（syncSceneWords 专调）。先按整树刷新基准裁决：
+     *  发起序号不大于基准的回执读的是刷新之前的盘，写进刚落地的新树会把那
+     *  一幕改回旧值，整体不落地（方向 1；后续批次序号必然更大，不受影响）。
+     *  再按场景裁决：序号小于该场景已落地序号的条目是旧回执，跳过（同场景
+     *  旧不盖新，不同场景互不影响）。回执场景在树里找不到说明结构已变、整
+     *  树还没刷新（增量落地会把字数写进旧形状），整树刷新兜底。落地后用与
+     *  后端 build_workspace 相同的公式重算全书字数（全部场景 wordCount 之
+     *  和，只做内存求和）。回执来自磁盘：树与全书永远只反映磁盘，草稿不计入 */
+    function applySceneWords(report: SceneWordsReportDto, request: number): void {
+        const tree = ws.value
+        if (!tree) return
+        if (request <= refreshWordsFloor) return
+        const entries = (report?.scenes ?? []) // 回执缺失按「无变化」处理，不动树
+            .filter(e => request >= (sceneWordsLanded.get(e.sceneId) ?? 0))
+        if (entries.length === 0) return
+        const byId = new Map<string, SceneDto>()
+        for (const ch of tree.chapters) {
+            for (const sc of ch.scenes) byId.set(sc.id, sc)
+        }
+        for (const e of entries) {
+            const sc = byId.get(e.sceneId)
+            if (!sc) {
+                void refresh()
+
+                return
+            }
+            sc.wordCount = e.wordCount
+            sc.fragmentCount = e.fragmentCount
+            sceneWordsLanded.set(e.sceneId, request) // 只记真正写入的条目
+        }
+        tree.totalWords = tree.chapters.reduce((sum, ch) => sum + ch.scenes.reduce((s, sc) => s + sc.wordCount, 0), 0)
+    }
+
     // ── 文件监听（RFC-0019）：磁盘 → 前端实时同步 ────────────
     //
     // 磁盘是真相源，界面是镜像：MCP 写入与外部编辑器改 TOML 经 watcher
@@ -1549,6 +1732,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         // 面板读 ws，两边都要跟上
         const sceneScope = [...files].some(f => f.startsWith('fragments/') || f === 'structure.toml' || f === 'chapters.toml')
         if (sceneScope) refreshDraftScenes(true)
+
+        // 纯片段批次（批次非空且全部是片段）：定向同步受影响场景的字数，
+        // 让章节树 ws.chapters 与全书 totalWords 跟上磁盘（场景重读不覆盖
+        // 它们）。仍不整树刷新——轻量优化保住；含非片段文件的批次走下面
+        // 的整树刷新（快照自带全部字数），不再发字数请求避免重复。
+        // 只认 <id>.md：临时文件等非 .md 的 fragments/ 路径解析不出 ID，
+        // 不发起请求（'fragments/.md' 空 ID 一并排除）
+        if (files.size > 0 && [...files].every(f => f.startsWith('fragments/'))) {
+            const paths = [...files]
+                .filter(f => f.endsWith('.md') && f.length > 'fragments/.md'.length)
+                .map(f => f.slice('fragments/'.length, -'.md'.length))
+            const ids = [...new Set(paths)]
+            if (ids.length > 0) void syncSceneWords(ids)
+        }
 
         // 结构文件决定章节树形态：计代；阅读序变化可能意味着外部删了片段，
         // 找回列表跟随
@@ -1991,6 +2188,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         characters,
         entityName,
         sceneWordCount,
+        draftWords,
         errorCount,
         warningCount,
         ignoredCount,

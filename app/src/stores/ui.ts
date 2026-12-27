@@ -3,7 +3,7 @@ import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
 
 export type ThemeName = 'theme-dark' | 'theme-ink'
-export type DockPanel = 'anchoring' | 'book' | 'chapters' | 'diagnostics' | 'entities' | 'export' | 'git' | 'miao' | 'prompts' | 'stats' | 'threads' | 'worldview' | null
+export type DockPanel = 'anchoring' | 'book' | 'chapters' | 'diagnostics' | 'entities' | 'export' | 'git' | 'miao' | 'progress' | 'prompts' | 'stats' | 'threads' | 'worldview' | null
 
 export interface RecentProject {
     root:     string

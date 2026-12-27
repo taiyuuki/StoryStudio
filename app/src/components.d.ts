@@ -58,6 +58,7 @@ declare module 'vue' {
     OutlineForm: typeof import('./components/start/aiBook/OutlineForm.vue')['default']
     ProgressBoard: typeof import('./components/workbench/progress/ProgressBoard.vue')['default']
     ProgressChapterRow: typeof import('./components/workbench/progress/ProgressChapterRow.vue')['default']
+    ProgressPanel: typeof import('./components/workbench/ProgressPanel.vue')['default']
     PromptsPanel: typeof import('./components/workbench/PromptsPanel.vue')['default']
     RightDock: typeof import('./components/workbench/RightDock.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']

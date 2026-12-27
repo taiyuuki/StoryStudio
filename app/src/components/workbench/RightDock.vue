@@ -14,6 +14,7 @@ import StatsPanel from './StatsPanel.vue'
 import WorldviewPanel from './WorldviewPanel.vue'
 import ChaptersPanel from './ChaptersPanel.vue'
 import PromptsPanel from './PromptsPanel.vue'
+import ProgressPanel from './ProgressPanel.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { DOCK_WIDTH_DEFAULT, DOCK_WIDTH_MAX, DOCK_WIDTH_MIN, useUiStore } from '@/stores/ui'
 import { useMiaoStore } from '@/stores/miao'
@@ -36,6 +37,7 @@ const panels = computed(() =>
     new Map<string, { label: string; icon: string; comp: Component; badge?: number }>([
         ['miao', { label: '妙笔', icon: 'fa-solid fa-feather-pointed', comp: AiPanel }],
         ['chapters', { label: '章节脉络', icon: 'fa-solid fa-list-ol', comp: ChaptersPanel }],
+        ['progress', { label: '进度', icon: 'fa-solid fa-list-check', comp: ProgressPanel }],
         ['entities', { label: '设定', icon: 'fa-solid fa-users', comp: EntityPanel }],
         ['stats', { label: '码字统计', icon: 'fa-solid fa-chart-simple', comp: StatsPanel }],
         ['worldview', { label: '世界观', icon: 'fa-solid fa-globe', comp: WorldviewPanel }],
