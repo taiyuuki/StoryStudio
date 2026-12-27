@@ -707,4 +707,201 @@ describe('跳回正文', () => {
         expect(ws.scene?.id).toBe('sc_12_1')
         expect(ui.boardOpen).toBe(true)
     })
+
+    // ── 跳转的关板契约（可靠性）────────────────────────────
+    // 只有「本次导航成功、仍是发起时的会话、且还是同一次看板打开」才关板。
+    // 走真实 openRoot 打开任意路径的书（跨书 / 同路径重开用）；get_scene 支持
+    // 一次性闸门与按场景 ID 注入失败，其余命令补齐，看板回执走 pending 手动放行。
+    function mockBookApi() {
+        pending = []
+        const gates: { root: string, sceneId: string, taken: boolean, promise: Promise<unknown>, resolve: (value: unknown) => void }[] = []
+        const failScene = new Set<string>()
+        const gateScene = (root: string, sceneId: string) => {
+            let resolve!: (value: unknown) => void
+            const promise = new Promise<unknown>(r => { resolve = r })
+            gates.push({ root, sceneId, taken: false, promise, resolve })
+
+            return { promise, resolve }
+        }
+        bridge.invoke.mockImplementation((cmd: string, args: { root?: string; sceneId?: string } = {}) => {
+            if (cmd === 'open_project' || cmd === 'refresh_workspace') {
+                return Promise.resolve({
+                    root:           args.root ?? '',
+                    name:           '书',
+                    author:         null,
+                    language:       null,
+                    bookId:         'b_root',
+                    bookTitle:      '书',
+                    chapters:       [{ id: 'ch_01', title: '一', scenes: [{ id: 'sc_01', chapterId: 'ch_01', title: '甲', pov: null, mood: null, summary: null, fragmentCount: 1, wordCount: 1 }, { id: 'sc_02', chapterId: 'ch_01', title: '乙', pov: null, mood: null, summary: null, fragmentCount: 1, wordCount: 1 }] }],
+                    entities:       [],
+                    relations:      [],
+                    threads:        [],
+                    unresolvedRefs: [],
+                    totalWords:     1,
+                })
+            }
+            if (cmd === 'get_scene') {
+                const gate = gates.find(g => !g.taken && g.root === args.root && g.sceneId === args.sceneId)
+                if (gate) {
+                    gate.taken = true
+
+                    return gate.promise
+                }
+                if (failScene.has(args.sceneId!)) return Promise.reject(new Error('场景不存在'))
+
+                return Promise.resolve(sceneDetail(args.sceneId!, 'ch_01'))
+            }
+            if (cmd === 'compile_project') return Promise.resolve({ ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: {} })
+            if (cmd === 'list_ignored_diagnostics') return Promise.resolve({ entries: [], suppressedCount: 0 })
+            if (cmd === 'mcp_server_status') return Promise.resolve({ running: false })
+            if (cmd === 'watch_start') return Promise.resolve({ state: 'running', root: args.root, attempt: 0, reason: null })
+            if (cmd === 'watch_stop' || cmd === 'stats_sync_clock') return Promise.resolve(undefined)
+            if (cmd === 'deleted_fragments') return Promise.resolve([])
+            if (cmd === 'stats_summary') {
+                return Promise.resolve({ dailyGoal: 0, today: { manual: 0, ai: 0 }, streakDays: 0, recentDays: [], total: { manual: 0, ai: 0 } })
+            }
+            if (cmd === 'thread_board_overview') {
+                return new Promise((resolve, reject) => { pending.push({ resolve, reject }) })
+            }
+            throw new Error(`unexpected command: ${cmd}`)
+        })
+
+        return { gateScene, failScene }
+    }
+
+    async function openBook(root: string) {
+        const ws = useWorkspaceStore()
+        await ws.openRoot(root)
+
+        return { ws, b: useThreadBoardStore(), ui: useUiStore() }
+    }
+
+    it('enter 同场景重读失败：看板保持打开（场景 ID 本就等于目标，靠它推断不出失败）', async() => {
+        const { ws, b, ui } = await boot({ id: 'sc_12_1', chapterId: 'ch_12' })
+        ui.boardOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        settle(0, ov('v1'))
+        await vi.advanceTimersByTimeAsync(0)
+
+        bridge.invoke.mockImplementation((cmd: string, args: { sceneId?: string } = {}) => {
+            if (cmd === 'get_scene' && args.sceneId === 'sc_12_1') return Promise.reject(new Error('场景读不出来'))
+
+            return Promise.reject(new Error(`unexpected: ${cmd}`))
+        })
+        await b.enter('sc_12_1')
+        expect(ws.scene?.id).toBe('sc_12_1')
+        expect(ui.boardOpen).toBe(true)
+    })
+
+    it('快速连续点选两个触点：第一次被作废、第二次成功只关一次；第一次迟到回执不再动作', async() => {
+        const { ws, b, ui } = await boot({ id: 'sc_12_1', chapterId: 'ch_12' })
+        ui.boardOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        settle(0, ov('v1'))
+        await vi.advanceTimersByTimeAsync(0)
+
+        let release!: (value: unknown) => void
+        bridge.invoke.mockImplementation((cmd: string, args: { sceneId?: string } = {}) => {
+            if (cmd === 'get_scene' && args.sceneId === 'sc_09_2') {
+                return new Promise(resolve => { release = () => resolve(sceneDetail('sc_09_2', 'ch_09')) })
+            }
+            if (cmd === 'get_scene') return Promise.resolve(sceneDetail(args.sceneId!, 'ch_09'))
+
+            return Promise.reject(new Error(`unexpected: ${cmd}`))
+        })
+        const first = b.enter('sc_09_2') // 第一次挂在读取上
+        await vi.advanceTimersByTimeAsync(0)
+        await b.enter('sc_03_1') // 第二次正常落地并关板
+        expect(ws.scene?.id).toBe('sc_03_1')
+        expect(ui.boardOpen).toBe(false)
+
+        release() // 第一次的回执这时才到
+        await first
+        await vi.advanceTimersByTimeAsync(50)
+        expect(ws.scene?.id).toBe('sc_03_1') // 没有把场景带走
+        expect(ui.boardOpen).toBe(false) // 也没有再动开关
+    })
+
+    it('A1b 关板重开：迟到的跳转成功不关重新打开的看板', async() => {
+        const { ws, b, ui } = await boot({ id: 'sc_12_1', chapterId: 'ch_12' })
+        ui.boardOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        settle(0, ov('v1'))
+        await vi.advanceTimersByTimeAsync(0)
+
+        let release!: (value: unknown) => void
+        bridge.invoke.mockImplementation((cmd: string, args: { sceneId?: string } = {}) => {
+            if (cmd === 'get_scene' && args.sceneId === 'sc_09_2') {
+                return new Promise(resolve => { release = () => resolve(sceneDetail('sc_09_2', 'ch_09')) })
+            }
+            if (cmd === 'get_scene') return Promise.resolve(sceneDetail(args.sceneId!, 'ch_09'))
+            if (cmd === 'thread_board_overview') return new Promise((resolve, reject) => { pending.push({ resolve, reject }) })
+
+            return Promise.reject(new Error(`unexpected: ${cmd}`))
+        })
+        const pendingEnter = b.enter('sc_09_2') // 跳转挂在读取上
+        await vi.advanceTimersByTimeAsync(0)
+        ui.boardOpen = false
+        await vi.advanceTimersByTimeAsync(0) // 让「关」先被看见
+        ui.boardOpen = true // 用户重新打开看板
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ui.boardOpen).toBe(true)
+
+        release() // 迟到的跳转成功
+        await pendingEnter
+        await vi.advanceTimersByTimeAsync(50)
+        expect(ui.boardOpen).toBe(true) // 不得关掉重新打开的看板
+        expect(ws.scene?.id).toBe('sc_09_2') // 场景切换本身照常落地
+    })
+
+    it('同路径关闭重开（closeProject → openRoot）：旧请求作废，新打开的看板不被关', async() => {
+        pinia = createPinia()
+        setActivePinia(pinia)
+        const { gateScene } = mockBookApi()
+        const { ws, b, ui } = await openBook('/book')
+        ui.boardOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        settle(0, ov('v1'))
+        await vi.advanceTimersByTimeAsync(0)
+
+        // 挂起「重读当前场景」——重开后新会话回到的正是这个场景（lastScene 记忆）
+        const gate = gateScene('/book', 'sc_01')
+        const pendingEnter = b.enter('sc_01')
+        await vi.advanceTimersByTimeAsync(0)
+        ws.closeProject()
+        expect(await ws.openRoot('/book')).toBe(true) // 同一路径重新打开（恢复存档等）
+        ui.boardOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ui.boardOpen).toBe(true)
+
+        gate.resolve(sceneDetail('sc_01', 'ch_01')) // 旧请求这时才放行
+        await pendingEnter
+        await vi.advanceTimersByTimeAsync(50)
+        expect(ui.boardOpen).toBe(true) // 新会话的看板不被迟到回执关掉
+        expect(ws.scene?.id).toBe('sc_01')
+    })
+
+    it('A1 跨书同 ID：旧请求放行后不关新书的看板', async() => {
+        pinia = createPinia()
+        setActivePinia(pinia)
+        const { gateScene } = mockBookApi()
+        const a = await openBook('/book-a')
+        a.ui.boardOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+
+        const gate = gateScene('/book-a', 'sc_02')
+        const pendingEnter = a.b.enter('sc_02') // 书 A 的跳转挂在读取上
+        await vi.advanceTimersByTimeAsync(0)
+        a.ws.closeProject()
+        const b = await openBook('/book-b') // 同一 pinia：store 实例复用，正是缺陷发生的形态
+        await b.ws.selectScene('sc_02') // 书 B 里打开同 ID 的场景
+        b.ui.boardOpen = true
+        await vi.advanceTimersByTimeAsync(50)
+        expect(b.ui.boardOpen).toBe(true)
+
+        gate.resolve(sceneDetail('sc_02', 'ch_01')) // 书 A 的旧请求这时才放行
+        await pendingEnter
+        await vi.advanceTimersByTimeAsync(50)
+        expect(b.ui.boardOpen).toBe(true) // 新书的看板不被迟到回执关掉
+    })
 })
