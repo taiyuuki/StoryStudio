@@ -40,7 +40,6 @@ vi.mock('element-plus', () => ({
 }))
 vi.mock('./book', () => ({ useBookStore: () => ({ running: false }) }))
 
-import { ElMessageBox } from 'element-plus'
 import { useThreadBoardStore } from './threadBoard'
 import { useTimelineStore } from './timeline'
 import { useUiStore } from './ui'
@@ -463,8 +462,7 @@ describe('实体改动：时间线与看板', () => {
         expect(b.stale).toBe(false)
 
         disk.entities = [] // 档案已删：后端按 ID 回退
-        vi.mocked(ElMessageBox.confirm).mockResolvedValueOnce('confirm')
-        await ws.deleteEntity('lin')
+        await ws.deleteEntity('lin') // ElMessageBox.confirm 的 mock 返回 undefined：await 放行
         await vi.advanceTimersByTimeAsync(200)
         expect(requestsDone()).toBe(3)
         settle(2, boardOverview('v3'))

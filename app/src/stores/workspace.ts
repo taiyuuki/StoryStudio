@@ -705,6 +705,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
             const e = await api.createEntity(root.value, kind, name)
             ws.value?.entities.push(e)
+            indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
 
             return e
         }
@@ -722,6 +723,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const list = ws.value?.entities ?? []
             const idx = list.findIndex(x => x.id === entity.id)
             if (idx >= 0) list[idx] = entity
+            indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
             ElMessage.success('已保存')
         }
         catch(err) {
@@ -747,6 +749,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
                 ws.value.entities = ws.value.entities.filter(e => e.id !== entityId)
                 ws.value.relations = ws.value.relations.filter(r => r.from !== entityId && r.to !== entityId)
             }
+            indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
         }
         catch(err) {
             ElMessage.error((err as Error).message)
@@ -1266,13 +1269,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
      *  变化表达；这里不进 indexVersion，时间线不跟着线索文件无谓重拉。 */
     const threadsVersion = ref(0)
 
-    /** 时间线索引关心的文件：片段正文头与结构 / 大纲 / 纪元表 */
+    /** 时间线索引关心的文件：片段正文头、结构 / 大纲 / 纪元表与实体档案
+     *  （场景索引用实体档案取显示名与角色列表，改名必须重算） */
     function affectsIndex(f: string): boolean {
         return f.startsWith('fragments/')
             || f === 'structure.toml'
             || f === 'chapters.toml'
             || f === 'outline.toml'
             || f === 'worldview/timeline.toml'
+            || f.startsWith('entities/')
     }
 
     /** 批处理间隔：固定间隔而非 trailing 防抖——持续写入流下最坏延迟有界（§3 Goal 1） */

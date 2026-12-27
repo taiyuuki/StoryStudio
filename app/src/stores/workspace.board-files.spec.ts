@@ -39,7 +39,7 @@ vi.mock('element-plus', () => ({
 }))
 vi.mock('./book', () => ({ useBookStore: () => ({ running: false }) }))
 
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { useTimelineStore } from './timeline'
 import { useUiStore } from './ui'
 import { useWorkspaceStore } from './workspace'
@@ -232,6 +232,7 @@ it('应用内 saveEntity 改显示名：indexVersion 计代（自身落盘）、
     await ws.saveEntity(entity)
     expect(ws.ws?.entities[0]?.displayName).toBe('林秀儿')
     expect(ws.indexVersion).toBe(1) // 自身落盘不经文件监听，时间线索据此感知
+    await vi.advanceTimersByTimeAsync(200) // 时间线防抖重拉
     expect(timelineCalls()).toBe(2)
 })
 
@@ -241,12 +242,14 @@ it('应用内 createEntity / deleteEntity 成功：各计一代、时间线各�
     await ws.createEntity('character', '新角色')
     expect(ws.ws?.entities.some(e => e.id === 'xin')).toBe(true)
     expect(ws.indexVersion).toBe(1)
+    await vi.advanceTimersByTimeAsync(200) // 时间线防抖重拉
     expect(timelineCalls()).toBe(2)
 
-    vi.mocked(ElMessageBox.confirm).mockResolvedValueOnce('confirm')
+    // ElMessageBox.confirm 的 mock 返回 undefined：await 放行，删除照常进行
     await ws.deleteEntity('xin')
     expect(ws.ws?.entities.some(e => e.id === 'xin')).toBe(false)
     expect(ws.indexVersion).toBe(2)
+    await vi.advanceTimersByTimeAsync(200) // 时间线防抖重拉
     expect(timelineCalls()).toBe(3)
 })
 
