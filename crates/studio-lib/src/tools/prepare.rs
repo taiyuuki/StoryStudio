@@ -1679,6 +1679,78 @@ state_timeline = [{ scene = "sc_09_2", state = "known" }]
         rows
     }
 
+    /// 同沉寂章数时主线预警行排在支线之前。主线阈值 10、支线阈值 20，
+    /// 都埋在第 10 章、参照第 30 章 → 两条都警且同为沉寂 20 章；
+    /// threads.toml 刻意把支线写在前面：去掉「主线优先」的稳定排序会
+    /// 保持支线在前，用例才会真的变红
+    #[test]
+    fn prepare_stale_warnings_main_before_minor_on_tie() {
+        let tmp = setup();
+        let dir = tmp.path();
+
+        // 30 章，每章一个场景
+        let mut structure = String::from("[book]\nid = \"b_root\"\ntitle = \"测试\"\nchapters = [");
+        let chapter_ids: Vec<String> = (1..=30).map(|i| format!("ch_{i:02}")).collect();
+        structure.push_str(
+            &chapter_ids
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        structure.push_str("]\n");
+        for (i, ch) in chapter_ids.iter().enumerate() {
+            structure.push_str(&format!(
+                "\n[chapter.{ch}]\ntitle = \"第{}章\"\nscenes = [\"sc_{:02}\"]\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        for i in 1..=30 {
+            structure.push_str(&format!(
+                "\n[scene.sc_{i:02}]\ntitle = \"场景{i}\"\nfragments = []\n"
+            ));
+        }
+        std::fs::write(dir.join("structure.toml"), structure).unwrap();
+
+        // 支线在前、主线在后
+        std::fs::write(
+            dir.join("threads.toml"),
+            r#"[[thread]]
+id = "t_side_line"
+title = "次要传闻"
+priority = "minor"
+planted_at = "sc_10"
+
+[[thread]]
+id = "t_main_line"
+title = "旧玉佩"
+priority = "main"
+planted_at = "sc_10"
+"#,
+        )
+        .unwrap();
+
+        let tool = PrepareWritingTool::new(ToolContext::new(dir.to_path_buf()));
+        let out = tool
+            .execute(&serde_json::json!({ "scene_id": "sc_30" }))
+            .unwrap();
+
+        // 两条都警、都沉寂 20 章
+        let main_pos = out.find("（t_main_line·planted·主线）").unwrap();
+        let side_pos = out.find("（t_side_line·planted·支线）").unwrap();
+        assert!(out.contains("已沉寂 20 章"), "{out}");
+        assert!(
+            main_pos < side_pos,
+            "同沉寂章数时主线行应在支线行之前: \n{}",
+            parse_stale_rows(&out)
+                .iter()
+                .map(|(id, d)| format!("{id}:{d}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
     /// brief 模式只针对场景：按章节准备时没有「这一场戏」的核心上下文
     #[test]
     fn prepare_brief_mode_requires_scene() {
