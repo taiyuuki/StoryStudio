@@ -53,6 +53,21 @@ export type SceneMetaSaveOutcome = 'fields-failed' | 'saved' | 'stale' | 'time-f
 /** 场景切换的结果：成功 / 读取失败 / 被作废（更新的导航、取消导航、项目关闭或重开） */
 export type SceneSelectResult = 'failed' | 'success' | 'superseded'
 
+/** 实体保存的结果：saved=后端成功回执并已按回执更新发起会话的列表；failed=后端
+ *  拒绝（已提示，本地不动）；superseded=回执跨越了项目 / 会话切换（本地不动、
+ *  不提示、不计代；同路径重开时已触发一次文件事件重同步） */
+export type EntitySaveResult = 'failed' | 'saved' | 'superseded'
+
+/** 实体删除的结果：deleted=已删除并在发起会话生效；cancelled=用户取消确认；
+ *  failed=后端拒绝（已提示，本地不动）；superseded=确认或回执跨越了项目 /
+ *  会话切换（不发请求或本地不动、不提示、不计代） */
+export type EntityDeleteResult = 'cancelled' | 'deleted' | 'failed' | 'superseded'
+
+/** 实体合并的结果：merged=合并完成并已刷新发起会话；cancelled=用户取消确认；
+ *  failed=后端拒绝（已提示）；superseded=确认或回执跨越了项目 / 会话切换
+ *  （不发请求或本地不动、不提示） */
+export type EntityMergeResult = 'cancelled' | 'failed' | 'merged' | 'superseded'
+
 /** 内置观察者的展示名（实体观察者走 entityName 回落实体名） */
 const BUILTIN_OBSERVERS: Record<string, string> = {
     reader:     '读者',
@@ -712,39 +727,77 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     // ── 实体 / 关系 ────────────────────────────────────────
+    // 与场景写动作同一惯例（writeScene）：请求用发起时的 root 发出，回执按会话
+    // 纪元裁决。两本书的实体 ID 常常相同（跨书同 ID 的 lin），只按路径比较拦不住
+    // 「切书」与「同路径关闭重开」；确认框挂起期间也可能切会话，确认后、请求前
+    // 再复核一次。
+
     async function createEntity(kind: EntityKind, name: string): Promise<EntityDto | null> {
         if (!root.value) return null
+        const rootAtCall = root.value
+        const sessionAtCall = session
         try {
-            const e = await api.createEntity(root.value, kind, name)
+            const e = await api.createEntity(rootAtCall, kind, name)
+            if (root.value !== rootAtCall) return null // 新建已落在原项目，新项目不受影响
+            if (session !== sessionAtCall) {
+
+                // 同路径重开：建档已落在同一本书的磁盘上，补一次文件事件重同步，
+                // 让新会话按正常链路感知；不直接改列表、不提示
+                routeFsBatch(new Set([`entities/${kind}s/${e.id}.toml`]))
+
+                return null
+            }
             ws.value?.entities.push(e)
             indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
 
             return e
         }
         catch(err) {
+            if (root.value !== rootAtCall || session !== sessionAtCall) return null
             ElMessage.error((err as Error).message)
 
             return null
         }
     }
 
-    async function saveEntity(entity: EntityDto): Promise<void> {
-        if (!root.value) return
+    /** 保存实体档案。返回 saved=以后端成功回执更新本地列表；failed=后端拒绝
+     *  （已提示，本地不动）；superseded=回执跨越了项目 / 会话切换（静默，见上） */
+    async function saveEntity(entity: EntityDto): Promise<EntitySaveResult> {
+        if (!root.value) return 'superseded'
+        const rootAtCall = root.value
+        const sessionAtCall = session
         try {
-            await api.saveEntity(root.value, entity)
+            const saved = await api.saveEntity(rootAtCall, entity) // 后端回执是落盘后的权威数据
+            if (root.value !== rootAtCall) return 'superseded'
+            if (session !== sessionAtCall) {
+                routeFsBatch(new Set([`entities/${entity.kind}s/${entity.id}.toml`]))
+
+                return 'superseded'
+            }
             const list = ws.value?.entities ?? []
-            const idx = list.findIndex(x => x.id === entity.id)
-            if (idx >= 0) list[idx] = entity
+            const idx = list.findIndex(x => x.id === saved.id)
+            if (idx >= 0) list[idx] = saved
             indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
             ElMessage.success('已保存')
+
+            return 'saved'
         }
         catch(err) {
+            if (root.value !== rootAtCall || session !== sessionAtCall) return 'superseded'
             ElMessage.error((err as Error).message)
+
+            return 'failed'
         }
     }
 
-    async function deleteEntity(entityId: string): Promise<void> {
-        if (!root.value) return
+    /** 删除实体档案。deleted=已删除并发起会话已同步；cancelled=用户取消确认；
+     *  failed=后端拒绝（已提示）；superseded=确认或回执跨越了项目 / 会话切换
+     *  （确认后不再发请求；回执迟到则本地不动、不提示，同路径重开补一次重同步） */
+    async function deleteEntity(entityId: string): Promise<EntityDeleteResult> {
+        if (!root.value) return 'superseded'
+        const rootAtCall = root.value
+        const sessionAtCall = session
+        const targetKind = ws.value?.entities.find(x => x.id === entityId)?.kind ?? 'character'
         try {
             await ElMessageBox.confirm(
                 `删除「${ws.value?.entities.find(x => x.id === entityId)?.displayName ?? '该设定'}」后，正文里提到它的地方不会被自动清理（一致性检查会提示残留）。确定删除？`,
@@ -753,26 +806,45 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             )
         }
         catch {
-            return
+            return 'cancelled'
         }
+
+        // 确认框挂起期间会话可能已变：确认只对发起时的项目生效
+        if (root.value !== rootAtCall || session !== sessionAtCall) return 'superseded'
         try {
-            await api.deleteEntity(root.value, entityId)
+            await api.deleteEntity(rootAtCall, entityId)
+            if (root.value !== rootAtCall) return 'superseded'
+            if (session !== sessionAtCall) {
+                routeFsBatch(new Set([`entities/${targetKind}s/${entityId}.toml`]))
+
+                return 'superseded'
+            }
             if (ws.value) {
                 ws.value.entities = ws.value.entities.filter(e => e.id !== entityId)
                 ws.value.relations = ws.value.relations.filter(r => r.from !== entityId && r.to !== entityId)
             }
             indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
+
+            return 'deleted'
         }
         catch(err) {
+            if (root.value !== rootAtCall || session !== sessionAtCall) return 'superseded'
             ElMessage.error((err as Error).message)
+
+            return 'failed'
         }
     }
 
-    /** 合并实体（from 并入 into：锚点/关系/POV 等引用自动重定向），成功后全量刷新 */
-    async function mergeEntities(fromId: string, intoId: string): Promise<boolean> {
-        if (!root.value) return false
+    /** 合并实体（from 并入 into：锚点/关系/POV 等引用自动重定向），成功后全量刷新。
+     *  merged=合并完成；cancelled=用户取消确认；failed=后端拒绝（已提示）；
+     *  superseded=确认或回执跨越了项目 / 会话切换（静默，同路径重开补一次重同步） */
+    async function mergeEntities(fromId: string, intoId: string): Promise<EntityMergeResult> {
+        if (!root.value) return 'superseded'
+        const rootAtCall = root.value
+        const sessionAtCall = session
         const fromName = ws.value?.entities.find(x => x.id === fromId)?.displayName ?? fromId
         const intoName = ws.value?.entities.find(x => x.id === intoId)?.displayName ?? intoId
+        const fromKind = ws.value?.entities.find(x => x.id === fromId)?.kind ?? 'character'
         try {
             await ElMessageBox.confirm(
                 `将「${fromName}」并入「${intoName}」：前者的档案名与别名转入后者的别名，锚点/关系/POV/出场表等引用自动重定向，随后删除「${fromName}」。确定合并？`,
@@ -781,20 +853,28 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             )
         }
         catch {
-            return false
+            return 'cancelled'
         }
+        if (root.value !== rootAtCall || session !== sessionAtCall) return 'superseded'
         try {
-            const summary = await api.mergeEntities(root.value, fromId, intoId)
+            const summary = await api.mergeEntities(rootAtCall, fromId, intoId)
+            if (root.value !== rootAtCall) return 'superseded'
+            if (session !== sessionAtCall) {
+                routeFsBatch(new Set([`entities/${fromKind}s/${fromId}.toml`]))
+
+                return 'superseded'
+            }
             ElMessage.success(summary)
             await refresh()
             scheduleCompile()
 
-            return true
+            return 'merged'
         }
         catch(err) {
+            if (root.value !== rootAtCall || session !== sessionAtCall) return 'superseded'
             ElMessage.error((err as Error).message)
 
-            return false
+            return 'failed'
         }
     }
 

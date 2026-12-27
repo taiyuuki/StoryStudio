@@ -143,13 +143,16 @@ async function create() {
     }
 }
 
+// 列表只反映后端成功回执（store 内按回执更新本地列表）；失败保留草稿，
+// 错误提示由 store 弹出。不再把 UI 当前草稿回写进已保存实体——否则保存
+// 失败会显示没存上的名字，延迟保存期间继续输入会把乙写进只存了甲的列表
 async function save() {
     await store.saveEntity(JSON.parse(JSON.stringify(draft)) as EntityDto)
-    if (selected.value) Object.assign(selected.value, JSON.parse(JSON.stringify(draft)))
 }
 
+// 只在真删掉后才清选中；取消确认 / 失败 / 作废都留在原地
 async function remove(e: EntityDto) {
-    await store.deleteEntity(e.id)
+    if (await store.deleteEntity(e.id) !== 'deleted') return
     if (selectedId.value === e.id) selectedId.value = null
 }
 
@@ -162,8 +165,8 @@ const mergeCandidates = computed(() =>
 
 async function doMerge() {
     if (!selected.value || !mergeTargetId.value) return
-    const ok = await store.mergeEntities(selected.value.id, mergeTargetId.value)
-    if (ok) {
+    const result = await store.mergeEntities(selected.value.id, mergeTargetId.value)
+    if (result === 'merged') {
         merging.value = false
         selectedId.value = null
     }
@@ -314,6 +317,27 @@ function label(r: string): string {
 
     return map[r] ?? r
 }
+
+// ── 会话边界：面板本地状态跟随项目会话 ────────────────────
+// RightDock 不随会话重挂：同路径重开 / 换书时 store.ws 不经过 null，面板实例
+// 原样留着——selectedId / draft / 合并与关系表单若不复位，旧会话的草稿会被
+// 整份保存进当前项目的同 ID 实体。sessionVersion 在 openRoot 提交 / 关闭项目
+// 时推进（同路径重开也 +1），据此回到初始列表态；初次挂载不触发
+watch(() => store.sessionVersion, () => {
+    selectedId.value = null
+    creating.value = false
+    newName.value = ''
+    merging.value = false
+    mergeTargetId.value = ''
+    relCreating.value = false
+    relEditingId.value = null
+    relAtScene.value = ''
+    relForm.from = ''
+    relForm.to = ''
+    relForm.relation = 'knows'
+    relValidForm.from = ''
+    relValidForm.until = ''
+})
 </script>
 
 <template>
@@ -809,7 +833,7 @@ function label(r: string): string {
         </button>
         <button
           class="ink-btn ink-btn--sm ink-btn--danger"
-          @click="remove(selected); selectedId = null"
+          @click="remove(selected)"
         >
           <i class="fa-regular fa-trash-can" />
           删除
