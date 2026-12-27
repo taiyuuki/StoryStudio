@@ -706,20 +706,13 @@ impl Tool for CreateThreadTool {
 // ============================================================================
 
 /// 从 ThreadDef 的 loose-typed 字段推导状态（与 ThreadStatus::derive 逻辑一致）。
+///
+/// 实现已上移到 [`crate::thread_activity::derive_thread_status`]——那是
+/// Agent 备稿与桌面伏笔看板共享的唯一实现，这里保留薄转调，老调用点不动。
 pub(super) fn derive_thread_status(
     t: &story_project_format::threads_file::ThreadDef,
 ) -> &'static str {
-    if t.abandoned {
-        "abandoned"
-    } else if t.resolved_at.is_some() {
-        "resolved"
-    } else if t.revealed_at.is_some() {
-        "revealed"
-    } else if t.planted_at.is_some() {
-        "planted"
-    } else {
-        "planned"
-    }
+    crate::thread_activity::derive_thread_status(t)
 }
 
 /// get_threads — 线索列表（过滤 / 分页）与单条详情的统一入口
