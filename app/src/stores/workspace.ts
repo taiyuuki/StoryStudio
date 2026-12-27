@@ -19,7 +19,9 @@ import type {
     IgnoredDiagnosticDto,
     RelationDto,
     SceneDetailDto,
+    SceneDto,
     ScenePatch,
+    SceneWordsReportDto,
     ThreadDto,
     WatchStatusDto,
     WordStatsSummaryDto,
@@ -90,6 +92,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const saves = useFragmentSaves(root, scene, () => {
         scheduleCompile()
         void refreshStats()
+
+        // 手写落盘后章节树与全书字数立即跟上（不等文件监听）：只读当前场景
+        // 的片段做一次定向字数同步，不扫全书
+        void syncSceneWords(scene.value?.fragments.map(f => f.id) ?? [])
     })
     const { fragmentSave, conflicts, saveFragment, editFragment, draftFor } = saves
 
@@ -149,6 +155,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // 与片段 foot 的字数同口径（Rust count_words），不混用前端全字符统计
     const sceneWordCount = computed(() =>
         scene.value?.fragments.reduce((sum, f) => sum + (f.wordCount ?? 0), 0) ?? 0)
+
+    /** 当前场景的草稿标注（写作进度看板的行内标记用）：有任何未保存片段时给
+     *  实时字数（sceneWordCount 含草稿），null = 没有草稿。树 / 全书是磁盘
+     *  口径（见 applySceneWords），这里故意把「正在写、还没存」的部分单独标出 */
+    const draftWords = computed<number | null>(() => {
+        const cur = scene.value
+        if (!cur) return null
+        const hasUnsaved = cur.fragments.some(f => (fragmentSave.value[f.id] ?? 'saved') !== 'saved')
+
+        return hasUnsaved ? sceneWordCount.value : null
+    })
     const errorCount = computed(() => {
         const d = compileResult.value
         if (!d?.ok) return 0
@@ -1463,6 +1480,71 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
+    // ── 字数同步（纯片段事件 / 自动保存的章节树与全书字数跟随）──
+    // 场景重读（refreshSceneFromDisk）只更新编辑器里的 scene.value；
+    // ws.chapters 与 ws.totalWords 平时只靠整树刷新（refresh_workspace 快照，
+    // total_words = 所有场景 word_count 之和）更新。纯片段事件刻意不整树
+    // 刷新（轻量优化，既有测试钉着），章节树与全书字数因此停在旧值。
+    // scene_words_for_fragments 恰好补上这块：对受影响的一批片段完整重读
+    // 所属场景，回执 { sceneId, chapterId, fragmentCount, wordCount } 与
+    // 章节树同一口径，前端只做内存落地、不读盘。
+
+    // 同书并发同步只认最新一次请求：批次连发（连续保存、事件批次叠加）时，
+    // 迟到的旧回执不得覆盖较新的数据（refresh / runCompile 同款守卫）
+    let sceneWordsSeq = 0
+
+    /** 定向字数同步：对一批片段问后端受影响场景的最新字数并落进章节树。
+     *  请求用发起时的 root 发出，回执按「项目 + 会话 + 最新请求」裁决 */
+    async function syncSceneWords(fragmentIds: string[]): Promise<void> {
+        if (!root.value || fragmentIds.length === 0) return
+        const ids = [...new Set(fragmentIds)] // AI 暂存合成的批次可能带重复路径
+        const rootAtCall = root.value
+        const sessionAtCall = session
+        const request = ++sceneWordsSeq
+        try {
+            const report = await api.sceneWordsForFragments(rootAtCall, ids)
+
+            // 旧项目 / 旧会话 / 已有更新批次的回执丢弃：字数收敛由后续批次
+            // 或整树刷新接管，不在这里补
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== sceneWordsSeq) return
+            applySceneWords(report)
+        }
+        catch {
+
+            // 仍然有效的最新请求失败：整树刷新兜底（快照自带全部字数；刷新
+            // 本身失败会照旧提示），不让字数悄悄停在旧值。请求已作废则静默
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== sceneWordsSeq) return
+            void refresh()
+        }
+    }
+
+    /** 把字数回执落进章节树（syncSceneWords 专调）。回执场景在树里找不到
+     *  说明结构已变、整树还没刷新（增量落地会把字数写进旧形状），整树刷新
+     *  兜底；否则按「场景 ID → 场景对象」索引逐条就地更新，最后用与后端
+     *  build_workspace 相同的公式重算全书字数（全部场景 wordCount 之和，
+     *  只做内存求和）。回执来自磁盘：树与全书永远只反映磁盘，草稿不计入 */
+    function applySceneWords(report: SceneWordsReportDto): void {
+        const tree = ws.value
+        if (!tree) return
+        const entries = report?.scenes ?? [] // 回执缺失按「无变化」处理，不动树
+        if (entries.length === 0) return
+        const byId = new Map<string, SceneDto>()
+        for (const ch of tree.chapters) {
+            for (const sc of ch.scenes) byId.set(sc.id, sc)
+        }
+        for (const e of entries) {
+            const sc = byId.get(e.sceneId)
+            if (!sc) {
+                void refresh()
+
+                return
+            }
+            sc.wordCount = e.wordCount
+            sc.fragmentCount = e.fragmentCount
+        }
+        tree.totalWords = tree.chapters.reduce((sum, ch) => sum + ch.scenes.reduce((s, sc) => s + sc.wordCount, 0), 0)
+    }
+
     // ── 文件监听（RFC-0019）：磁盘 → 前端实时同步 ────────────
     //
     // 磁盘是真相源，界面是镜像：MCP 写入与外部编辑器改 TOML 经 watcher
@@ -1549,6 +1631,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         // 面板读 ws，两边都要跟上
         const sceneScope = [...files].some(f => f.startsWith('fragments/') || f === 'structure.toml' || f === 'chapters.toml')
         if (sceneScope) refreshDraftScenes(true)
+
+        // 纯片段批次（批次非空且全部是片段）：定向同步受影响场景的字数，
+        // 让章节树 ws.chapters 与全书 totalWords 跟上磁盘（场景重读不覆盖
+        // 它们）。仍不整树刷新——轻量优化保住；含非片段文件的批次走下面
+        // 的整树刷新（快照自带全部字数），不再发字数请求避免重复
+        if (files.size > 0 && [...files].every(f => f.startsWith('fragments/'))) {
+            const paths = [...files].filter(f => f.endsWith('.md')).map(f => f.slice('fragments/'.length, -'.md'.length))
+            const ids = [...new Set(paths)]
+            if (ids.length > 0) void syncSceneWords(ids)
+        }
 
         // 结构文件决定章节树形态：计代；阅读序变化可能意味着外部删了片段，
         // 找回列表跟随
@@ -1991,6 +2083,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         characters,
         entityName,
         sceneWordCount,
+        draftWords,
         errorCount,
         warningCount,
         ignoredCount,
