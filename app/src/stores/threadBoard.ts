@@ -64,6 +64,16 @@ export const useThreadBoardStore = defineStore('threadBoard', () => {
         { flush: 'sync' },
     )
 
+    // 打开周期：看板每次由关变开 +1。enter 发起时记下周期，回执到达时周期已变 =
+    // 用户关掉看板又重新打开过——迟到的跳转成功不得关掉这个新打开的看板（会话
+    // 纪元拦不住这种：项目没变，只是开关了一圈）。同步 flush：enter 可能在开关
+    // 赋值之后立刻发起（同一拍内），计数必须赶在它取值之前落地；不带 immediate——
+    // store 创建时开关已开着也不用先计数（enter 记下 0，之后关→开变 1 照样能检出）
+    let openCycle = 0
+    watch(() => ui.boardOpen, open => {
+        if (open) openCycle++
+    }, { flush: 'sync' })
+
     async function load(): Promise<void> {
         const project = workspace.root
         if (!project) return
@@ -194,12 +204,19 @@ export const useThreadBoardStore = defineStore('threadBoard', () => {
         void load()
     }
 
-    /** 从看板跳回正文：只有场景真的切换成功才关看板——selectScene 自己吞错误
-     *  返回 void，以 workspace.scene 是否变为目标为准。失败（场景被删、读取
-     *  失败）留在看板，失败提示由 workspace.selectScene 自己给出 */
+    /** 从看板跳回正文：只有「本次导航成功、仍是发起时的项目会话（纪元未变）、
+     *  且还是同一次看板打开（打开周期未变）」才关板——selectScene 返回明确结果，
+     *  不再拿「当前场景 ID 是否等于目标」推断成败（跨书同 ID、同场景重读失败、
+     *  关板重开的迟到成功都会误判）。失败 / 被作废留在看板，失败提示由
+     *  workspace.selectScene 自己给出 */
     async function enter(sceneId: string): Promise<void> {
-        await workspace.selectScene(sceneId)
-        if (workspace.scene?.id === sceneId) ui.boardOpen = false
+        const sessionAtCall = epoch
+        const openAtCall = openCycle
+        const result = await workspace.selectScene(sceneId)
+        if (result !== 'success') return
+        if (epoch !== sessionAtCall || openCycle !== openAtCall) return
+        if (!ui.boardOpen) return
+        ui.boardOpen = false
     }
 
     return {

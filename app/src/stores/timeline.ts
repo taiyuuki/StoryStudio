@@ -367,6 +367,15 @@ export const useTimelineStore = defineStore('timeline', () => {
         { flush: 'sync' },
     )
 
+    // 打开周期：时间线每次由关变开 +1。enterScene 发起时记下周期，回执到达时周期
+    // 已变 = 用户关掉又重新打开过——迟到的跳转成功不得关掉这个新打开的时间线
+    // （会话纪元拦不住这种：项目没变，只是开关了一圈）。同步 flush：enterScene
+    // 可能在开关赋值之后立刻发起，计数必须赶在它取值之前落地
+    let openCycle = 0
+    watch(() => ui.timelineOpen, open => {
+        if (open) openCycle++
+    }, { flush: 'sync' })
+
     async function load(): Promise<void> {
         const project = workspace.root
         if (!project) return
@@ -628,11 +637,19 @@ export const useTimelineStore = defineStore('timeline', () => {
         scrollTops.value = { ...scrollTops.value, [o]: top }
     }
 
-    /** 从时间线回到正文：切换成功落地才关视图；失败 / 被作废留在时间线
-     *  （失败提示由 workspace.selectScene 自己给出） */
+    /** 从时间线回到正文：只有「本次导航成功、仍是发起时的会话（纪元未变）、
+     *  且还是同一次视图打开（打开周期未变）」才关时间线——selectScene 返回明确
+     *  结果，不再拿「当前场景 ID 是否等于目标」推断成败（跨书同 ID、同场景重读
+     *  失败、关了又重开的迟到成功都会误判）。失败 / 被作废留在时间线（失败提示
+     *  由 workspace.selectScene 自己给出） */
     async function enterScene(id: string): Promise<void> {
-        await workspace.selectScene(id)
-        if (workspace.scene?.id === id) ui.timelineOpen = false
+        const sessionAtCall = epoch
+        const openAtCall = openCycle
+        const result = await workspace.selectScene(id)
+        if (result !== 'success') return
+        if (epoch !== sessionAtCall || openCycle !== openAtCall) return
+        if (!ui.timelineOpen) return
+        ui.timelineOpen = false
     }
 
     return {

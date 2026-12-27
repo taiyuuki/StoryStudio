@@ -50,6 +50,9 @@ interface SceneWrite {
  *  表单随旧会话作废，不再有任何动作） */
 export type SceneMetaSaveOutcome = 'fields-failed' | 'saved' | 'stale' | 'time-failed'
 
+/** 场景切换的结果：成功 / 读取失败 / 被作废（更新的导航、取消导航、项目关闭或重开） */
+export type SceneSelectResult = 'failed' | 'success' | 'superseded'
+
 /** 内置观察者的展示名（实体观察者走 entityName 回落实体名） */
 const BUILTIN_OBSERVERS: Record<string, string> = {
     reader:     '读者',
@@ -306,12 +309,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         navigation++
     }
 
-    async function selectScene(sceneId: string): Promise<void> {
-        if (!root.value) return
+    /** 切换 / 重读场景。返回结果供「跳回正文后关视图」这类调用方判断，别再拿
+     *  「当前场景 ID 是否等于目标」推断成败——跨书同 ID、同场景重读失败都会误判：
+     *  success=读取落地并已应用（切了场景或同场景合并），且落地时仍是当前导航；
+     *  failed=读取失败（错误提示照旧在这里弹出）；superseded=没有打开的项目，
+     *  或请求在落地前被作废（更新的导航、取消导航、项目关闭或重开） */
+    async function selectScene(sceneId: string): Promise<SceneSelectResult> {
+        if (!root.value) return 'superseded'
         const request = ++navigation
         try {
             const fresh = await readScene(sceneId, () => request === navigation)
-            if (!fresh || request !== navigation) return
+            if (!fresh || request !== navigation) return 'superseded'
             watching++
             const valid = () => request === navigation
             if (scene.value?.id === sceneId) mergeSceneFromDisk(fresh, valid)
@@ -327,9 +335,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
                 sceneTitle:   scene.value.title || '未命名场景',
                 ts:           Date.now(),
             })
+
+            return 'success'
         }
         catch(err) {
             ElMessage.error((err as Error).message)
+
+            return 'failed'
         }
     }
 
