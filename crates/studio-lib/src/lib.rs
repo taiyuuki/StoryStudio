@@ -23,6 +23,7 @@ pub mod history;
 pub mod journal;
 pub mod llm_json;
 pub mod mutations;
+pub mod progress;
 pub mod project;
 pub mod project_lock;
 pub mod prompt_custom;

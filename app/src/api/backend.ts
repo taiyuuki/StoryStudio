@@ -1416,6 +1416,155 @@ export interface ChapterProgressDto {
     status: string
 }
 
+// ── 写作进度看板（progress_overview 一次带回整份只读快照） ──────────
+//
+// 与 crates/studio-lib/src/progress.rs 的结构一一对应（camelCase）。不变量：
+// - 只读：不进写闸、不迁移、不写盘、不调 AI；
+// - 字数沿用 count_words，按阅读结构里的实际正文统计（与章节树 / 编辑器同口径），
+//   与码字统计的手写 / AI 历史累计量无关；
+// - 计划与正文只按 chapterId 关联（不按标题、不按位置）；计划完成度只看计划的
+//   status，不因为有字就推断完稿；字数进度只看正文；
+// - 同一片段 / 同一正文被重复引用只累计一次并给出提示；
+// - 片段读不出、配置损坏都进 warnings；字数因此偏少时 complete 为 false。
+
+export interface ProgressPlanStatsDto {
+
+    /** 以下四个数都是 chapters.toml 的条数 */
+    total:     number
+    planned:   number
+    writing:   number
+    completed: number
+}
+
+export interface ProgressVolumeDto {
+
+    /** 卷序号（1-based，数组序） */
+    order:   number
+    name:    string
+    theme:   string | null
+    summary: string | null
+
+    /** 落在这一卷的计划章数 / 这一卷已关联正文的总字数 */
+    chapterCount: number
+    wordCount:    number
+}
+
+export interface ProgressPlanDto {
+
+    /** 在 chapters.toml 里的序号（1-based）；同名章靠它区分 */
+    index: number
+    title: string
+
+    /** planned | writing | completed（非法值按 planned 计并给提示） */
+    status:  string
+    summary: string | null
+    goal:    string | null
+    beats:   string[]
+    hook:    string | null
+    notes:   string | null
+}
+
+export interface ProgressSceneDto {
+    id:        string
+    chapterId: string
+    title:     string | null
+
+    /** structure 里列出的片段数（含读不出的） */
+    fragmentCount: number
+    wordCount:     number
+}
+
+export interface ProgressChapterDto {
+
+    /** structure.toml 的章节 ID；虚拟计划章为 null；计划指向了不存在的章节时保留计划里写的 ID */
+    chapterId: string | null
+
+    /** 显示标题：有正文取 structure 的章节标题，否则取计划标题 */
+    title: string
+
+    /** 阅读序下标（0-based）；没有正文为 null */
+    readingIndex: number | null
+
+    /** 所属卷序号；0 = 未分卷（计划没分卷，或根本没有计划） */
+    volumeOrder:   number
+    wordCount:     number
+    fragmentCount: number
+
+    /** 本章场景（阅读序）；没有正文为空数组。「继续写作」从这里挑场景 */
+    scenes: ProgressSceneDto[]
+
+    /** 计划信息；没有计划章指向本章为 null */
+    plan: ProgressPlanDto | null
+
+    /** 除本行挂的那一条之外，还有几条计划章绑到同一正文 */
+    duplicatePlanCount: number
+}
+
+export interface ProgressWarningDto {
+
+    /** unreadable_fragment | missing_fragment | duplicate_fragment_binding | duplicate_plan_binding
+     *  | dangling_plan_ref | invalid_plan_status | unknown_volume | plan_unreadable | meta_unreadable */
+    kind: string
+
+    /** 涉及的对象（片段 / 场景 / 章节 ID、计划章标题等）；没有就 null */
+    subject: string | null
+    message: string
+}
+
+export interface ProgressOverviewDto {
+
+    /** 书名（structure.toml `[book] title`） */
+    bookTitle: string
+
+    /** 全书目标字数（outline.toml `[story] target_words`）；未设或书籍信息读不出为 null */
+    targetWords: number | null
+
+    /** 单章目标字数（outline.toml `[story] chapter_words`）；未设为 null */
+    chapterTargetWords: number | null
+
+    /** 按阅读结构实际正文统计的全书字数（含没有计划的正文章；不重复累计） */
+    totalWords:   number
+    chapterCount: number
+    sceneCount:   number
+
+    /** 计划章指标；chapters.toml 存在但读不出为 null */
+    plan: ProgressPlanStatsDto | null
+
+    /** 已声明的卷（outline.toml `[[volumes]]`）；未分卷不在这里，由行的 volumeOrder = 0 表达 */
+    volumes: ProgressVolumeDto[]
+
+    /** 全部行，一行一章、不重复：先按卷（未分卷最后），卷内先计划章（按计划序号）再无计划的正文章（按阅读序） */
+    chapters: ProgressChapterDto[]
+
+    /** 统计不完整 / 计划与正文对不上的提示 */
+    warnings: ProgressWarningDto[]
+
+    /** false = 有片段读不出，全书与相关章的字数偏少 */
+    complete: boolean
+}
+
+/** 一批片段变更之后受影响场景的最新字数（scene_words_for_fragments：只读这些场景的片段） */
+export interface SceneWordsEntryDto {
+    sceneId:   string
+    chapterId: string
+
+    /** structure 里列出的片段数（含读不出的） */
+    fragmentCount: number
+    wordCount:     number
+}
+
+export interface SceneWordsReportDto {
+
+    /** 每个受影响场景一条（去重，阅读序） */
+    scenes: SceneWordsEntryDto[]
+
+    /** 不在阅读结构任何场景里的片段（孤儿文件 / 已从结构移除） */
+    unknownFragmentIds: string[]
+
+    /** 列在结构里但读不出的片段（对应场景的字数偏少） */
+    unreadableFragmentIds: string[]
+}
+
 // ============================================================================
 // invoke 封装 — 统一错误为 Error
 // ============================================================================
@@ -2103,6 +2252,17 @@ export const api = {
     },
     chapterProgress(root: string) {
         return call<ChapterProgressDto[]>('chapter_progress', { root })
+    },
+
+    // ── 写作进度看板（只读） ───────────────────────────────
+    /** 整份进度快照：计划与正文按 chapterId 关联；后端在线程池里读，不占主线程 */
+    progressOverview(root: string) {
+        return call<ProgressOverviewDto>('progress_overview', { root })
+    },
+
+    /** 一批片段变更后受影响场景的最新字数（只读这些场景，不扫全书） */
+    sceneWordsForFragments(root: string, fragmentIds: string[]) {
+        return call<SceneWordsReportDto>('scene_words_for_fragments', { root, fragmentIds })
     },
 
     // ── MCP 服务（外部 Agent 接入）─────────────────────────
