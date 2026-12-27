@@ -299,18 +299,20 @@ export const useTimelineStore = defineStore('timeline', () => {
     }
 
     /** 新索引生效（一次成功加载落地）时对齐筛选：只清「能证实失效」的选择。
-     *  证实依据只有新 overview 自己——章 ID / 卷序号不在 chapters、实体 ID 不在
-     *  entities、时间序数不在 story 的 dated 组里。这些值原本都取自下拉选项，
-     *  新索引里已无处显示（下拉没有这个选项），留着只会「文案说 A、结果没有」；
-     *  关键词、时间状态、仅看问题这类无法证实失效的，一律保留（含恰好零命中，
-     *  那是筛选语义，不是筛选失效）。 */
+     *  证实依据只有新 overview 自己——章 ID 不在 chapters、卷序号不在 volumes、
+     *  实体 ID 不在 entities、时间序数不在 story 的 dated 组里。这些值原本都取自
+     *  下拉选项，新索引里已无处显示（下拉没有这个选项），留着只会「文案说 A、
+     *  结果没有」；关键词、时间状态、仅看问题这类无法证实失效的，一律保留
+     *  （含恰好零命中，那是筛选语义，不是筛选失效）。 */
     function reconcileFilters(ov: TimelineOverviewDto): void {
         const chapterIds = new Set(ov.chapters.map(c => c.id))
-        const volumeOrders = new Set(ov.chapters.map(c => c.volumeOrder))
+        const volumeOrders = new Set(ov.volumes.map(v => v.order))
         const entityIds = new Set(ov.entities.map(e => e.id))
         const timeOrdinals = new Set(ov.story.flatMap(g => g.kind === 'dated' && g.time ? [g.time.ordinal] : []))
 
-        // 章先清：卷的合法性不受章影响，卷章冲突分支只在两者都合法时才走
+        // 章先清：卷的合法性不受章影响，卷章冲突分支只在两者都合法时才走。
+        // 卷以 volumes 为准——那是卷下拉的数据源（outline.toml 声明的全部卷，
+        // 允许还没放章节的空卷），按 chapters 判断会把合法的空卷选择误清
         if (chapter.value != null && !chapterIds.has(chapter.value)) chapter.value = null
         if (volume.value != null && !volumeOrders.has(volume.value)) volume.value = null
 
@@ -413,6 +415,7 @@ export const useTimelineStore = defineStore('timeline', () => {
         if (reloadTimer) clearTimeout(reloadTimer)
         reloadTimer = setTimeout(() => {
             reloadTimer = null
+            if (!ui.timelineOpen) return // 关着不自动重拉：重开时 open watcher 见过期立即拉
             if (!stale.value) return // 已有请求把当前版本拉回来了：这次意图已达成
 
             // 在途请求不重复发：等它落地（成功清过期 / 失败保留过期），
@@ -429,7 +432,15 @@ export const useTimelineStore = defineStore('timeline', () => {
     // 视图打开：没有数据或已过期 → 立即拉取（过期含刷新失败：重开必须重试）
     watch(() => ui.timelineOpen, open => {
         if (!open || !workspace.root) return
-        if (loading.value) return // 在途请求不重复发：它要么带回当前版本，要么把过期留给防抖
+
+        // 在途请求不重复发；但「开着 + 在途 + 过期」的回执可能早于更新的修改，落地后
+        // 仍然过期——裸 return 会把这个状态永久留在界面上（无提示也无横幅）。排一次
+        // 防抖补拉把不变量接住：到点时不再过期就什么都不做，仍过期就补拉，仍在途就继续等
+        if (loading.value) {
+            scheduleReload()
+
+            return
+        }
         if (!overview.value || stale.value) void load()
     })
 

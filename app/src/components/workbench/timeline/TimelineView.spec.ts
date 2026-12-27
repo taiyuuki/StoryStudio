@@ -1174,6 +1174,28 @@ it('重试再失败：横幅带着原因再次出现，内容仍是旧数据', a
     expect(cards(m.root).length).toBeGreaterThan(0)
 })
 
+it('首次加载失败（无旧数据）：只有整屏错误态与重试，不出过期横幅；重试成功后都消失', async() => {
+    bridge.invoke.mockImplementation(async(cmd: string, args: { root?: string; sceneId?: string } = {}) => {
+        if (cmd === 'timeline_overview') throw new Error('索引读不出来')
+
+        return baseInvoke(cmd, args)
+    })
+    const m = await mount(true, false)
+    pinia = m.pinia
+
+    // 从没加载成功过就没有「修改前的内容」可言：过期横幅是刷新失败的专属提示，
+    // 不得在首次失败时冒出来与整屏错误重复
+    expect(stateEl(m.root)?.props['data-state']).toBe('error')
+    expect(stateEl(m.root)?.content).toContain('时间线加载失败')
+    expect(q(m.root, '.tl-stale-banner')).toHaveLength(0)
+
+    bridge.invoke.mockImplementation(baseInvoke) // 后端恢复：重试应成功
+    await fire(byText(m.root, 'button', '重试')!)
+    expect(stateEl(m.root)).toBeUndefined()
+    expect(q(m.root, '.tl-stale-banner')).toHaveLength(0)
+    expect(cards(m.root).length).toBeGreaterThan(0)
+})
+
 it('索引变化但刷新成功：全程不出现过期横幅', async() => {
     const m = await mount()
     pinia = m.pinia

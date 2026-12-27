@@ -379,12 +379,15 @@ const CH02_MOVED_TO_VOL2: TimelineOverviewDto = {
     volumes: [{ order: 1, name: '卷一·启程' }, { order: 2, name: '卷二·渡险' }],
 }
 
-/** 删除卷：卷一整卷没了，只剩未分卷的第三章 */
-const WITHOUT_VOL1 = index({
-    bookTitle: '雨夜行',
-    chapters:  [['ch_03', '重逢', 0]],
-    scenes:    [{ id: 's3', chapterId: 'ch_03' }],
-})
+/** 删除卷：卷一整卷被删（outline 里的声明随之消失），只剩未分卷的第三章 */
+const WITHOUT_VOL1: TimelineOverviewDto = {
+    ...index({
+        bookTitle: '雨夜行',
+        chapters:  [['ch_03', '重逢', 0]],
+        scenes:    [{ id: 's3', chapterId: 'ch_03' }],
+    }),
+    volumes: [],
+}
 
 /** 文件事件 → workspace 计代（300ms 批）→ 时间线防抖（150ms）重拉落地 */
 async function refreshIndex(files: string[]): Promise<void> {
@@ -434,6 +437,27 @@ it('删除卷（所选卷序号在新索引不存在）：清卷，剩下未分�
     expect(t.timeline.volume).toBeNull()
     expect(rangeOf(t)).toEqual({ ids: ['ch_03'], label: '全部章节 · 1 章' })
     expect(t.timeline.visibleIndices).toEqual([0])
+})
+
+it('选中的卷已声明但还没有章节：索引重拉后选择保留，如实显示无匹配', async() => {
+    const t = await open()
+    pinia = t.pinia
+    await openTimeline(t)
+
+    // outline.toml 声明了卷二但还没放任何章：卷下拉的数据源（overview.volumes）
+    // 里有它，选中是合法选择——结果自然是「没有可显示的章节」
+    const withEmptyVol2 = { ...BOOK_A, volumes: [{ order: 1, name: '卷一·启程' }, { order: 2, name: '卷二·未放' }] }
+    disk = withEmptyVol2
+    await refreshIndex(['chapters.toml'])
+    t.timeline.volume = 2
+    expect(rangeOf(t)).toEqual({ ids: [], label: '卷二·未放 · 0 章' })
+
+    // 重拉同样的索引：卷仍被声明，选择不得被清
+    disk = { ...withEmptyVol2 }
+    await refreshIndex(['chapters.toml'])
+    expect(t.timeline.volume).toBe(2)
+    expect(rangeOf(t)).toEqual({ ids: [], label: '卷二·未放 · 0 章' })
+    expect(t.timeline.visibleIndices).toEqual([])
 })
 
 it('章仍在但叠加筛选恰好零命中：筛选保留不被误清，如实无匹配', async() => {
