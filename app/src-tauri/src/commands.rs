@@ -2147,6 +2147,35 @@ pub fn chapter_progress(root: String) -> R<Vec<ChapterProgressDto>> {
     })
 }
 
+/// 写作进度看板整份快照：计划（chapters.toml）与正文（structure.toml + 片段）按
+/// chapterId 关联，一次带回全书字数、卷汇总、逐章行与提示。只读，不进写闸、
+/// 不迁移、不写盘；要逐个打开片段文件（长篇数千个），放进线程池，不占主线程
+/// （同 timeline_overview）。
+#[tauri::command]
+pub async fn progress_overview(root: String) -> R<lib::progress::ProgressOverview> {
+    tauri::async_runtime::spawn_blocking(move || -> R<lib::progress::ProgressOverview> {
+        let p = paths(&root);
+        lib::progress::progress_overview(&p).map_err(e)
+    })
+    .await
+    .map_err(|err| format!("写作进度快照任务异常结束：{err}"))?
+}
+
+/// 一批片段变更后重算所属场景的最新字数（只读受影响场景的全部片段，不扫全书）。
+/// 只读，不进写闸、不写盘；放线程池，不占主线程（同 progress_overview）。
+#[tauri::command]
+pub async fn scene_words_for_fragments(
+    root: String,
+    fragment_ids: Vec<String>,
+) -> R<lib::progress::SceneWordsReport> {
+    tauri::async_runtime::spawn_blocking(move || -> R<lib::progress::SceneWordsReport> {
+        let p = paths(&root);
+        lib::progress::scene_words_for_fragments(&p, &fragment_ids).map_err(e)
+    })
+    .await
+    .map_err(|err| format!("场景字数重算任务异常结束：{err}"))?
+}
+
 // ============================================================================
 // MCP 服务（外部 Agent 接入）— Streamable HTTP 传输
 // ============================================================================
