@@ -124,6 +124,7 @@ pub fn run() {
             commands::fragment_version_diff,
             commands::deleted_fragments,
             commands::thread_knowledge_matrix,
+            commands::thread_board_overview,
             // 码字统计 / AI 账本
             commands::stats_summary,
             commands::stats_set_goal,

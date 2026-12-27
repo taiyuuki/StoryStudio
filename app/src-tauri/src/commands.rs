@@ -449,6 +449,24 @@ pub fn thread_knowledge_matrix(root: String) -> R<lib::tools::KnowledgeMatrixDto
     lib::tools::knowledge_matrix(&paths(&root)).map_err(e)
 }
 
+/// 伏笔追踪看板：参照位置（当前场景优先，其次章）+ 阅读序章节 + 全部线索的
+/// 活动状态一次带回。只读，不进写闸；构建索引要逐个打开片段文件（长篇数千个），
+/// 放进线程池，不占主线程（同 timeline_overview）。
+#[tauri::command]
+pub async fn thread_board_overview(
+    root: String,
+    reference_scene: Option<String>,
+    reference_chapter: Option<String>,
+) -> R<lib::thread_activity::ThreadBoardOverview> {
+    tauri::async_runtime::spawn_blocking(move || -> R<lib::thread_activity::ThreadBoardOverview> {
+        let p = paths(&root);
+        lib::thread_board_overview(&p, reference_scene.as_deref(), reference_chapter.as_deref())
+            .map_err(e)
+    })
+    .await
+    .map_err(|err| format!("伏笔看板索引任务异常结束：{err}"))?
+}
+
 // ── 码字统计 / AI 账本 ───────────────────────────────────
 
 #[tauri::command]
@@ -2627,5 +2645,98 @@ mod fragment_save {
             get_scene(root, scene).unwrap().fragments[0].anchors[0].role,
             "appears"
         );
+    }
+}
+
+// ── 伏笔追踪看板（只读命令） ──────────────────────────────
+
+#[cfg(test)]
+mod thread_board {
+    use super::*;
+
+    fn project() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        story_project_format::init_project(dir.path(), "看板测试").unwrap();
+        let p = ProjectPaths::new(dir.path());
+        let chapter = mutations::create_chapter(&p, "第一章").unwrap();
+        let scene = mutations::create_scene(&p, &chapter, "雨夜", None).unwrap();
+        let root = dir.path().display().to_string();
+        (dir, root, scene)
+    }
+
+    #[test]
+    fn reference_follows_scene_then_chapter_and_threads_carry_anchors() {
+        let (_dir, root, scene) = project();
+        let p = paths(&root);
+
+        // 没有线索、以场景为参照：参照落在场景所在章（阅读序第 1 章），线索表为空
+        let ov = tauri::async_runtime::block_on(thread_board_overview(
+            root.clone(),
+            Some(scene.clone()),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            ov.reference.source,
+            lib::thread_activity::BoardReferenceSource::Scene
+        );
+        assert_eq!(ov.reference.scene_id.as_deref(), Some(scene.as_str()));
+        assert_eq!(ov.reference.chapter_no, Some(1));
+        assert_eq!(ov.reference.total_chapters, 1);
+        assert!(ov.threads.is_empty());
+        assert!(ov.warnings.is_empty());
+
+        // 两条线索：一条埋设在当前场景，一条只构想；推进第一条到「揭示」
+        let t1 =
+            mutations::create_thread(&p, "血书", "", "main", Some(&scene), None, None).unwrap();
+        let _t2 = mutations::create_thread(&p, "旧约", "", "minor", None, None, None).unwrap();
+        mutations::advance_thread(&p, &t1, "revealed", Some(&scene)).unwrap();
+
+        let ov = tauri::async_runtime::block_on(thread_board_overview(
+            root.clone(),
+            Some(scene.clone()),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(ov.threads.len(), 2);
+        // 待关注的排前面：已揭示 / 已埋设在前，构想在后
+        assert_eq!(ov.threads[0].id, t1);
+        assert_eq!(ov.threads[0].status, "revealed");
+        assert!(ov.threads[0].anchors.iter().all(|a| a.located));
+        assert_eq!(ov.threads[0].latest.as_ref().unwrap().chapter_no, 1);
+        assert_eq!(ov.threads[1].status, "planned");
+        assert!(ov.threads[1].latest.is_none());
+        assert_eq!(ov.thresholds.main, 10);
+
+        // 手动选章：以章为参照（source = chapter，scene_id 为空）
+        let chapter_id = ov.chapters[0].id.clone();
+        let ov = tauri::async_runtime::block_on(thread_board_overview(
+            root.clone(),
+            None,
+            Some(chapter_id.clone()),
+        ))
+        .unwrap();
+        assert_eq!(
+            ov.reference.source,
+            lib::thread_activity::BoardReferenceSource::Chapter
+        );
+        assert_eq!(ov.reference.scene_id, None);
+        assert_eq!(
+            ov.reference.chapter_id.as_deref(),
+            Some(chapter_id.as_str())
+        );
+
+        // 两者都无效 = 没有参照
+        let ov = tauri::async_runtime::block_on(thread_board_overview(
+            root.clone(),
+            Some("sc_missing".into()),
+            Some("ch_missing".into()),
+        ))
+        .unwrap();
+        assert_eq!(
+            ov.reference.source,
+            lib::thread_activity::BoardReferenceSource::None
+        );
+        assert_eq!(ov.reference.chapter_no, None);
     }
 }
