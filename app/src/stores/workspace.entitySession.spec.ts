@@ -48,8 +48,10 @@ import type { MessageBoxData } from 'element-plus'
 import { useWorkspaceStore } from './workspace'
 import type { EntityDto } from '@/api/backend'
 
-// ── 「磁盘」模型：两本书各有实体与关系 ────────────────────
-// A 书与 B 书故意有同 ID 实体 lin（跨书同 ID 是最容易串场的场景）
+// ── 「磁盘」模型：两本书各有实体 / 关系 / 章节 / 线索 ──────
+// A 书与 B 书故意有同 ID 的实体 lin、线索 th_1（跨书同 ID 最容易串场）；
+// 场景 ID 故意不同（A：sc_01…，B：sb_01），确认后才读 scene.value.id 的
+// 缺陷会在 delete_fragment 的 sceneId 实参上现形
 interface EntitySeed {
     id:          string
     kind:        string
@@ -57,7 +59,20 @@ interface EntitySeed {
     aliases:     string[]
 }
 
-const disk: Record<string, { entities: EntitySeed[], relations: { id: string, from: string, to: string, relation: string }[] }> = {}
+interface SceneSeed {
+    id:        string
+    chapterId: string
+    title:     string | null
+}
+
+interface Book {
+    entities:  EntitySeed[]
+    relations: { id: string, from: string, to: string, relation: string }[]
+    chapters:  { id: string, title: string, scenes: SceneSeed[] }[]
+    threads:   { id: string, title: string, priority: string, description: string | null, goal: string | null, scope: string | null, dueVolume: number | null, knowledge: never[] }[]
+}
+
+const disk: Record<string, Book> = {}
 
 function resetDisk(): void {
     disk['/book-a'] = {
@@ -66,6 +81,11 @@ function resetDisk(): void {
             { id: 'mo', kind: 'item', displayName: '墨砚', aliases: [] },
         ],
         relations: [{ id: 'ra', from: 'lin', to: 'mo', relation: 'knows' }],
+        chapters:  [
+            { id: 'ch_01', title: '一章', scenes: [{ id: 'sc_01', chapterId: 'ch_01', title: '甲' }, { id: 'sc_02', chapterId: 'ch_01', title: '乙' }] },
+            { id: 'ch_02', title: '二章', scenes: [{ id: 'sc_03', chapterId: 'ch_02', title: '丙' }] },
+        ],
+        threads: [{ id: 'th_1', title: '旧信的来客', priority: 'main', description: null, goal: null, scope: null, dueVolume: null, knowledge: [] }],
     }
     disk['/book-b'] = {
         entities: [
@@ -73,11 +93,15 @@ function resetDisk(): void {
             { id: 'tao', kind: 'item', displayName: '陶笛', aliases: [] },
         ],
         relations: [{ id: 'rb', from: 'lin', to: 'tao', relation: 'knows' }],
+        chapters:  [
+            { id: 'ch_01', title: '一章', scenes: [{ id: 'sb_01', chapterId: 'ch_01', title: 'B 甲' }] },
+        ],
+        threads: [{ id: 'th_1', title: 'B 书的线索', priority: 'minor', description: null, goal: null, scope: null, dueVolume: null, knowledge: [] }],
     }
 }
 
 function workspaceDto(root: string) {
-    const d = disk[root] ?? { entities: [], relations: [] }
+    const d = disk[root] ?? { entities: [], relations: [], chapters: [], threads: [] }
 
     return {
         root,
@@ -86,20 +110,26 @@ function workspaceDto(root: string) {
         language:       null,
         bookId:         'b_root',
         bookTitle:      '书',
-        chapters:       [{ id: 'ch_01', title: '一章', scenes: [{ id: 'sc_01', chapterId: 'ch_01', title: '甲', pov: null, mood: null, summary: null, fragmentCount: 0, wordCount: 0 }] }],
+        chapters:       d.chapters.map(c => ({
+            ...c,
+            scenes: c.scenes.map(sc => ({ ...sc, pov: null, mood: null, summary: null, fragmentCount: 1, wordCount: 1 })),
+        })),
         entities:       d.entities.map(e => ({ ...e })),
         relations:      d.relations.map(r => ({ ...r })),
-        threads:        [],
+        threads:        d.threads.map(t => ({ ...t })),
         unresolvedRefs: [],
         totalWords:     0,
     }
 }
 
 function sceneDetail(id: string) {
+    const owner = Object.values(disk).find(b => b.chapters.some(c => c.scenes.some(sc => sc.id === id)))
+    const chapter = owner?.chapters.find(c => c.scenes.some(sc => sc.id === id))
+
     return {
         id,
-        chapterId:           'ch_01',
-        chapterTitle:        '一章',
+        chapterId:           chapter?.id ?? 'ch_01',
+        chapterTitle:        chapter?.title ?? '一章',
         title:               '甲',
         pov:                 null,
         mood:                null,
@@ -107,7 +137,10 @@ function sceneDetail(id: string) {
         summary:             null,
         storyTime:           null,
         unreadableFragments: [],
-        fragments:           [],
+        fragments:           [
+            { id: 'f1', text: '第一段\n', anchors: [], wordCount: 4 },
+            { id: 'f2', text: '第二段\n', anchors: [], wordCount: 3 },
+        ],
     }
 }
 
@@ -139,7 +172,7 @@ function gateFor(cmd: string, root?: string): Promise<unknown> | null {
     return null
 }
 
-function baseInvoke(cmd: string, args: { root?: string, sceneId?: string, kind?: string, name?: string, entityId?: string, fromEntityId?: string, intoEntityId?: string, entity?: { id: string, kind?: string, displayName?: string, aliases?: string[] } } = {}) {
+function baseInvoke(cmd: string, args: { root?: string, sceneId?: string, kind?: string, name?: string, entityId?: string, fromEntityId?: string, intoEntityId?: string, fragmentId?: string, chapterId?: string, threadId?: string, entity?: { id: string, kind?: string, displayName?: string, aliases?: string[] } } = {}) {
 
     // 写命令先真实落盘（挂起的只是回执，不是写入本身），再决定要不要挂回执
     if (cmd === 'create_entity') {
@@ -168,6 +201,27 @@ function baseInvoke(cmd: string, args: { root?: string, sceneId?: string, kind?:
         d.entities = d.entities.filter(x => x.id !== args.fromEntityId)
 
         return gateFor(cmd, args.root) ?? Promise.resolve(`已把 ${args.fromEntityId} 并入 ${args.intoEntityId}`)
+    }
+    if (cmd === 'delete_fragment') {
+        return gateFor(cmd, args.root) ?? Promise.resolve(undefined)
+    }
+    if (cmd === 'delete_chapter') {
+        const d = disk[args.root ?? '']
+        d.chapters = d.chapters.filter(c => c.id !== args.chapterId)
+
+        return gateFor(cmd, args.root) ?? Promise.resolve(undefined)
+    }
+    if (cmd === 'delete_scene') {
+        const d = disk[args.root ?? '']
+        for (const c of d.chapters) c.scenes = c.scenes.filter(sc => sc.id !== args.sceneId)
+
+        return gateFor(cmd, args.root) ?? Promise.resolve(undefined)
+    }
+    if (cmd === 'delete_thread') {
+        const d = disk[args.root ?? '']
+        d.threads = d.threads.filter(t => t.id !== args.threadId)
+
+        return gateFor(cmd, args.root) ?? Promise.resolve(undefined)
     }
     if (cmd === 'open_project' || cmd === 'refresh_workspace') return Promise.resolve(workspaceDto(args.root ?? ''))
     if (cmd === 'get_scene') return Promise.resolve(sceneDetail(args.sceneId ?? 'sc_01'))
@@ -585,5 +639,237 @@ it('mergeEntities 回执在途时切书：请求打的是发起项目，新书�
     expect(ElMessage.success).not.toHaveBeenCalled()
     expect(calls('refresh_workspace').length).toBe(refreshBefore)
     expect(ws.ws?.entities.some(e => e.id === 'lin' && e.displayName === '林中仙')).toBe(true)
+    noToast()
+})
+
+// ── 追加项：removeFragment / deleteChapter / deleteScene / deleteThread ──
+// 同类缺陷：确认框 await 之后重新读 root.value（removeFragment 连场景 ID 都
+// 是确认后才读 scene.value.id）。钉住：发起时捕获 root 与 session（removeFragment
+// 连同 sceneId），确认后、请求前复核，请求全程用捕获值，回执后只对同一会话改
+// 本地状态、刷新与提示。
+
+it('removeFragment 正常路径：恰好一次请求，实参是发起时的 root + sceneId + fragmentId，片段移除并刷新', async() => {
+    const ws = await open('/book-a')
+    expect(ws.scene?.fragments.some(f => f.id === 'f1')).toBe(true)
+    const refreshBefore = calls('refresh_workspace').length
+
+    await ws.removeFragment('f1')
+    expect(calls('delete_fragment')).toHaveLength(1)
+    expect(callArgs('delete_fragment')[0]).toMatchObject({ root: '/book-a', sceneId: 'sc_01', fragmentId: 'f1' })
+    expect(ws.scene?.fragments.some(f => f.id === 'f1')).toBe(false)
+    expect(calls('refresh_workspace').length).toBe(refreshBefore + 1)
+    noToast()
+})
+
+it('removeFragment 确认期间切到另一本书：不发请求（sceneId 不得取当前场景），B 书场景原样、无提示', async() => {
+    const ws = await open('/book-a')
+    const box = hangConfirm()
+
+    const pending = ws.removeFragment('f1')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(confirm).toHaveBeenCalledOnce()
+    await ws.openRoot('/book-b') // 确认框挂起期间切书：B 的当前场景是 sb_01
+    await vi.advanceTimersByTimeAsync(0)
+    expect(ws.scene?.id).toBe('sb_01')
+    const refreshBefore = calls('refresh_workspace').length
+
+    box.accept()
+    await pending
+    expect(calls('delete_fragment')).toHaveLength(0) // 对 A、对 B 都不发
+    expect(calls('refresh_workspace').length).toBe(refreshBefore) // 也不刷新
+    expect(ws.scene?.fragments.some(f => f.id === 'f1')).toBe(true) // B 书场景片段原样
+    noToast()
+})
+
+it('removeFragment 确认期间同路径重开：旧确认作废，不发请求、新会话场景原样', async() => {
+    const ws = await open('/book-a')
+    const box = hangConfirm()
+
+    const pending = ws.removeFragment('f1')
+    await vi.advanceTimersByTimeAsync(0)
+    ws.closeProject()
+    expect(await ws.openRoot('/book-a')).toBe(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(ws.scene?.fragments.some(f => f.id === 'f1')).toBe(true)
+
+    box.accept()
+    await pending
+    expect(calls('delete_fragment')).toHaveLength(0)
+    expect(ws.scene?.fragments.some(f => f.id === 'f1')).toBe(true)
+    noToast()
+})
+
+it('removeFragment 回执在途时切书：请求打的是发起项目与发起场景，新会话的场景与提示都不变', async() => {
+    const ws = await open('/book-a')
+    const release = hang('delete_fragment', '/book-a')
+
+    const pending = ws.removeFragment('f1')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(callArgs('delete_fragment')[0]).toMatchObject({ root: '/book-a', sceneId: 'sc_01', fragmentId: 'f1' })
+
+    await ws.openRoot('/book-b')
+    await vi.advanceTimersByTimeAsync(0)
+    const refreshBefore = calls('refresh_workspace').length
+
+    release()
+    await pending
+    expect(ws.scene?.fragments.some(f => f.id === 'f1')).toBe(true) // B 书场景片段原样
+    expect(ws.scene?.id).toBe('sb_01')
+    expect(calls('refresh_workspace').length).toBe(refreshBefore)
+    noToast()
+})
+
+it('deleteChapter 正常路径：恰好一次请求打向发起项目，章节移除、打开的场景一并清掉', async() => {
+    const ws = await open('/book-a')
+    expect(ws.scene?.chapterId).toBe('ch_01')
+
+    await ws.deleteChapter('ch_01')
+    expect(calls('delete_chapter')).toHaveLength(1)
+    expect(callArgs('delete_chapter')[0]).toMatchObject({ root: '/book-a', chapterId: 'ch_01' })
+    expect(ws.ws?.chapters.some(c => c.id === 'ch_01')).toBe(false)
+    expect(ws.scene).toBeNull() // 打开的场景属于被删章节
+    noToast()
+})
+
+it('deleteChapter 确认期间切到另一本书：不发请求，B 书章节原样、无提示', async() => {
+    const ws = await open('/book-a')
+    const box = hangConfirm()
+
+    const pending = ws.deleteChapter('ch_01')
+    await vi.advanceTimersByTimeAsync(0)
+    await ws.openRoot('/book-b')
+    await vi.advanceTimersByTimeAsync(0)
+
+    box.accept()
+    await pending
+    expect(calls('delete_chapter')).toHaveLength(0)
+    expect(ws.ws?.chapters.some(c => c.id === 'ch_01')).toBe(true)
+    noToast()
+})
+
+it('deleteChapter 回执在途时切书：请求打发起项目，新会话的章节树、打开场景与刷新都不变', async() => {
+    const ws = await open('/book-a')
+    const release = hang('delete_chapter', '/book-a')
+
+    const pending = ws.deleteChapter('ch_01')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(callArgs('delete_chapter')[0]).toMatchObject({ root: '/book-a', chapterId: 'ch_01' })
+
+    await ws.openRoot('/book-b')
+    await vi.advanceTimersByTimeAsync(0)
+    const refreshBefore = calls('refresh_workspace').length
+
+    release()
+    await pending
+    expect(ws.scene?.id).toBe('sb_01') // B 书打开的场景不得被旧回执清掉
+    expect(calls('refresh_workspace').length).toBe(refreshBefore) // 也不刷新
+    expect(ws.ws?.chapters.some(c => c.id === 'ch_01')).toBe(true) // B 书章节原样
+    noToast()
+})
+
+it('deleteChapter 确认期间同路径重开：旧确认作废，不发请求、新会话章节原样', async() => {
+    const ws = await open('/book-a')
+    const box = hangConfirm()
+
+    const pending = ws.deleteChapter('ch_01')
+    await vi.advanceTimersByTimeAsync(0)
+    ws.closeProject()
+    expect(await ws.openRoot('/book-a')).toBe(true)
+    await vi.advanceTimersByTimeAsync(0)
+
+    box.accept()
+    await pending
+    expect(calls('delete_chapter')).toHaveLength(0)
+    expect(ws.ws?.chapters.some(c => c.id === 'ch_01')).toBe(true)
+    noToast()
+})
+
+it('deleteScene 正常路径：恰好一次请求，场景从章节树移除、打开的场景清掉', async() => {
+    const ws = await open('/book-a')
+
+    await ws.deleteScene('sc_01')
+    expect(calls('delete_scene')).toHaveLength(1)
+    expect(callArgs('delete_scene')[0]).toMatchObject({ root: '/book-a', sceneId: 'sc_01' })
+    expect(ws.ws?.chapters.find(c => c.id === 'ch_01')?.scenes.some(sc => sc.id === 'sc_01')).toBe(false)
+    expect(ws.scene).toBeNull()
+    noToast()
+})
+
+it('deleteScene 确认期间切到另一本书：不发请求，B 书场景原样、无提示', async() => {
+    const ws = await open('/book-a')
+    const box = hangConfirm()
+
+    const pending = ws.deleteScene('sc_01')
+    await vi.advanceTimersByTimeAsync(0)
+    await ws.openRoot('/book-b')
+    await vi.advanceTimersByTimeAsync(0)
+
+    box.accept()
+    await pending
+    expect(calls('delete_scene')).toHaveLength(0)
+    expect(ws.ws?.chapters.find(c => c.id === 'ch_01')?.scenes.some(sc => sc.id === 'sb_01')).toBe(true)
+    noToast()
+})
+
+it('deleteScene 回执在途时切书：请求打发起项目，新会话不刷新、章节树原样', async() => {
+    const ws = await open('/book-a')
+    const release = hang('delete_scene', '/book-a')
+
+    const pending = ws.deleteScene('sc_01')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(callArgs('delete_scene')[0]).toMatchObject({ root: '/book-a', sceneId: 'sc_01' })
+
+    await ws.openRoot('/book-b')
+    await vi.advanceTimersByTimeAsync(0)
+    const refreshBefore = calls('refresh_workspace').length
+
+    release()
+    await pending
+    expect(ws.ws?.chapters.find(c => c.id === 'ch_01')?.scenes.some(sc => sc.id === 'sb_01')).toBe(true)
+    expect(calls('refresh_workspace').length).toBe(refreshBefore) // 基线会顺带刷新新书
+    noToast()
+})
+
+it('deleteThread 正常路径：恰好一次请求打向发起项目，线索移除', async() => {
+    const ws = await open('/book-a')
+
+    await ws.deleteThread('th_1')
+    expect(calls('delete_thread')).toHaveLength(1)
+    expect(callArgs('delete_thread')[0]).toMatchObject({ root: '/book-a', threadId: 'th_1' })
+    expect(ws.ws?.threads.some(t => t.id === 'th_1')).toBe(false)
+    expect(disk['/book-a'].threads.some(t => t.id === 'th_1')).toBe(false)
+    noToast()
+})
+
+it('deleteThread 确认期间切到另一本书：不发请求，B 书同 ID 线索原样、无提示', async() => {
+    const ws = await open('/book-a')
+    const box = hangConfirm()
+
+    const pending = ws.deleteThread('th_1')
+    await vi.advanceTimersByTimeAsync(0)
+    await ws.openRoot('/book-b')
+    await vi.advanceTimersByTimeAsync(0)
+
+    box.accept()
+    await pending
+    expect(calls('delete_thread')).toHaveLength(0)
+    expect(ws.ws?.threads.some(t => t.id === 'th_1' && t.title === 'B 书的线索')).toBe(true)
+    noToast()
+})
+
+it('deleteThread 回执在途时切书：请求打发起项目，B 书同 ID 线索原样、无提示', async() => {
+    const ws = await open('/book-a')
+    const release = hang('delete_thread', '/book-a')
+
+    const pending = ws.deleteThread('th_1')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(callArgs('delete_thread')[0]).toMatchObject({ root: '/book-a', threadId: 'th_1' })
+
+    await ws.openRoot('/book-b')
+    await vi.advanceTimersByTimeAsync(0)
+
+    release()
+    await pending
+    expect(ws.ws?.threads.some(t => t.id === 'th_1' && t.title === 'B 书的线索')).toBe(true)
     noToast()
 })
