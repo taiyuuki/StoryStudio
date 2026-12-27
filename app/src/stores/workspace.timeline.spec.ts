@@ -29,6 +29,7 @@ vi.mock('element-plus', () => ({
 vi.mock('./book', () => ({ useBookStore: () => ({ running: false }) }))
 
 import { ElMessage } from 'element-plus'
+import { useThreadBoardStore } from './threadBoard'
 import { useTimelineStore } from './timeline'
 import { useUiStore } from './ui'
 import { useWorkspaceStore } from './workspace'
@@ -102,6 +103,15 @@ function baseInvoke(cmd: string, args: { root?: string; sceneId?: string; fragme
     }
     if (cmd === 'list_ignored_diagnostics') return Promise.resolve({ entries: [], suppressedCount: 0 })
     if (cmd === 'mcp_server_status') return Promise.resolve({ running: false })
+    if (cmd === 'thread_board_overview') {
+        return Promise.resolve({
+            reference:  { source: 'none', sceneId: null, chapterId: null, chapterNo: null, totalChapters: 1 },
+            chapters:   [],
+            threads:    [],
+            thresholds: { main: 10, minor: 20 },
+            warnings:   [],
+        })
+    }
     if (cmd === 'watch_start') return Promise.resolve({ state: 'running', root: args.root, attempt: 0, reason: null })
     if (cmd === 'watch_stop' || cmd === 'stats_sync_clock') return Promise.resolve(undefined)
     if (cmd === 'deleted_fragments') return Promise.resolve([])
@@ -288,4 +298,21 @@ it('关闭项目时收掉时间线开关：回首页再打开另一本书，不�
     ui.timelineOpen = true
     await store.openRoot('/book')
     expect(ui.timelineOpen).toBe(true)
+})
+
+it('关闭项目时收掉看板开关：回首页再打开另一本书，不带过去；同路径重开不算关项目', async() => {
+    const store = await open()
+    useThreadBoardStore() // 挂上看板 store：开关会真实走它的 watcher
+    const ui = useUiStore()
+
+    ui.boardOpen = true
+    expect(store.closeProject()).toBe(true)
+
+    // 带过去的话：新工作台以「看板开着」挂载，编辑器 inert、看板却没挂上
+    expect(ui.boardOpen).toBe(false)
+
+    // 同路径重开走的是 openRoot：看板开着照旧重新加载，开关不动
+    ui.boardOpen = true
+    await store.openRoot('/book')
+    expect(ui.boardOpen).toBe(true)
 })

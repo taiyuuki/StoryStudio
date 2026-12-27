@@ -390,6 +390,30 @@ describe('刷新触发', () => {
         expect(b.stale).toBe(false)
     })
 
+    it('防抖排出后、到点之前关掉看板：到点不在后台拉，重开因过期立即拉', async() => {
+        const { ws, b, ui } = await boot()
+        ui.boardOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        settle(0, ov('v1'))
+        await vi.advanceTimersByTimeAsync(0)
+        const before = requests()
+
+        ws.indexVersion++ // 数据变化：开着 → 排出一次防抖重拉
+        expect(b.stale).toBe(true)
+        ui.boardOpen = false // 150ms 到点之前关掉
+        await vi.advanceTimersByTimeAsync(300)
+        expect(requests()).toBe(before) // 到点时看板关着：放弃，不在后台拉
+        expect(b.stale).toBe(true) // 过期标记保留，等重开
+
+        ui.boardOpen = true // 重开：过期 → 立即拉，不等防抖
+        await vi.advanceTimersByTimeAsync(0)
+        expect(requests()).toBe(before + 1)
+        settle(1, ov('v2'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(b.stale).toBe(false)
+        expect(b.loading).toBe(false)
+    })
+
     it('ws.threads 内容变化 → 重拉：就地改写（应用内推进）与整树替换（外部改文件）都算', async() => {
         const { ws, b, ui } = await boot()
         ws.ws = projectData([{ id: 't_001', title: '旧名' }])
