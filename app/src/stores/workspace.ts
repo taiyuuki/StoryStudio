@@ -505,6 +505,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     async function removeFragment(fragmentId: string): Promise<void> {
         if (!root.value || !scene.value) return
+        const rootAtCall = root.value
+        const sessionAtCall = session
+        const sceneAtCall = scene.value.id
         try {
             await ElMessageBox.confirm('删除后无法恢复，确定删除这个段落？', '删除段落', {
                 type:              'warning',
@@ -515,14 +518,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         catch {
             return
         }
+
+        // 确认框挂起期间会话可能已变：确认只对发起时的项目与场景生效
+        if (root.value !== rootAtCall || session !== sessionAtCall) return
         try {
-            await api.deleteFragment(root.value, scene.value.id, fragmentId)
+            await api.deleteFragment(rootAtCall, sceneAtCall, fragmentId)
+            if (root.value !== rootAtCall || session !== sessionAtCall) return
             scene.value.fragments = scene.value.fragments.filter(f => f.id !== fragmentId)
             void refresh()
             void refreshDeletedFragments()
             scheduleCompile()
         }
         catch(err) {
+            if (root.value !== rootAtCall || session !== sessionAtCall) return
             ElMessage.error((err as Error).message)
         }
     }
@@ -651,6 +659,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     async function deleteChapter(chapterId: string): Promise<void> {
         if (!root.value) return
+        const rootAtCall = root.value
+        const sessionAtCall = session
         try {
             await ElMessageBox.confirm(
                 '删除章节会连同里面的所有场景和正文一起删除，无法恢复。确定吗？',
@@ -661,14 +671,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         catch {
             return
         }
+
+        // 确认框挂起期间会话可能已变：确认只对发起时的项目生效
+        if (root.value !== rootAtCall || session !== sessionAtCall) return
         try {
-            await api.deleteChapter(root.value, chapterId)
+            await api.deleteChapter(rootAtCall, chapterId)
+            if (root.value !== rootAtCall || session !== sessionAtCall) return
             if (ws.value) ws.value.chapters = ws.value.chapters.filter(c => c.id !== chapterId)
             if (scene.value?.chapterId === chapterId) scene.value = null
             void refresh()
             scheduleCompile()
         }
         catch(err) {
+            if (root.value !== rootAtCall || session !== sessionAtCall) return
             ElMessage.error((err as Error).message)
         }
     }
@@ -700,6 +715,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     async function deleteScene(sceneId: string): Promise<void> {
         if (!root.value) return
+        const rootAtCall = root.value
+        const sessionAtCall = session
         try {
             await ElMessageBox.confirm('删除场景会连同里面的所有正文一起删除，确定吗？', '删除场景', {
                 type:              'warning',
@@ -710,8 +727,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         catch {
             return
         }
+
+        // 确认框挂起期间会话可能已变：确认只对发起时的项目生效
+        if (root.value !== rootAtCall || session !== sessionAtCall) return
         try {
-            await api.deleteScene(root.value, sceneId)
+            await api.deleteScene(rootAtCall, sceneId)
+            if (root.value !== rootAtCall || session !== sessionAtCall) return
             if (ws.value) {
                 for (const ch of ws.value.chapters) {
                     ch.scenes = ch.scenes.filter(s => s.id !== sceneId)
@@ -722,6 +743,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             scheduleCompile()
         }
         catch(err) {
+            if (root.value !== rootAtCall || session !== sessionAtCall) return
             ElMessage.error((err as Error).message)
         }
     }
@@ -1042,6 +1064,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         if (!root.value) return
         const t = ws.value?.threads.find(x => x.id === threadId)
         if (!t) return
+        const rootPath = root.value
+        const sessionAtCall = session
         try {
             await ElMessageBox.confirm(
                 `删除「${t.title}」后，其推进历史（埋下/揭示/回收）将一并丢失；8 秒内可撤销，撤销会恢复基本信息与认知记录，但不还原推进状态。确定删除？`,
@@ -1052,7 +1076,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         catch {
             return
         }
-        const rootPath = root.value
+
+        // 确认框挂起期间会话可能已变：确认只对发起时的项目生效
+        if (root.value !== rootPath || session !== sessionAtCall) return
 
         // 撤销快照：闭包只持纯数据副本（createThread 重建后是新 ID，推进状态不可还原）
         const snap = {
@@ -1069,6 +1095,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
         try {
             await api.deleteThread(rootPath, threadId)
+            if (root.value !== rootPath || session !== sessionAtCall) return
             if (ws.value) ws.value.threads = ws.value.threads.filter(x => x.id !== threadId)
             offerUndo(`线索「${snap.title}」`, async() => {
                 const created = await api.createThread(
@@ -1093,6 +1120,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             })
         }
         catch(err) {
+            if (root.value !== rootPath || session !== sessionAtCall) return
             ElMessage.error((err as Error).message)
         }
     }
