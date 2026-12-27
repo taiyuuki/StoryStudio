@@ -181,6 +181,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     function nextSession(): void {
         session++
         sessionVersion.value++
+
+        // 实体写入的票号与落地记录只服务本会话（回执排序、快照补丁，见
+        // 「实体保存与整树刷新的顺序竞态」一段）：换会话一概清空。旧会话的
+        // 记录不得补丁新会话的快照、不得压制新会话的保存落地
+        entitySubmitSeq = 0
+        entityAppliedTicket.clear()
+        entityLandedSeq = 0
+        entityWrites.clear()
     }
 
     async function openRoot(dir: string): Promise<boolean> {
@@ -268,18 +276,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     /** 整树刷新（ws 是各面板共享的单一数据源）。快照只认「发起时的项目 +
      *  发起时的会话 + 最新一次请求」：同一路径重开换会话、逆序返回的旧快照
      *  一律作废不落地；失败回执在请求已作废时静默（旧项目 / 旧会话的错误与
-     *  当前作者无关），仍然有效的失败照旧提示 */
+     *  当前作者无关），仍然有效的失败照旧提示。落地时按发起时的实体写入
+     *  落地序号补丁快照（见 patchEntityWrites）：发起之后才落地的实体保存
+     *  可能没进快照，照单全收会把已保存的实体改回旧值 */
     async function refresh(): Promise<void> {
         if (!root.value) return
         const rootAtCall = root.value
         const sessionAtCall = session
         const request = ++refreshSeq
+        const landedAtCall = entityLandedSeq
         try {
             const fresh = await api.refreshWorkspace(rootAtCall)
 
             // 旧项目 / 旧会话 / 已有更新请求的响应丢弃（runCompile 同款守卫）
             if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) return
-            ws.value = fresh
+            ws.value = patchEntityWrites(fresh, landedAtCall)
         }
         catch(err) {
             if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) return
@@ -780,6 +791,62 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // 纪元裁决。两本书的实体 ID 常常相同（跨书同 ID 的 lin），只按路径比较拦不住
     // 「切书」与「同路径关闭重开」；确认框挂起期间也可能切会话，确认后、请求前
     // 再复核一次。
+    //
+    // 实体保存与整树刷新的顺序竞态：后端 save_entity / create_entity /
+    // delete_entity 是同步命令、进入即拿写闸（进程内 RwLock + 跨进程锁文件），
+    // 同一本书的实体写入按请求到达顺序串行落盘、落盘完成后才回执。前端因此
+    // 要处理两件事，都以「磁盘最终状态」为准：
+    // 1) 回执乱序：IPC 回执的到达顺序不保证等于落盘顺序——同一实体连续提交时，
+    //    列表必须收敛到成功提交中最后落盘的那份回执；失败的回执不落盘也不占
+    //    结果（乙失败时甲的结果仍然生效），不能按「最后一次点击」或「到达
+    //    顺序」猜。做法：发起时按全局递增票号取票（=落盘顺序），回执只在
+    //    票号大于该实体已应用票号时才落列表。
+    // 2) 旧快照：refresh 发起之后才落地的写入，快照里可能没有——快照照单
+    //    全收会把已保存的实体改回旧值、把已删除的加回来、把新建的丢掉。
+    //    做法：refresh 发起时记下当时的写入落地序号，快照落地时对落地更晚
+    //    的写入用本地已保存对象补丁（patchEntityWrites）；发起前就已落地的
+    //    写入快照必然包含，记录随之清掉。快照其余内容（章节 / 线索 / 其它
+    //    实体）照常采用——既不覆盖已保存实体，也不漏掉其它文件变化。
+
+    /** 实体写入落地记录：本会话已成功落地的写动作（保存 / 新建 / 删除），
+     *  快照落地时按它补丁。每个实体只留最新一条；saved=null 表示已删除 */
+    const entityWrites = new Map<string, { landedSeq: number, saved: EntityDto | null }>()
+
+    /** 实体写入落地序号：每次实体写动作的回执在本会话落地并生效时 +1。
+     *  refresh 发起时记下当时值，作为「这次快照可能缺哪些写入」的判定基准 */
+    let entityLandedSeq = 0
+
+    /** 保存提交票号：saveEntity 发起时按全局递增取票。后端写闸按请求到达
+     *  顺序串行落盘，票号顺序即落盘顺序；回执乱序返回时按票号裁决 */
+    let entitySubmitSeq = 0
+
+    /** 每实体已应用的保存票号：只有票号更大的成功回执才落列表并更新记录 */
+    const entityAppliedTicket = new Map<string, number>()
+
+    /** 用本地已落地的实体写入补丁快照（refresh 专调）。发起之后才落地的写入
+     *  （写闸串行落盘、回执晚于快照读盘返回）可能没被快照包含，不补丁旧快照
+     *  会覆盖已保存实体；发起之前就已落地的写入快照必然包含，记录就地清掉——
+     *  每条记录因此最多存活到「在其之后发起的一次刷新」落地，不会无限累积，
+     *  会话切换时由 nextSession 一并清空 */
+    function patchEntityWrites(fresh: WorkspaceDto, landedAtCall: number): WorkspaceDto {
+        for (const [id, w] of entityWrites) {
+            if (w.landedSeq <= landedAtCall) {
+                entityWrites.delete(id) // 这次刷新发起时写入已在盘上，快照必然已包含
+                continue
+            }
+            if (w.saved === null) {
+                fresh.entities = fresh.entities.filter(e => e.id !== id)
+                fresh.relations = fresh.relations.filter(r => r.from !== id && r.to !== id)
+            }
+            else {
+                const idx = fresh.entities.findIndex(e => e.id === id)
+                if (idx >= 0) fresh.entities[idx] = w.saved
+                else fresh.entities.push(w.saved)
+            }
+        }
+
+        return fresh
+    }
 
     async function createEntity(kind: EntityKind, name: string): Promise<EntityDto | null> {
         if (!root.value) return null
@@ -798,6 +865,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             }
             ws.value?.entities.push(e)
             indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
+            entityWrites.set(e.id, { landedSeq: ++entityLandedSeq, saved: e }) // 发起更早的快照可能没有它，落地后按补丁机制补进快照
 
             return e
         }
@@ -810,11 +878,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     /** 保存实体档案。返回 saved=以后端成功回执更新本地列表；failed=后端拒绝
-     *  （已提示，本地不动）；superseded=回执跨越了项目 / 会话切换（静默，见上） */
+     *  （已提示，本地不动）；superseded=回执跨越了项目 / 会话切换（静默，见上）。
+     *  回执乱序防护：同一实体连续提交时按票号裁决，列表收敛到成功提交中最后
+     *  落盘的那份回执（失败的回执不占票号，乙失败时甲的结果仍然生效） */
     async function saveEntity(entity: EntityDto): Promise<EntitySaveResult> {
         if (!root.value) return 'superseded'
         const rootAtCall = root.value
         const sessionAtCall = session
+        const ticket = ++entitySubmitSeq // 提交票号：发起顺序=后端写闸落盘顺序
         try {
             const saved = await api.saveEntity(rootAtCall, entity) // 后端回执是落盘后的权威数据
             if (root.value !== rootAtCall) return 'superseded'
@@ -823,9 +894,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
                 return 'superseded'
             }
-            const list = ws.value?.entities ?? []
-            const idx = list.findIndex(x => x.id === saved.id)
-            if (idx >= 0) list[idx] = saved
+            const applied = entityAppliedTicket.get(entity.id) ?? 0
+            if (ticket > applied) {
+                entityAppliedTicket.set(entity.id, ticket)
+                const list = ws.value?.entities ?? []
+                const idx = list.findIndex(x => x.id === saved.id)
+                if (idx >= 0) {
+                    list[idx] = saved
+                    entityWrites.set(entity.id, { landedSeq: ++entityLandedSeq, saved }) // 发起更早的快照可能没有它，落地后按补丁机制覆盖快照
+                }
+            }
             indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
             ElMessage.success('已保存')
 
@@ -873,6 +951,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
                 ws.value.relations = ws.value.relations.filter(r => r.from !== entityId && r.to !== entityId)
             }
             indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
+            entityWrites.set(entityId, { landedSeq: ++entityLandedSeq, saved: null }) // 发起更早的快照可能还带着它，落地后按补丁机制从快照剔除
 
             return 'deleted'
         }
