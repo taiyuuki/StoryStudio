@@ -400,7 +400,7 @@ impl ToolRegistry {
         let name = def.name.clone();
         let interactive = tool.is_interactive();
         debug_assert!(
-            !self.find(&name).is_some() && !self.has_alias(&name),
+            self.find(&name).is_none() && !self.has_alias(&name),
             "工具名重复注册：{name}（同名工具会让 execute 只命中第一个）"
         );
         let serialized = serde_json::to_string(&*def).unwrap_or_default();

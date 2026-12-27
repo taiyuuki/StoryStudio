@@ -3702,7 +3702,7 @@ fragments = []
         .unwrap();
         let structure = crate::mutations::load_structure(&paths).unwrap();
         assert!(structure.scene["sc_01_02"].story_time.is_none());
-        assert!(!structure.scene["sc_01_03"].story_time.is_some());
+        assert!(structure.scene["sc_01_03"].story_time.is_none());
     }
 
     #[test]
