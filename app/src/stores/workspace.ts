@@ -717,6 +717,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
             const e = await api.createEntity(root.value, kind, name)
             ws.value?.entities.push(e)
+            indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
 
             return e
         }
@@ -734,6 +735,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const list = ws.value?.entities ?? []
             const idx = list.findIndex(x => x.id === entity.id)
             if (idx >= 0) list[idx] = entity
+            indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
             ElMessage.success('已保存')
         }
         catch(err) {
@@ -759,6 +761,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
                 ws.value.entities = ws.value.entities.filter(e => e.id !== entityId)
                 ws.value.relations = ws.value.relations.filter(r => r.from !== entityId && r.to !== entityId)
             }
+            indexVersion.value++ // 自身落盘不经文件监听，时间线索据此感知
         }
         catch(err) {
             ElMessage.error((err as Error).message)
@@ -1270,13 +1273,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
      *  （不经过文件监听）都在此计代；timeline store 自行决定何时重拉。 */
     const indexVersion = ref(0)
 
-    /** 时间线索引关心的文件：片段正文头与结构 / 大纲 / 纪元表 */
+    /** 线索文件的变更代数（fs 事件驱动，只增不减）。threads.toml 可能被
+     *  外部编辑器 / MCP 客户端落盘，watcher 事件经 routeFsBatch 分流时在此
+     *  计代——随后的 refresh() 失败（如文件被改坏暂时无法解析）也要计：
+     *  那时报错并保留旧 ws，代数是看板等消费方感知「线索文件变过了」的
+     *  唯一线索。应用内的线索改动不经文件监听，仍由 ws.threads 的内容
+     *  变化表达；这里不进 indexVersion，时间线不跟着线索文件无谓重拉。 */
+    const threadsVersion = ref(0)
+
+    /** 时间线索引关心的文件：片段正文头、结构 / 大纲 / 纪元表与实体档案
+     *  （场景索引用实体档案取显示名与角色列表，改名必须重算） */
     function affectsIndex(f: string): boolean {
         return f.startsWith('fragments/')
             || f === 'structure.toml'
             || f === 'chapters.toml'
             || f === 'outline.toml'
             || f === 'worldview/timeline.toml'
+            || f.startsWith('entities/')
     }
 
     /** 批处理间隔：固定间隔而非 trailing 防抖——持续写入流下最坏延迟有界（§3 Goal 1） */
@@ -1309,6 +1322,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     /** §8.2 分流：场景级变更重拉当前场景，其余整树刷新；编译与统计总跟随 */
     function routeFsBatch(files: Set<string>): void {
+
+        // 线索文件一变就计代（在 refresh 之前、不管它成败——改坏时 refresh
+        // 报错并保留旧 ws，只有这个代数能表达「文件变过了」）
+        if (files.has('threads.toml')) threadsVersion.value++
         if ([...files].some(f => affectsIndex(f))) indexVersion.value++
         const sceneScope = [...files].some(f => f.startsWith('fragments/') || f === 'structure.toml' || f === 'chapters.toml')
         if (sceneScope) {
@@ -1741,6 +1758,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         aiWriting,
         chaptersVersion,
         indexVersion,
+        threadsVersion,
         sessionVersion,
         fragmentSave,
         conflicts,

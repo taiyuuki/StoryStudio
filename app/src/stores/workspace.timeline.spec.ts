@@ -176,8 +176,11 @@ it('indexVersion：相关文件事件自增，无关事件不动', async() => {
     await notify(['worldview/timeline.toml'])
     expect(store.indexVersion).toBe(4)
 
-    await notify(['entities/c_lin.md', 'relations.toml', 'notes.txt'])
-    expect(store.indexVersion).toBe(4) // 无关事件不自增
+    await notify(['entities/c_lin.md'])
+    expect(store.indexVersion).toBe(5) // 实体档案也是场景索引的输入（显示名）
+
+    await notify(['relations.toml', 'notes.txt'])
+    expect(store.indexVersion).toBe(5) // 无关事件不自增
 })
 
 it('本地改动成功后 indexVersion 也自增（updateScene / 锚点）', async() => {

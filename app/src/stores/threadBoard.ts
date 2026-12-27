@@ -5,8 +5,8 @@
 // 失败怎么办。加载结构与不变量沿用 stores/timeline.ts 的同一套写法（同一批修过
 // 「刷新失败静默显示旧数据、重开不重试、重开撞在途请求不补拉」的成熟实现）：
 // 请求序号 seq + 会话纪元 epoch + 数据指纹三重守卫，迟到的回执不覆盖新状态、
-// 不清掉过期标记。stale 的语义：数据（章节 / 结构 / 线索内容）或参照变了还没重拉，
-// 或最近一次重拉失败。
+// 不清掉过期标记。stale 的语义：数据（章节 / 结构 / 线索文件与内容 / 观察者档案）
+// 或参照变了还没重拉，或最近一次重拉失败。
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { useUiStore } from './ui'
@@ -40,12 +40,20 @@ export const useThreadBoardStore = defineStore('threadBoard', () => {
         return { scene: scene?.id ?? null, chapter: scene?.chapterId ?? null }
     })
 
-    // ── 数据指纹：参照 + 章节 / 结构（indexVersion）+ 线索内容，任一变化都算数据变了 ──
+    // ── 数据指纹：参照 + 章节 / 结构（indexVersion）+ 线索文件（threadsVersion）
+    //    + 线索内容 + 观察者显示名，任一变化都算数据变了 ──
     // 线索内容盯 workspace.ws?.threads 的序列化串：应用内的创建 / 推进 / 认知修改 /
     // 删除 / 撤销都直接改这棵树，外部改 threads.toml 走 refresh() 整树替换——
-    // 内容不变仅引用替换（refresh()）不触发，与线索无关的改动也不触发
+    // 内容不变仅引用替换（refresh()）不触发，与线索无关的改动也不触发。
+    // 外部改坏 threads.toml 时 refresh() 失败并保留旧 ws.threads，内容串不变，
+    // 只有 workspace.threadsVersion 的计代能表达「线索文件变过了」（修好后内容
+    // 与原来完全相同同理）。回执里的观察者显示名由后端按实体档案解析，档案
+    // 改名 / 删档不在线索内容里，故把实体的 [id, displayName] 对一并纳入
     const threadsKey = computed(() => JSON.stringify(workspace.ws?.threads ?? []))
-    const dataKey = computed(() => `${workspace.indexVersion}|${threadsKey.value}`)
+    const observersKey = computed(() =>
+        JSON.stringify((workspace.ws?.entities ?? []).map(e => [e.id, e.displayName])))
+    const dataKey = computed(() =>
+        `${workspace.indexVersion}|${workspace.threadsVersion}|${threadsKey.value}|${observersKey.value}`)
     const referenceKey = computed(() => `${reference.value.scene ?? ''}|${reference.value.chapter ?? ''}`)
     const fingerprint = (): string => `${dataKey.value}|${referenceKey.value}`
 
@@ -140,9 +148,9 @@ export const useThreadBoardStore = defineStore('threadBoard', () => {
     }
 
     // 数据或参照一变，旧数据立即失效（同步 flush，不给「开着时从不标过期」留窗口）：
-    // 开着再防抖重拉（重拉中旧内容保留不闪空），关着等重开。章节 / 结构走
-    // indexVersion（含前端自身落盘）；线索内容盯 threadsKey——内容不变仅引用
-    // 替换（refresh()）不触发。参照变化包括手选章与（未手选时）当前场景变化
+    // 开着再防抖重拉（重拉中旧内容保留不闪空），关着等重开。触发面见 dataKey：
+    // 章节 / 结构（indexVersion，含前端自身落盘）、线索文件代数、线索内容与
+    // 观察者显示名。参照变化包括手选章与（未手选时）当前场景变化
     watch([dataKey, referenceKey], () => {
         if (!workspace.root) return
         stale.value = true
