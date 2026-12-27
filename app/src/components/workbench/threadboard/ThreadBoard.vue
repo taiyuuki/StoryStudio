@@ -425,6 +425,7 @@ function onKeydown(e: KeyboardEvent): void {
               <h3 class="tb-card-title">
                 {{ t.title }}<span
                   class="tb-card-id"
+                  :class="{ 'is-duplicate': t.duplicateTitle }"
                   :title="t.duplicateTitle ? '有同名的线索，用 ID 区分' : undefined"
                 >{{ t.id }}</span>
               </h3>
@@ -811,6 +812,12 @@ function onKeydown(e: KeyboardEvent): void {
   font-weight: normal;
   color: var(--ink-disabled);
   overflow-wrap: anywhere;
+
+  // 同名线索只能靠 ID 区分（任务书「支持重名」）：ID 淡到认不出等于没区分，
+  // 改用正文次级色保证两套主题下都读得清；非同名卡的 ID 只是辅助信息，保持淡色
+  &.is-duplicate {
+    color: var(--ink-sec);
+  }
 }
 
 .tb-badge {
