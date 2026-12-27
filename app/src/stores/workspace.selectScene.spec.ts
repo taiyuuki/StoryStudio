@@ -46,6 +46,7 @@ interface SceneGate {
     taken:   boolean
     promise: Promise<unknown>
     resolve: (value: unknown) => void
+    reject:  (err: unknown) => void
 }
 
 const state = {
@@ -55,10 +56,11 @@ const state = {
 
 function gateScene(root: string, sceneId: string): SceneGate {
     let resolve!: (value: unknown) => void
-    const promise = new Promise<unknown>(r => { resolve = r })
-    state.gates.push({ root, sceneId, taken: false, promise, resolve })
+    let reject!: (err: unknown) => void
+    const promise = new Promise<unknown>((res, rej) => { resolve = res; reject = rej })
+    state.gates.push({ root, sceneId, taken: false, promise, resolve, reject })
 
-    return { root, sceneId, taken: false, promise, resolve }
+    return { root, sceneId, taken: false, promise, resolve, reject }
 }
 
 function sceneDetail(id: string): SceneDetailDto {
@@ -251,4 +253,61 @@ it('跨书同 ID：旧请求放行后不落进新书', async() => {
     expect(await pending).toBe('superseded')
     expect(ws.root).toBe('/book-b')
     expect(ws.scene?.id).toBe('s') // 仍是新书自己的场景，没有被旧回执改写
+})
+
+// ── 作废后的失败回执：请求已不有效时，读取失败不得在当前会话里弹错 ──
+
+it('切书后在途读取失败：superseded，不在新书里弹旧书的错误', async() => {
+    const ws = await open('/book-a')
+    const gate = gateScene('/book-a', 's2')
+    const pending = ws.selectScene('s2')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await ws.openRoot('/book-b')).toBe(true)
+
+    gate.reject(new Error('读取场景失败'))
+    expect(await pending).toBe('superseded')
+    expect(ElMessage.error).not.toHaveBeenCalled()
+    expect(ws.root).toBe('/book-b')
+    expect(ws.scene?.id).toBe('s') // 新书自己的场景不受旧请求的失败影响
+})
+
+it('同路径重开后在途读取失败：superseded，不在新会话弹错误', async() => {
+    const ws = await open('/book')
+    const gate = gateScene('/book', 's2')
+    const pending = ws.selectScene('s2')
+    await vi.advanceTimersByTimeAsync(0)
+    ws.closeProject()
+    expect(await ws.openRoot('/book')).toBe(true)
+    expect(ws.scene?.id).toBe('s') // 新会话自己回到上次位置
+
+    gate.reject(new Error('读取场景失败'))
+    expect(await pending).toBe('superseded')
+    expect(ElMessage.error).not.toHaveBeenCalled()
+    expect(ws.scene?.id).toBe('s') // 新会话的场景保持原样
+})
+
+it('cancelNavigation 作废后读取失败：superseded，不提示', async() => {
+    const ws = await open()
+    const gate = gateScene('/book', 's2')
+    const pending = ws.selectScene('s2')
+    await vi.advanceTimersByTimeAsync(0)
+    ws.cancelNavigation()
+
+    gate.reject(new Error('读取场景失败'))
+    expect(await pending).toBe('superseded')
+    expect(ElMessage.error).not.toHaveBeenCalled()
+    expect(ws.scene?.id).toBe('s')
+})
+
+it('项目关闭后读取失败：superseded，不提示', async() => {
+    const ws = await open()
+    const gate = gateScene('/book', 's2')
+    const pending = ws.selectScene('s2')
+    await vi.advanceTimersByTimeAsync(0)
+    ws.closeProject()
+
+    gate.reject(new Error('读取场景失败'))
+    expect(await pending).toBe('superseded')
+    expect(ElMessage.error).not.toHaveBeenCalled()
+    expect(ws.scene).toBeNull()
 })
