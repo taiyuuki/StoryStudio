@@ -58,6 +58,9 @@ export const useUiStore = defineStore(
          *  且编辑位置（滚动 / 光标 / 草稿）由覆盖式视图原样保住 */
         const timelineOpen = ref(false)
 
+        /** 伏笔追踪看板开关（盖在中央栏）。不入持久化，理由同 timelineOpen */
+        const boardOpen = ref(false)
+
         function applyTheme() {
             const el = document.documentElement
             el.classList.remove('theme-ink', 'theme-dark')
@@ -124,6 +127,7 @@ export const useUiStore = defineStore(
             searchOpen,
             chapterRead,
             timelineOpen,
+            boardOpen,
             skippedVersion,
             toggleTheme,
             rememberProject,

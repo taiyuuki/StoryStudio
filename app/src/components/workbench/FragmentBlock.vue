@@ -91,9 +91,10 @@ onMounted(() => {
     if (container.value) create(container.value)
 })
 
-// 时间线视图覆盖关闭后主动重测一次：覆盖期间 CodeMirror 未被销毁，
-// 但重新可见后让编辑器核对一次布局（高度 / 滚动），避免绘制错位
-watch(() => ui.timelineOpen, async open => {
+// 时间线 / 伏笔看板等覆盖视图关闭后主动重测一次：覆盖期间 CodeMirror 未被销毁，
+// 但重新可见后让编辑器核对一次布局（高度 / 滚动），避免绘制错位。
+// 盯合并值而不是各开开关：时间线关了看板还开着，说明仍被覆盖，不必重测
+watch(() => ui.timelineOpen || ui.boardOpen, async open => {
     if (open) return
     await nextTick()
     view.value?.requestMeasure()

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useUiStore } from '@/stores/ui'
+import { useThreadBoardStore } from '@/stores/threadBoard'
 import { useWorkspaceStore } from '@/stores/workspace'
 import StructureTree from '@/components/workbench/StructureTree.vue'
 import SceneEditor from '@/components/workbench/SceneEditor.vue'
@@ -9,10 +10,12 @@ import RightDock from '@/components/workbench/RightDock.vue'
 import SearchDialog from '@/components/workbench/SearchDialog.vue'
 import ChapterReadView from '@/components/workbench/ChapterReadView.vue'
 import TimelineView from '@/components/workbench/timeline/TimelineView.vue'
+import ThreadBoard from '@/components/workbench/threadboard/ThreadBoard.vue'
 import UndoToast from '@/components/common/UndoToast.vue'
 
 const store = useWorkspaceStore()
 const ui = useUiStore()
+const board = useThreadBoardStore()
 const router = useRouter()
 
 onMounted(() => {
@@ -37,6 +40,35 @@ const timelineMounted = ref(false)
 
 watch(() => ui.timelineOpen, open => {
     if (open) timelineMounted.value = true
+})
+
+// ── 伏笔追踪看板（盖在中央栏上的只读视图） ──────────────────
+// boardMounted 首开即恒真：之后用 v-show 保留筛选与展开态；换书 / 同路径重开
+// 由 :key（root + sessionVersion）重新挂载来清掉筛选与展开态。z-index 高于
+// 时间线（5），低于整章阅读（120）。加载编排全部在 threadBoard store 里，
+// 这里只接线
+const boardMounted = ref(ui.boardOpen)
+
+const boardView = ref<{ $el: HTMLElement | null } | null>(null)
+
+watch(() => ui.boardOpen, open => {
+    if (open) {
+        boardMounted.value = true
+
+        // 打开即把焦点移进看板（根节点 tabindex="-1"）：Esc 关得掉、Tab 进得去，
+        // 焦点也不留在被 inert 的编辑器上。关闭后的焦点还原不强求
+        void nextTick(() => boardView.value?.$el?.focus())
+    }
+})
+
+// 看板与时间线互斥：StructureTree / SceneEditor 里的按钮直接翻转 ui.timelineOpen
+// （不经过任何统一入口），互斥只能靠这里的 watcher 兜底——打开任一个就关掉另一个。
+// 整章阅读（ui.chapterRead）盖在最上层，不参与互斥
+watch(() => ui.boardOpen, open => {
+    if (open && ui.timelineOpen) ui.timelineOpen = false
+})
+watch(() => ui.timelineOpen, open => {
+    if (open && ui.boardOpen) ui.boardOpen = false
 })
 
 function toggleTimeline() {
@@ -69,12 +101,30 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       <div class="wb-center">
         <SceneEditor
           class="wb-editor"
-          :inert="ui.timelineOpen"
+          :inert="ui.timelineOpen || ui.boardOpen"
         />
         <TimelineView
           v-if="timelineMounted"
           v-show="ui.timelineOpen"
           class="wb-timeline"
+        />
+        <ThreadBoard
+          v-if="boardMounted"
+          v-show="ui.boardOpen"
+          :key="`${store.root}|${store.sessionVersion}`"
+          ref="boardView"
+          class="wb-board"
+          tabindex="-1"
+          :overview="board.overview"
+          :loading="board.loading"
+          :error="board.error"
+          :stale="board.stale"
+          :current-scene-id="store.scene?.id ?? null"
+          @enter="id => board.enter(id)"
+          @retry="board.retry"
+          @refresh="board.refresh"
+          @pick-chapter="id => board.pickChapter(id)"
+          @close="ui.boardOpen = false"
         />
       </div>
       <RightDock class="wb-dock" />
@@ -133,6 +183,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   z-index: 5;
   display: flex;
   flex-direction: column;
+}
+
+// 伏笔看板同样覆盖编辑器；z-index 高于时间线、低于整章阅读（120）
+.wb-board {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
 }
 
 .wb-dock {

@@ -276,6 +276,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         // 时挂载）。同路径重开走的是 openRoot，不在这里，视图开着照旧重新加载
         ui.timelineOpen = false
 
+        // 伏笔追踪看板同理：覆盖式只读视图，关项目一并收起
+        ui.boardOpen = false
+
         // MCP 服务跟随「当前打开的项目」：关闭项目即停服务，
         // 避免外部 Agent 仍能读写已关闭的书；偏好保留，重开项目自动恢复
         void api.mcpServerStop().catch(() => {})
