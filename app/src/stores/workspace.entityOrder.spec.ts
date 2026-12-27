@@ -11,12 +11,14 @@
 // 钉住的行为：
 // - 旧快照落地时，本会话已成功落地的实体写入不被覆盖，快照其余内容照常
 //   采用；发起更晚的刷新覆盖记录后一切收敛，不重拉、不死循环；
+// - 补丁的删除 / 新建分支同样钉住：旧快照晚于删除回执时，已删实体与引用
+//   它的关系不复活；旧快照晚于建档回执时，新实体不丢、不重复；
 // - 保存失败：列表不变、错误提示照旧；失败的回执不得顶掉已落地的结果；
 // - 回执乱序：乙先到甲后到，列表最终是乙；甲在途时一次刷新落地（快照甲），
 //   随后回执到达，最终仍是乙；
 // - 会话边界：切书 / 同路径重开时迟到回执照旧 superseded，routeFsBatch 补偿
-//   路径照旧；新增的写入记录与票号不跨会话泄漏（旧记录不补丁新会话的
-//   快照、不压制新会话的保存落地）。
+//   路径照旧；票号与写入记录不跨会话泄漏（旧记录不补丁新会话的快照、旧
+//   已应用票号不压制新会话的保存落地）。
 //
 // 真实 Pinia（workspace + ui），在 Tauri 边界 mock invoke：写命令先真实改
 // 「磁盘」再决定要不要挂起回执（挂起的只是回执，不是写入本身）；
@@ -48,7 +50,8 @@ vi.mock('element-plus', () => ({
 }))
 vi.mock('./book', () => ({ useBookStore: () => ({ running: false }) }))
 
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import type { MessageBoxData } from 'element-plus'
 import { useWorkspaceStore } from './workspace'
 import type { EntityDto } from '@/api/backend'
 
@@ -182,7 +185,21 @@ function takeGate(gates: Gate[], root: string): Gate | null {
 
 const state = { failNextSave: false }
 
-function baseInvoke(cmd: string, args: { root?: string, sceneId?: string, entity?: { id: string, kind?: string, displayName?: string, aliases?: string[] } } = {}) {
+function baseInvoke(cmd: string, args: { root?: string, sceneId?: string, kind?: string, name?: string, entityId?: string, entity?: { id: string, kind?: string, displayName?: string, aliases?: string[] } } = {}) {
+    if (cmd === 'create_entity') {
+        const root = args.root ?? ''
+        const e: EntitySeed = { id: 'xin', kind: args.kind ?? 'character', displayName: args.name ?? '', aliases: [] }
+        disk[root]!.entities.push(e) // 先落盘
+
+        return Promise.resolve({ ...e })
+    }
+    if (cmd === 'delete_entity') {
+        const d = disk[args.root ?? '']
+        d.entities = d.entities.filter(x => x.id !== args.entityId)
+        d.relations = d.relations.filter(r => r.from !== args.entityId && r.to !== args.entityId) // 先落盘（连同引用实体的关系）
+
+        return Promise.resolve(undefined)
+    }
     if (cmd === 'save_entity') {
         const root = args.root ?? ''
 
@@ -262,6 +279,13 @@ function linDto(ws: ReturnType<typeof useWorkspaceStore>, name: string): EntityD
 const diskLin = () => disk['/book-a'].entities.find(e => e.id === 'lin')!
 const listLin = (ws: ReturnType<typeof useWorkspaceStore>) => ws.ws?.entities.find(e => e.id === 'lin')?.displayName
 
+// 确认框（删除实体用）默认放行
+const confirm = vi.mocked(ElMessageBox.confirm)
+
+// mock 的确认回执（ElMessageBox.confirm 的真实类型是 Promise<MessageBoxData>，
+// 而 MessageBoxData 是「对象 & 字面量联合」没法直接构造，这里按值断言）
+const CONFIRM_OK = { value: '', action: 'confirm' } as unknown as MessageBoxData
+
 beforeEach(() => {
     vi.useFakeTimers()
     stubs.clear()
@@ -283,6 +307,8 @@ beforeEach(() => {
     bridge.listen.mockReset()
     bridge.invoke.mockReset()
     bridge.invoke.mockImplementation(baseInvoke)
+    confirm.mockReset()
+    confirm.mockResolvedValue(CONFIRM_OK)
     vi.mocked(ElMessage.error).mockClear()
     vi.mocked(ElMessage.warning).mockClear()
     vi.mocked(ElMessage.success).mockClear()
@@ -363,6 +389,72 @@ it('场景1：写入记录不跨会话——同路径重开后刷新不被旧记
     expect(listLin(ws)).toBe('林秀')
 
     // 新会话的保存照常落地（票号与记录都已随会话清空，不得被压制）
+    expect(await ws.saveEntity(linDto(ws, '乙名'))).toBe('saved')
+    expect(listLin(ws)).toBe('乙名')
+    expect(diskLin().displayName).toBe('乙名')
+    expect(ElMessage.success).toHaveBeenCalledWith('已保存')
+})
+
+it('场景1：删除的补丁——旧快照晚于删除回执落地，已删实体与引用它的关系不复活', async() => {
+    const ws = await open('/book-a')
+
+    // 磁盘上另一个实体先变（墨砚→丙），随后冻结一次旧快照：此刻 lin 与
+    // 关系 ra（lin→mo）都还在
+    disk['/book-a'].entities.find(e => e.id === 'mo')!.displayName = '丙'
+    const releaseStale = hangRefresh('/book-a')
+    const stale = ws.refresh()
+    await vi.advanceTimersByTimeAsync(0)
+
+    // 删除 lin（确认框放行）：盘上 lin 与 ra 一并删除，列表同步
+    expect(await ws.deleteEntity('lin')).toBe('deleted')
+    expect(ws.ws?.entities.some(e => e.id === 'lin')).toBe(false)
+    expect(ws.ws?.relations.some(r => r.id === 'ra')).toBe(false)
+
+    // 旧快照这时才落地：lin 不得复活、ra 不得回来；墨砚=丙照常生效
+    releaseStale()
+    await stale
+    expect(ws.ws?.entities.some(e => e.id === 'lin')).toBe(false)
+    expect(ws.ws?.relations.some(r => r.id === 'ra')).toBe(false)
+    expect(ws.ws?.entities.find(e => e.id === 'mo')?.displayName).toBe('丙')
+    expect(ElMessage.error).not.toHaveBeenCalled()
+})
+
+it('场景1：新建的补丁——旧快照晚于建档回执落地，新实体不丢、不重复', async() => {
+    const ws = await open('/book-a')
+
+    // 旧快照冻结：此刻还没有 xin
+    const releaseStale = hangRefresh('/book-a')
+    const stale = ws.refresh()
+    await vi.advanceTimersByTimeAsync(0)
+
+    // 建档：盘上多了 xin，回执立即返回，列表已补进
+    const e = await ws.createEntity('character', '新角色')
+    expect(e?.id).toBe('xin')
+    expect(ws.ws?.entities.filter(x => x.id === 'xin')).toHaveLength(1)
+
+    // 旧快照（没有 xin）这时才落地：不得把 xin 丢掉，也不得出现两条
+    releaseStale()
+    await stale
+    expect(ws.ws?.entities.filter(x => x.id === 'xin')).toHaveLength(1)
+    expect(ws.ws?.entities.find(x => x.id === 'xin')?.displayName).toBe('新角色')
+    expect(ElMessage.error).not.toHaveBeenCalled()
+})
+
+it('场景1：会话清空——旧会话多次保存后同路径重开，新会话保存同一实体必须落地', async() => {
+    const ws = await open('/book-a')
+
+    // 旧会话连续保存两次：提交票号、已应用票号、落地序号、写入记录全部非零
+    expect(await ws.saveEntity(linDto(ws, '甲一'))).toBe('saved')
+    expect(await ws.saveEntity(linDto(ws, '甲二'))).toBe('saved')
+    expect(listLin(ws)).toBe('甲二')
+
+    // 同路径重开：状态必须随会话清空。若有人将来只清计数器、留下已应用
+    // 票号的 Map，新会话取票会小于旧票号，保存被静默丢弃（返回 saved 但
+    // 列表不动）——这条用例抓住它
+    ws.closeProject()
+    expect(await ws.openRoot('/book-a')).toBe(true)
+    await vi.advanceTimersByTimeAsync(0)
+
     expect(await ws.saveEntity(linDto(ws, '乙名'))).toBe('saved')
     expect(listLin(ws)).toBe('乙名')
     expect(diskLin().displayName).toBe('乙名')
