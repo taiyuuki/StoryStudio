@@ -29,7 +29,7 @@ Story Studio 的设计文档集。RFC-0001 ~ RFC-0018 写于 2026-07-10 ~ 07-12�
 | [0014](RFC-0014.md) | World Model | ✅ Implemented | Location / Item / Organization |
 | [0015](RFC-0015.md) | Knowledge Extraction & Evidence Mode | ✅ Implemented | 断言 / 证据 / 抽取提交链路 |
 | [0016](RFC-0016.md) | Story Outline | ✅ Implemented | outline.toml + 续排大纲 |
-| [0017](RFC-0017.md) | Narrative Threads | ✅ Implemented | threads.toml + 状态推导 |
+| [0017](RFC-0017.md) | Narrative Threads | ✅ Implemented | threads.toml + 状态推导；伏笔沉寂预警与桌面「伏笔追踪」看板共用一份只读查询（§7.4 有落地注记） |
 | [0018](RFC-0018.md) | Story Mechanics | ❌ Not Implemented | 现有豁免均为规则内硬编码特例 |
 | [0019](RFC-0019.md) | File Watch & Live Sync | ✅ Implemented | Phase 1 落地；Phase 2 可选项 L3 记账 / 聚焦兜底未做，冲突 diff 视图已随冲突对话框提前落地（§8.3 有落地注记） |
 
