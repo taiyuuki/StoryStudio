@@ -151,6 +151,14 @@ export function planOnlyOverview(): ProgressOverviewDto {
     })
 }
 
+/** 未声明的非零卷号：ch_03 的 volumeOrder = 7，volumes 里没有第 7 卷 → 连同虚拟章一起归「未分卷」 */
+export function unknownVolumeOverview(): ProgressOverviewDto {
+    const o = acceptanceOverview()
+    const chapters = o.chapters.map(c => c.chapterId === 'ch_03' ? { ...c, volumeOrder: 7 } : c)
+
+    return { ...o, chapters }
+}
+
 /** 各种提示：片段读不出（字数不完整）、片段文件缺失、重复绑定、失效引用、非法状态、未知卷 */
 export function warningsOverview(): ProgressOverviewDto {
     const warnings: ProgressWarningDto[] = [

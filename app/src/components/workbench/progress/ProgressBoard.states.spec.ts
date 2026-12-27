@@ -14,6 +14,7 @@ import {
     metaUnreadableOverview,
     planOnlyOverview,
     planUnreadableOverview,
+    unknownVolumeOverview,
     warningsOverview,
 } from './progress.fixture'
 import type { ProgressOverviewDto } from '@/api/backend'
@@ -247,6 +248,30 @@ it('两条失效计划指向同一个不存在的章节：行键各自独立、�
     expect(row9.content).not.toContain('把夜航改走运河')
     expect(row12.content).toContain('把夜航改走运河')
     expect(emitted.enter).toEqual([])
+})
+
+it('未声明的非零卷号：归「未分卷」，不出现第 7 卷卷头，章数与字数计入未分卷', async() => {
+    const { root } = await mountBoard(unknownVolumeOverview())
+
+    // ch_03 的 volumeOrder = 7 不在 volumes 里：卷头只有卷一与未分卷，没有第 7 卷
+    const heads = volumeHeadsOf(root)
+    expect(heads.map(n => n.props['data-volume-key'])).toEqual(['v1', 'loose'])
+    expect(root.content).not.toContain('卷7')
+
+    // ch_03（连同虚拟章）都渲染在未分卷卷里
+    handler(heads.find(n => n.props['data-volume-key'] === 'loose')!, 'onClick')()
+    await settle()
+    const loose = allOf(root).find(n => n.props['data-volume-key'] === 'loose')!
+    expect(descendants(loose).some(n => n.props['data-chapter-key'] === 'ch_03')).toBe(true)
+    expect(descendants(loose).some(n => n.props['data-chapter-key'] === 'plan-3')).toBe(true)
+
+    // 未分卷卷头的章数与字数把 ch_03 算进去：2 章 · 100 字
+    const looseHead = volumeHeadsOf(root).find(n => n.props['data-volume-key'] === 'loose')!
+    expect(looseHead.content).toContain('2 章 · 100 字')
+
+    // 概览与计划指标不受卷归属影响
+    expect(root.content).toContain('已写 700 / 目标 1000 字')
+    expect(root.content).toContain('计划完成 1 / 3')
 })
 
 it('计划文件读不出：计划指标不可用、行全部按无计划、全归未分卷', async() => {
