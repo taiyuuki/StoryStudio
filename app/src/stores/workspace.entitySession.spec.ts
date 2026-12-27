@@ -719,6 +719,44 @@ it('removeFragment 回执在途时切书：请求打的是发起项目与发起�
     noToast()
 })
 
+it('removeFragment 同一会话内确认期间切到别的场景：请求仍打发起场景，新当前场景的片段列表原样', async() => {
+    const ws = await open('/book-a')
+    expect(ws.scene?.id).toBe('sc_01')
+
+    const box = hangConfirm()
+    const pending = ws.removeFragment('f1')
+    await vi.advanceTimersByTimeAsync(0)
+    await ws.selectScene('sc_02') // 同一会话、当前场景换了（sc_02 里也有同 ID 片段 f1）
+    await vi.advanceTimersByTimeAsync(0)
+    expect(ws.scene?.id).toBe('sc_02')
+    expect(ws.scene?.fragments.some(f => f.id === 'f1')).toBe(true)
+
+    box.accept()
+    await pending
+    expect(calls('delete_fragment')).toHaveLength(1)
+    expect(callArgs('delete_fragment')[0]).toMatchObject({ root: '/book-a', sceneId: 'sc_01', fragmentId: 'f1' }) // 不是当前场景 sc_02
+    // 本地过滤不得把别的场景里同 ID 的片段从当前列表抹掉
+    expect(ws.scene?.id).toBe('sc_02')
+    expect(ws.scene?.fragments.some(f => f.id === 'f1')).toBe(true)
+    noToast()
+})
+
+it('removeFragment 确认期间当前场景被外部删掉（scene 置空）：请求照常打发起场景、不报错', async() => {
+    const ws = await open('/book-a')
+
+    const box = hangConfirm()
+    const pending = ws.removeFragment('f1')
+    await vi.advanceTimersByTimeAsync(0)
+    ws.scene = null // 外部删除链路会把打开的场景清成 null
+
+    box.accept()
+    await pending
+    expect(calls('delete_fragment')).toHaveLength(1)
+    expect(callArgs('delete_fragment')[0]).toMatchObject({ root: '/book-a', sceneId: 'sc_01', fragmentId: 'f1' })
+    noToast() // 删除本身成功了，场景不在当前视图不应报错
+    expect(ws.scene).toBeNull()
+})
+
 it('deleteChapter 正常路径：恰好一次请求打向发起项目，章节移除、打开的场景一并清掉', async() => {
     const ws = await open('/book-a')
     expect(ws.scene?.chapterId).toBe('ch_01')
