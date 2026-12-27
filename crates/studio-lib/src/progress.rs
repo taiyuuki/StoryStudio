@@ -470,6 +470,9 @@ pub fn progress_overview(paths: &ProjectPaths) -> Result<ProgressOverview, Studi
     let mut rows: Vec<Row> = Vec::new();
     // 已绑定计划的正文章 → 胜出的计划序号（duplicate_plan_binding 按「一行一章」合并）
     let mut bound: HashMap<&str, usize> = HashMap::new();
+    // 未声明的卷序号 → (引用它的计划条数, 第一条计划标题)；循环结束后逐卷聚合
+    // 出一条提示，避免几百条计划引用同一个坏卷号时逐条刷屏
+    let mut unknown_volumes: HashMap<u32, (usize, String)> = HashMap::new();
     let mut plan_stats = ProgressPlanStats {
         total: 0,
         planned: 0,
@@ -501,18 +504,17 @@ pub fn progress_overview(paths: &ProjectPaths) -> Result<ProgressOverview, Studi
             _ => plan_stats.planned += 1,
         }
 
-        // 卷号：统一后的值；超出已声明卷数按未分卷（0）并提示
+        // 卷号：统一后的值；引用未声明的卷按未分卷（0）处理，提示先聚合、
+        // 循环后逐卷出一条。outline 读不出时卷信息不可用已由 meta_unreadable
+        // 说明，不再逐条报（直接按未分卷）
         let mut volume_order = entry.volume_order;
         if volume_order > 0 && volume_order as usize > volumes.len() {
-            warnings.push(ProgressWarning {
-                kind: "unknown_volume".into(),
-                subject: Some(entry.title.clone()),
-                message: format!(
-                    "计划「{}」的卷序号 {volume_order} 超出已声明的卷数 {}，按未分卷处理",
-                    entry.title,
-                    volumes.len()
-                ),
-            });
+            if outline_ok {
+                let stats = unknown_volumes
+                    .entry(volume_order)
+                    .or_insert((0, entry.title.clone()));
+                stats.0 += 1;
+            }
             volume_order = 0;
         }
 
@@ -623,6 +625,20 @@ pub fn progress_overview(paths: &ProjectPaths) -> Result<ProgressOverview, Studi
                 });
             }
         }
+    }
+
+    // ── 未声明卷的提示：逐卷聚合出一条（卷号升序保证确定性） ──────────
+    let mut unknown_orders: Vec<u32> = unknown_volumes.keys().copied().collect();
+    unknown_orders.sort_unstable();
+    for order in unknown_orders {
+        let (count, first_title) = &unknown_volumes[&order];
+        warnings.push(ProgressWarning {
+            kind: "unknown_volume".into(),
+            subject: Some(first_title.clone()),
+            message: format!(
+                "卷序号 {order} 未声明（{count} 条计划引用：第一条「{first_title}」），按未分卷处理"
+            ),
+        });
     }
 
     // ── 无计划的正文章 → 行（永远未分卷，排在该卷计划章之后） ──────────
@@ -1240,7 +1256,7 @@ status = "draft"
         assert_eq!(dangling.plan.as_ref().unwrap().status, "planned");
         assert!(kinds.contains(&"invalid_plan_status"));
 
-        // 未知卷：卷序号超出已声明卷数 → 按 0 并提示（subject = 计划标题）
+        // 未知卷：卷序号超出已声明卷数 → 按 0，聚合出一条（subject = 第一条引用计划标题）
         assert_eq!(dangling.volume_order, 0);
         assert!(kinds.contains(&"unknown_volume"));
         let unknown = ov
@@ -1249,6 +1265,13 @@ status = "draft"
             .find(|w| w.kind == "unknown_volume")
             .unwrap();
         assert_eq!(unknown.subject.as_deref(), Some("失效计划"));
+        assert!(
+            unknown
+                .message
+                .contains("卷序号 5 未声明（1 条计划引用：第一条「失效计划」）"),
+            "{:?}",
+            unknown.message
+        );
 
         // 计划指标：重复绑定的计划也各算一条；非法状态按 planned 计数
         let plan = ov.plan.as_ref().unwrap();
@@ -1319,9 +1342,79 @@ status = "draft"
         assert!(warning_kinds(&ov).contains(&"meta_unreadable"));
         assert_eq!(ov.book_title, "验收书", "书名仍取 structure 的标题");
         assert!(ov.volumes.is_empty(), "outline 读不出 → 卷不可用");
-        // 卷不可用时计划的卷引用全部按未分卷
-        assert_eq!(ov.chapters[0].volume_order, 0);
-        assert!(warning_kinds(&ov).contains(&"unknown_volume"));
+        // 卷不可用时计划的卷引用全部静默按未分卷（meta_unreadable 已说明卷信息
+        // 不可用，不再逐条报 unknown_volume）
+        assert!(ov.chapters.iter().all(|c| c.volume_order == 0));
+        assert!(
+            !warning_kinds(&ov).contains(&"unknown_volume"),
+            "outline 损坏时不应逐条报 unknown_volume：{:?}",
+            ov.warnings
+        );
+    }
+
+    #[test]
+    fn unknown_volume_warns_once_per_order_not_per_plan() {
+        // 三条计划引用同一个未声明的卷序号 7 → 只出一条 unknown_volume
+        let (_tmp, paths) = build_project(
+            STRUCTURE_3CH,
+            Some("[[volumes]]\nname = \"卷一\"\n"),
+            Some(
+                r#"
+[[chapters]]
+chapter_id = "ch_01"
+title = "第一章"
+volume_order = 7
+status = "planned"
+
+[[chapters]]
+chapter_id = "ch_02"
+title = "第二章"
+volume_order = 7
+status = "planned"
+
+[[chapters]]
+chapter_id = "ch_03"
+title = "第三章"
+volume_order = 7
+status = "planned"
+"#,
+            ),
+            &[
+                ("f_a1", &zh(100)),
+                ("f_a2", &zh(1)),
+                ("f_b1", &zh(1)),
+                ("f_c1", &zh(1)),
+            ],
+        );
+        let ov = progress_overview(&paths).unwrap();
+
+        let unknowns: Vec<&ProgressWarning> = ov
+            .warnings
+            .iter()
+            .filter(|w| w.kind == "unknown_volume")
+            .collect();
+        assert_eq!(
+            unknowns.len(),
+            1,
+            "同一卷序号只出一条提示：{:?}",
+            ov.warnings
+        );
+        assert_eq!(
+            unknowns[0].subject.as_deref(),
+            Some("第一章"),
+            "subject 取第一条引用计划标题"
+        );
+        assert!(
+            unknowns[0]
+                .message
+                .contains("卷序号 7 未声明（3 条计划引用：第一条「第一章」）"),
+            "{:?}",
+            unknowns[0].message
+        );
+        // 行仍按未分卷处理：三行全在卷 0、排最后
+        assert!(ov.chapters.iter().all(|c| c.volume_order == 0));
+        assert_eq!(ov.volumes.len(), 1);
+        assert_eq!(ov.volumes[0].chapter_count, 0, "卷一没有章");
     }
 
     // ── 8. 只读不写盘（含遗留卷副本的内存统一） ─────────────────────
@@ -1454,7 +1547,7 @@ status = "completed"
     #[test]
     fn scene_words_report_scenes_in_reading_order() {
         let (_tmp, paths) = build_acceptance_book();
-        // 请求乱序 + 未知 ID + 重复 ID
+        // 请求乱序 + 已知 ID 重复两次 + 未知 ID 重复两次（去重必须对两类都生效）
         let report = scene_words_for_fragments(
             &paths,
             &[
@@ -1462,12 +1555,13 @@ status = "completed"
                 "f_a2".into(),
                 "f_unknown".into(),
                 "f_a2".into(),
+                "f_unknown".into(),
             ],
         )
         .unwrap();
 
         // 受影响场景按阅读序：sc_01_b（f_a2）在 sc_02_a（f_b1）之前
-        assert_eq!(report.scenes.len(), 2, "f_a2 请求两次只出一条");
+        assert_eq!(report.scenes.len(), 2, "f_a2 请求两次只出一条场景条目");
         assert_eq!(report.scenes[0].scene_id, "sc_01_b");
         assert_eq!(report.scenes[0].chapter_id, "ch_01");
         assert_eq!(
@@ -1477,7 +1571,11 @@ status = "completed"
         assert_eq!(report.scenes[0].fragment_count, 1);
         assert_eq!(report.scenes[1].scene_id, "sc_02_a");
         assert_eq!(report.scenes[1].word_count, 200);
-        assert_eq!(report.unknown_fragment_ids, vec!["f_unknown"]);
+        assert_eq!(
+            report.unknown_fragment_ids,
+            vec!["f_unknown"],
+            "f_unknown 请求两次只归档一次"
+        );
         assert!(report.unreadable_fragment_ids.is_empty());
 
         // 只重读受影响场景：ch_03 的片段没动
