@@ -95,6 +95,10 @@ let wordsCalls: string[][] = []
 /** 在途的字数请求（disk.wordsHang = true 时），按发起顺序排列 */
 let wordsWaiters: { resolve: (v: unknown) => void, reject: (e: unknown) => void }[] = []
 
+/** 整树刷新挂起（refreshHang = true 时）与在途的 refresh_workspace */
+let refreshHang = false
+let refreshWaiters: { resolve: (v: unknown) => void, reject: (e: unknown) => void }[] = []
+
 function frag(id: string, wordCount: number) {
     return { id, text: '字'.repeat(wordCount), anchors: [] as never[], wordCount }
 }
@@ -131,7 +135,13 @@ function workspaceSnapshot(root: string) {
 }
 
 function baseInvoke(cmd: string, args: { root?: string, sceneId?: string, fragmentIds?: string[], text?: string } = {}) {
-    if (cmd === 'open_project' || cmd === 'refresh_workspace') return Promise.resolve(workspaceSnapshot(args.root ?? '/book'))
+    if (cmd === 'open_project' || cmd === 'refresh_workspace') {
+        if (cmd === 'refresh_workspace' && refreshHang) {
+            return new Promise((resolve, reject) => { refreshWaiters.push({ resolve, reject }) })
+        }
+
+        return Promise.resolve(workspaceSnapshot(args.root ?? '/book'))
+    }
     if (cmd === 'get_scene') {
         return Promise.resolve({
             id:                  args.sceneId ?? '',
@@ -198,6 +208,8 @@ async function open(scenes: SceneSeed[], root = '/book') {
     disk.bookTitle = '书'
     wordsCalls = []
     wordsWaiters = []
+    refreshHang = false
+    refreshWaiters = []
 
     pinia = createPinia()
     setActivePinia(pinia)
@@ -212,6 +224,11 @@ async function open(scenes: SceneSeed[], root = '/book') {
 /** 放行第 i 个在途字数请求（成功，返回指定回执） */
 function settleWords(i: number, words: { sceneId: string, chapterId: string, fragmentCount: number, wordCount: number }[]) {
     wordsWaiters[i]!.resolve({ scenes: words, unknownFragmentIds: [], unreadableFragmentIds: [] })
+}
+
+/** 放行第 i 个在途整树刷新（成功，返回当前种子构建的快照） */
+function releaseRefresh(i: number) {
+    refreshWaiters[i]!.resolve(workspaceSnapshot('/book'))
 }
 
 beforeEach(() => {
@@ -412,6 +429,68 @@ describe('迟到回执守卫', () => {
         await vi.advanceTimersByTimeAsync(0)
         expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(77) // 同场景旧不盖新
         expect(ws.ws?.totalWords).toBe(77)
+    })
+})
+
+// ── 与整树刷新的互相覆盖 ──────────────────────────────────
+
+describe('与整树刷新的互相覆盖', () => {
+    it('方向 1：整树刷新后落地的新树，不被更早发起的字数回执改回旧值', async() => {
+        const ws = await open([{ id: 'sc_01', wordCount: 10 }])
+
+        disk.wordsHang = true
+        await notify(['fragments/f_0001.md']) // R1（旧值 20）先发，挂起
+        expect(wordsCalls).toHaveLength(1)
+
+        seeds[0]!.wordCount = 33 // 磁盘快照已变（外部先写片段再动结构的间隙）
+        const refreshing = ws.refresh() // Rf 后发，先落地（快照 33）
+        await vi.advanceTimersByTimeAsync(0)
+        await refreshing
+        expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(33) // 新树已落地
+
+        settleWords(0, [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 20 }]) // R1 这时才回
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(33) // 读的是刷新之前的盘：不落地
+        expect(ws.ws?.totalWords).toBe(33)
+        expect(invokeCount('refresh_workspace')).toBe(1)
+    })
+
+    it('方向 2：快照落地不盖掉更晚读盘的字数——落地后对受影响片段补一次同步', async() => {
+        const ws = await open([{ id: 'sc_01', wordCount: 10 }])
+
+        refreshHang = true
+        const refreshing = ws.refresh() // Rf 先发（快照 10），挂起
+        await vi.advanceTimersByTimeAsync(0)
+
+        disk.words = [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 44 }]
+        await notify(['fragments/f_0001.md']) // R1（读盘较新）在刷新在途期间发起，当场落地
+        expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(44)
+        expect(wordsCalls).toEqual([['f_0001']])
+
+        releaseRefresh(0) // Rf 这时才落地：快照把该幕盖回 10
+        await refreshing
+        await vi.advanceTimersByTimeAsync(0) // 结算：对 f_0001 补一次定向同步
+
+        expect(wordsCalls).toEqual([['f_0001'], ['f_0001']]) // 补拉恰好一次（用刷新后的盘面）
+        expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(44) // 最终是新值
+        expect(ws.ws?.totalWords).toBe(44)
+    })
+
+    it('刷新失败：基准不抬，在途的字数回执照常落地', async() => {
+        const ws = await open([{ id: 'sc_01', wordCount: 10 }])
+
+        disk.wordsHang = true
+        await notify(['fragments/f_0001.md']) // R1 挂起
+
+        bridge.invoke.mockImplementationOnce(() => Promise.reject(new Error('刷新工作区失败')))
+        const refreshing = ws.refresh()
+        await vi.advanceTimersByTimeAsync(0) // 刷新失败：只清补拉集合
+        await refreshing
+
+        settleWords(0, [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 20 }]) // R1 这时才回
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(20) // 旧树仍在，回执照常落地
+        expect(ws.ws?.totalWords).toBe(20)
     })
 })
 

@@ -222,8 +222,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         entityLandedSeq = 0
         entityWrites.clear()
 
-        // 字数同步的按场景落地序号同理：旧会话的序号不得压制新会话的回执落地
+        // 字数同步的按场景落地序号、刷新基准与补拉集合同理：旧会话的序号不得
+        // 压制新会话的回执落地，旧刷新的在途标记不得拦截新会话的同步记账
         sceneWordsLanded.clear()
+        refreshWordsFloor = 0
+        refreshPendingWords.clear()
+        refreshWordsActive = false
     }
 
     async function openRoot(dir: string): Promise<boolean> {
@@ -313,23 +317,60 @@ export const useWorkspaceStore = defineStore('workspace', () => {
      *  一律作废不落地；失败回执在请求已作废时静默（旧项目 / 旧会话的错误与
      *  当前作者无关），仍然有效的失败照旧提示。落地时按发起时的实体写入
      *  落地序号补丁快照（见 patchEntityWrites）：发起之后才落地的实体保存
-     *  可能没进快照，照单全收会把已保存的实体改回旧值 */
+     *  可能没进快照，照单全收会把已保存的实体改回旧值。与定向字数同步的
+     *  互相覆盖防护见「字数同步」一段：发起时记字数请求序号并标记在途，
+     *  成功落地时抬基准、补拉在途期间改过的片段 */
     async function refresh(): Promise<void> {
         if (!root.value) return
         const rootAtCall = root.value
         const sessionAtCall = session
         const request = ++refreshSeq
         const landedAtCall = entityLandedSeq
+
+        // 字数同步与整树刷新的互相覆盖防护（状态与说明在「字数同步」一段）
+        const wordsAtCall = sceneWordsSeq
+        refreshWordsActive = true
         try {
             const fresh = await api.refreshWorkspace(rootAtCall)
 
-            // 旧项目 / 旧会话 / 已有更新请求的响应丢弃（runCompile 同款守卫）
-            if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) return
+            // 旧项目 / 旧会话 / 已有更新请求的响应丢弃（runCompile 同款守卫）。
+            // 被作废时若有更新的刷新接棒，字数防护的补拉集合与在途标记归它
+            // 所有、不动；否则结束标记并清集合（旧树仍在，在途字数回执照常落地）
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) {
+                if (request === refreshSeq) {
+                    refreshWordsActive = false
+                    refreshPendingWords.clear()
+                }
+
+                return
+            }
             ws.value = patchEntityWrites(fresh, landedAtCall)
+
+            // 快照成功落地：字数落地基准抬到发起时的序号——发起更早的字数回执
+            // 读的是刷新之前的盘，不得写进刚落地的新树（方向 1）；刷新在途期间
+            // 发起过字数同步的片段补一次定向同步，用刷新之后的磁盘值覆盖快照
+            // 里可能的旧字数（方向 2）。先结束在途标记再补拉：补拉本身不必再
+            // 被记入集合
+            refreshWordsFloor = Math.max(refreshWordsFloor, wordsAtCall)
+            const pendingWords = [...refreshPendingWords]
+            refreshPendingWords.clear()
+            refreshWordsActive = false
+            if (pendingWords.length > 0) void syncSceneWords(pendingWords)
         }
         catch(err) {
-            if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) return
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) {
+                if (request === refreshSeq) {
+                    refreshWordsActive = false
+                    refreshPendingWords.clear()
+                }
+
+                return
+            }
             ElMessage.error((err as Error).message)
+
+            // 刷新失败：旧树仍在，基准不抬、在途字数回执照常落地；只清补拉集合
+            refreshWordsActive = false
+            refreshPendingWords.clear()
         }
     }
 
@@ -1515,10 +1556,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // 每场景记最后一次已落地的请求序号，序号更小的同场景条目不再写入（同场
     // 景旧不盖新），不同场景互不影响。Map 按场景 ID 有界，会话切换时由
     // nextSession 清空
+    //
+    // 与整树刷新的互相覆盖：两份回执都是绝对值，但发起 / 落地先后不受控——
+    // 方向 1：字数请求先发（读盘较早、回执慢），刷新后发先落地，字数回执再
+    // 到会把新树里那一幕改回旧值 → refresh 落地时把基准抬到发起时的字数序号，
+    // 基准之前的回执整体不落地；方向 2：刷新先发（快照较早、回执慢），字数
+    // 同步先落地，快照落地时整树替换会把新字数盖回旧值 → 刷新在途期间发起
+    // 的字数同步把片段 ID 记入集合，刷新成功落地后对这些 ID 补一次定向同步
+    // （用刷新之后的盘面覆盖快照）。刷新失败 / 被作废两份都作废：基准不抬、
+    // 集合只清，在途字数回执照常落地。三样状态都随会话切换清空
     let sceneWordsSeq = 0
 
     /** 每场景最后一次已落地的字数请求序号：序号更小的同场景回执不再写入 */
     const sceneWordsLanded = new Map<string, number>()
+
+    /** 整树刷新的落地基准：发起序号不大于它的字数回执读的是刷新之前的盘，
+     *  整体不落地（refresh 成功落地时抬到发起时的 sceneWordsSeq） */
+    let refreshWordsFloor = 0
+
+    /** 整树刷新在途期间发起过字数同步的片段 ID：刷新成功落地后补一次定向
+     *  同步（失败 / 被作废只清空，旧树仍在） */
+    const refreshPendingWords = new Set<string>()
+
+    /** 是否有整树刷新在途（发起后、结算前）：字数同步据此把 ID 记入补拉集合 */
+    let refreshWordsActive = false
 
     /** 定向字数同步：对一批片段问后端受影响场景的最新字数并落进章节树。
      *  请求用发起时的 root 发出，回执按「发起时的项目 + 会话」裁决 */
@@ -1527,6 +1588,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         const ids = [...new Set(fragmentIds)] // AI 暂存合成的批次可能带重复路径
         const rootAtCall = root.value
         const sessionAtCall = session
+
+        // 整树刷新在途：这次同步读的盘与即将落地的新树先后不定，等刷新成功
+        // 落地后对这些片段补一次（方向 2，见上方「互相覆盖」说明）
+        if (refreshWordsActive) {
+            for (const id of ids) refreshPendingWords.add(id)
+        }
+
         const request = ++sceneWordsSeq
         try {
             const report = await api.sceneWordsForFragments(rootAtCall, ids)
@@ -1545,15 +1613,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
-    /** 把字数回执落进章节树（syncSceneWords 专调）。先按场景裁决：序号小于
-     *  该场景已落地序号的条目是旧回执，跳过（同场景旧不盖新，不同场景互不
-     *  影响）。回执场景在树里找不到说明结构已变、整树还没刷新（增量落地会
-     *  把字数写进旧形状），整树刷新兜底。落地后用与后端 build_workspace 相
-     *  同的公式重算全书字数（全部场景 wordCount 之和，只做内存求和）。回执
-     *  来自磁盘：树与全书永远只反映磁盘，草稿不计入 */
+    /** 把字数回执落进章节树（syncSceneWords 专调）。先按整树刷新基准裁决：
+     *  发起序号不大于基准的回执读的是刷新之前的盘，写进刚落地的新树会把那
+     *  一幕改回旧值，整体不落地（方向 1；后续批次序号必然更大，不受影响）。
+     *  再按场景裁决：序号小于该场景已落地序号的条目是旧回执，跳过（同场景
+     *  旧不盖新，不同场景互不影响）。回执场景在树里找不到说明结构已变、整
+     *  树还没刷新（增量落地会把字数写进旧形状），整树刷新兜底。落地后用与
+     *  后端 build_workspace 相同的公式重算全书字数（全部场景 wordCount 之
+     *  和，只做内存求和）。回执来自磁盘：树与全书永远只反映磁盘，草稿不计入 */
     function applySceneWords(report: SceneWordsReportDto, request: number): void {
         const tree = ws.value
         if (!tree) return
+        if (request <= refreshWordsFloor) return
         const entries = (report?.scenes ?? []) // 回执缺失按「无变化」处理，不动树
             .filter(e => request >= (sceneWordsLanded.get(e.sceneId) ?? 0))
         if (entries.length === 0) return
