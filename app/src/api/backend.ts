@@ -974,6 +974,114 @@ export interface KnowledgeMatrixDto {
     cells: MatrixCellDto[][]
 }
 
+// ── 伏笔追踪看板（thread_board_overview 一次返回） ──────────
+// 判断全部在 Rust 核心层（studio-lib::thread_activity），与 Agent 备稿的「伏笔沉寂预警」
+// 共用同一份分析：前端只负责筛选与展示，不自行推导状态、不自行算沉寂。
+
+/** 参照位置（写作前沿）是怎么定的 */
+export type BoardReferenceSource = 'chapter' | 'none' | 'scene'
+
+export interface BoardReferenceDto {
+
+    /** scene = 当前场景所在章；chapter = 指定的章；none = 没有参照（沉寂无从谈起） */
+    source:    BoardReferenceSource | string
+    sceneId:   string | null
+    chapterId: string | null
+
+    /** 阅读序章号（下标 + 1）；没有参照时为 null */
+    chapterNo:     number | null
+    totalChapters: number
+}
+
+/** 触点种类：叙事锚点（planted / revealed / resolved）或一次认知变化（knowledge） */
+export type ThreadAnchorKind = 'knowledge' | 'planted' | 'resolved' | 'revealed'
+
+export interface ThreadAnchorDto {
+    kind: ThreadAnchorKind | string
+
+    /** threads.toml 里的原文场景 ID；在结构里找不到时 located = false（失效引用，可见不可跳） */
+    scene:         string
+    observerKind:  string | null
+    observerId:    string | null
+    observerLabel: string | null
+
+    /** 认知状态（known / suspected / unknown）；叙事锚点为 null */
+    state:     string | null
+    located:   boolean
+    chapterId: string | null
+
+    /** 阅读序章号 / 章内场景号；定位不到时为 null */
+    chapterNo:  number | null
+    sceneNo:    number | null
+    sceneTitle: string | null
+
+    /** 在参照章之后（预告、倒填的触点）：不算沉寂 */
+    future: boolean
+}
+
+/** 最近一动：落在同一个场景上的全部来源 */
+export interface ThreadTouchDto {
+    sceneId:    string
+    sceneTitle: string | null
+    sceneNo:    number
+    chapterId:  string
+    chapterNo:  number
+    sources:    ThreadAnchorDto[]
+}
+
+export type ThreadActivityStatus = 'abandoned' | 'planned' | 'planted' | 'resolved' | 'revealed'
+
+export interface ThreadActivityDto {
+
+    /** 稳定线索 ID（threads.toml 的 id） */
+    id:          string
+    title:       string
+    description: string | null
+
+    /** 原样：main | minor */
+    priority: string
+    isMain:   boolean
+
+    /** 与 Agent 的 get_threads 同一推导：弃用 > 已回收 > 已揭示 > 已埋设 > 构想 */
+    status: ThreadActivityStatus | string
+    scope:  string | null
+
+    /** 计划埋设卷——只是计划，不是回收期限，不参与沉寂判断 */
+    dueVolume: number | null
+
+    /** 全部触点（含失效引用），已定位的按阅读序在前 */
+    anchors: ThreadAnchorDto[]
+
+    /** 全部触点都定位不到时为 null */
+    latest: ThreadTouchDto | null
+
+    /** 参照章 − 最近动静所在章（饱和到 0，不出现负数）；没有参照或没有可定位触点时为 null */
+    dormantChapters: number | null
+
+    /** 主线 10、支线 20 */
+    threshold: number
+
+    /** 已埋设 / 已揭示且未回收，且 dormantChapters ≥ threshold */
+    dormant: boolean
+
+    /** 同标题的线索不止一条（看板显示 ID 区分） */
+    duplicateTitle: boolean
+}
+
+export interface ThreadBoardOverviewDto {
+    reference: BoardReferenceDto
+
+    /** 阅读序章节（与时间线索引同一份），供选章与章号 */
+    chapters: TimelineChapterDto[]
+
+    /** 待关注的排前面：沉寂者（沉寂章数降序、同数主线优先）→ 未沉寂的已埋设 / 已揭示 → 构想 → 已回收 → 弃用 */
+    threads:    ThreadActivityDto[]
+    thresholds: { main: number, minor: number }
+
+    /** 不阻断的数据问题（片段读不出等） */
+    warnings: string[]
+}
+
 export interface DayCountDto {
     manual: number
     ai:     number
@@ -1444,6 +1552,12 @@ export const api = {
     /** 线索认知矩阵：行=观察者、列=线索、格=最新认知 */
     threadKnowledgeMatrix(root: string) {
         return call<KnowledgeMatrixDto>('thread_knowledge_matrix', { root })
+    },
+
+    /** 伏笔追踪看板（只读）：全书线索的活动与沉寂分析。参照位置由调用方明确给出——
+     *  referenceScene（当前场景所在章）优先，其次 referenceChapter；都为 null = 没有参照 */
+    threadBoardOverview(root: string, referenceScene: string | null, referenceChapter: string | null) {
+        return call<ThreadBoardOverviewDto>('thread_board_overview', { root, referenceScene, referenceChapter })
     },
     statsSummary(root: string) {
         return call<WordStatsSummaryDto>('stats_summary', { root })
