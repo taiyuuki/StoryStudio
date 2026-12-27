@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
     type HeatmapColumn,
     type HeatmapRow,
@@ -308,7 +308,12 @@ watch([rowCount, colCount, viewport], () => {
     )
 })
 
-// ── 视口尺寸：挂载后量一次，之后跟着 ResizeObserver ───────────
+// ── 视口尺寸：跟着「此刻真实的滚动元素」走 ────────────────────
+// 滚动容器与空态互斥渲染：查找无结果的行内空态、整块空态都会把 .hm-scroller 整段
+// 换掉。只在挂载时监听一次的话，元素一被替换，observer 就盯着已卸载的旧元素，
+// 拉宽 / 拉窄再也量不到，窗口停在旧视口上、可见区留白。所以监听跟着模板 ref 走：
+// ref 一指向新元素就解绑旧的、立即重新量测、监听新的；元素变空（空态期间）只解绑，
+// 卸载时统一释放。元素从无到有（含初始挂载）也走这条路，不再单独挂在 onMounted。
 let resizeObserver: ResizeObserver | null = null
 
 function measure(): void {
@@ -319,13 +324,24 @@ function measure(): void {
     if (width !== viewport.value.width || height !== viewport.value.height) viewport.value = { width, height }
 }
 
-onMounted(() => {
-    measure()
-    if (typeof ResizeObserver !== 'undefined' && scrollerEl.value) {
-        resizeObserver = new ResizeObserver(() => measure())
-        resizeObserver.observe(scrollerEl.value)
+watch(scrollerEl, (el, prev) => {
+    if (prev) resizeObserver?.unobserve(prev)
+    if (!el) return
+    if (typeof ResizeObserver !== 'undefined') {
+        resizeObserver ??= new ResizeObserver(() => measure())
+        resizeObserver.observe(el)
     }
-})
+    measure()
+
+    // 新元素从 0 开始滚，记着的位置未必还在原地：先夹进当前范围再还原上去
+    // （applyScroll 以元素的真实位置为准回写），「组件状态里的位置」与「真实元素的
+    // 位置」才一致，窗口不会算到视野外。查找把行清成 0 时状态已被夹成 0，这里自然
+    // 回到顶部；整块空态往返则停在刚才看的地方。
+    applyScroll(
+        clampOffset(scrollTop.value, maxScrollOffset(rowCount.value * HEATMAP_ROW_H, HEATMAP_HEADER_H, viewport.value.height)),
+        clampOffset(scrollLeft.value, maxScrollOffset(colCount.value * HEATMAP_COL_W, HEATMAP_LABEL_W, viewport.value.width)),
+    )
+}, { flush: 'post' })
 
 onBeforeUnmount(() => {
     resizeObserver?.disconnect()
