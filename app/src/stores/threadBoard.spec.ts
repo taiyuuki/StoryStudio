@@ -800,7 +800,7 @@ describe('跳回正文', () => {
         settle(0, ov('v1'))
         await vi.advanceTimersByTimeAsync(0)
 
-        let release!: (value: unknown) => void
+        let release!: () => void
         bridge.invoke.mockImplementation((cmd: string, args: { sceneId?: string } = {}) => {
             if (cmd === 'get_scene' && args.sceneId === 'sc_09_2') {
                 return new Promise(resolve => { release = () => resolve(sceneDetail('sc_09_2', 'ch_09')) })
@@ -829,7 +829,7 @@ describe('跳回正文', () => {
         settle(0, ov('v1'))
         await vi.advanceTimersByTimeAsync(0)
 
-        let release!: (value: unknown) => void
+        let release!: () => void
         bridge.invoke.mockImplementation((cmd: string, args: { sceneId?: string } = {}) => {
             if (cmd === 'get_scene' && args.sceneId === 'sc_09_2') {
                 return new Promise(resolve => { release = () => resolve(sceneDetail('sc_09_2', 'ch_09')) })
@@ -852,6 +852,51 @@ describe('跳回正文', () => {
         await vi.advanceTimersByTimeAsync(50)
         expect(ui.boardOpen).toBe(true) // 不得关掉重新打开的看板
         expect(ws.scene?.id).toBe('sc_09_2') // 场景切换本身照常落地
+    })
+
+    it('会话纪元变了（root 被直接改、不经 openRoot）：迟到的跳转成功不关看板', async() => {
+        const { ws, b, ui } = await boot({ id: 'sc_12_1', chapterId: 'ch_12' })
+        ui.boardOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        settle(0, ov('v1'))
+        await vi.advanceTimersByTimeAsync(0)
+
+        let release!: () => void
+        bridge.invoke.mockImplementation((cmd: string, args: { sceneId?: string } = {}) => {
+            if (cmd === 'get_scene' && args.sceneId === 'sc_09_2') {
+                return new Promise(resolve => { release = () => resolve(sceneDetail('sc_09_2', 'ch_09')) })
+            }
+            if (cmd === 'get_scene') return Promise.resolve(sceneDetail(args.sceneId!, 'ch_09'))
+            if (cmd === 'thread_board_overview') return new Promise((resolve, reject) => { pending.push({ resolve, reject }) })
+
+            return Promise.reject(new Error(`unexpected: ${cmd}`))
+        })
+        const pendingEnter = b.enter('sc_09_2') // 跳转挂在读取上
+        await vi.advanceTimersByTimeAsync(0)
+        ws.root = '/book2' // 直接换书（测试 / 将来的新入口）：会话纪元 +1，navigation 不变
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ui.boardOpen).toBe(true)
+
+        release() // 旧会话发起的跳转这时才成功落地
+        await pendingEnter
+        await vi.advanceTimersByTimeAsync(50)
+        expect(ui.boardOpen).toBe(true) // 会话已变：不得关掉新会话的看板
+    })
+
+    it('同一拍内打开看板并立即 enter：跳转成功照常关板（打开周期计数是同步的）', async() => {
+        const { ws, b, ui } = await boot({ id: 'sc_12_1', chapterId: 'ch_12' })
+        bridge.invoke.mockImplementation((cmd: string, args: { sceneId?: string } = {}) => {
+            if (cmd === 'get_scene') return Promise.resolve(sceneDetail(args.sceneId!, 'ch_09'))
+
+            return Promise.reject(new Error(`unexpected: ${cmd}`))
+        })
+
+        // 开板与 enter 同一拍：enter 取周期时 pre watcher 还没跑过，计数必须是同步的
+        ui.boardOpen = true
+        const pendingEnter = b.enter('sc_09_2')
+        await pendingEnter
+        expect(ws.scene?.id).toBe('sc_09_2')
+        expect(ui.boardOpen).toBe(false) // 合法跳转不得因计数迟到而漏关
     })
 
     it('同路径关闭重开（closeProject → openRoot）：旧请求作废，新打开的看板不被关', async() => {

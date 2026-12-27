@@ -242,6 +242,23 @@ it('A1b 关掉时间线又重新打开：迟到的跳转成功不关新打开的
     expect(ui.timelineOpen).toBe(true) // 不得关掉重新打开的视图
 })
 
+it('会话纪元变了（root 被直接改、不经 openRoot）：迟到的跳转成功不关时间线', async() => {
+    const { ws, ui, t } = await boot()
+    await openTimeline(ui)
+
+    const gate = gateScene('/book-a', 'sc_02')
+    const pending = t.enterScene('sc_02') // 跳转挂在读取上
+    await vi.advanceTimersByTimeAsync(0)
+    ws.root = '/book-b' // 直接换书（测试 / 将来的新入口）：会话纪元 +1，navigation 不变
+    await vi.advanceTimersByTimeAsync(0)
+    expect(ui.timelineOpen).toBe(true)
+
+    gate.resolve(sceneDetail('sc_02')) // 旧会话发起的跳转这时才成功落地
+    await pending
+    await vi.advanceTimersByTimeAsync(50)
+    expect(ui.timelineOpen).toBe(true) // 会话已变：不得关掉新会话的时间线
+})
+
 it('同路径关闭重开（closeProject → openRoot）：旧请求作废，新会话的时间线不被关', async() => {
     const { ws, ui, t } = await boot('/book-a')
     await openTimeline(ui)
