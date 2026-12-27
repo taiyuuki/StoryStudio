@@ -10,7 +10,9 @@
 //   （标过期、开着就重拉，撞上解析失败则旧数据 + 横幅 + 重试；修好即恢复）；
 // - 观察者（人物 / 组织）改名 / 删档：看板回执里的显示名由后端按实体档案解析，
 //   档案变化必须触发重拉；
-// - 与线索无关的文件变化（成功的 refresh、内容不变）不重拉看板。
+// - 与线索无关的文件变化（成功的 refresh、内容不变）不重拉看板；
+// - 实体改动（外部文件事件与应用内的创建 / 保存 / 删除）会同时给 indexVersion
+//   与实体指纹两个信号，两个信号必须被防抖合并成一次重拉（时间线同理）。
 import { nextTick } from 'vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -38,7 +40,9 @@ vi.mock('element-plus', () => ({
 }))
 vi.mock('./book', () => ({ useBookStore: () => ({ running: false }) }))
 
+import { ElMessageBox } from 'element-plus'
 import { useThreadBoardStore } from './threadBoard'
+import { useTimelineStore } from './timeline'
 import { useUiStore } from './ui'
 import { useWorkspaceStore } from './workspace'
 
@@ -133,13 +137,16 @@ function boardOverview(tag: string, observerId = 'lin') {
     }
 }
 
-function baseInvoke(cmd: string, args: { root?: string, sceneId?: string } = {}) {
+function baseInvoke(cmd: string, args: { root?: string, sceneId?: string, kind?: string, name?: string, entity?: { id: string, kind: string, displayName: string } } = {}) {
     if (cmd === 'open_project' || cmd === 'refresh_workspace') {
         if (disk.refreshFails) return Promise.reject(new Error('解析 threads.toml 失败'))
 
         return Promise.resolve(workspaceDto(args.root ?? '/book'))
     }
     if (cmd === 'get_scene') return Promise.resolve(sceneDetail(args.sceneId ?? 'sc_01'))
+    if (cmd === 'create_entity') return Promise.resolve({ id: 'xin', kind: args.kind, displayName: args.name })
+    if (cmd === 'save_entity') return Promise.resolve(args.entity)
+    if (cmd === 'delete_entity') return Promise.resolve(undefined)
     if (cmd === 'compile_project') return Promise.resolve({ ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: {} })
     if (cmd === 'thread_board_overview') return Promise.resolve(boardOverview(`req-${requestsDone()}`))
     if (cmd === 'timeline_overview') {
@@ -191,6 +198,7 @@ async function boot() {
 }
 
 const requestsDone = () => bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'thread_board_overview').length
+const timelineCalls = () => bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'timeline_overview').length
 const settle = (i: number, value: unknown) => pending[i]!.resolve(value)
 const fail = (i: number, err: unknown) => pending[i]!.reject(err)
 
@@ -405,6 +413,63 @@ describe('观察者显示名', () => {
         settle(0, boardOverview('v1', 'ghost'))
         await vi.advanceTimersByTimeAsync(0)
         expect(labelOf(b)).toBe('ghost')
+        expect(b.stale).toBe(false)
+    })
+})
+
+// ── 实体改动：时间线与看板的信号合并 ────────────────────────────────
+
+describe('实体改动：时间线与看板', () => {
+    it('外部实体改名事件：时间线与看板各恰好多重拉一次，看板显示新名字', async() => {
+        const { ws, b, ui } = await bootLoaded()
+        useTimelineStore()
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(50)
+        expect(timelineCalls()).toBe(1)
+
+        disk.entities = [{ id: 'lin', kind: 'character', displayName: '林秀儿' }]
+        await notify(['entities/characters/lin.toml'])
+        expect(ws.ws?.entities[0]?.displayName).toBe('林秀儿')
+        expect(timelineCalls()).toBe(2) // 时间线恰多重拉一次
+        expect(requestsDone()).toBe(2) // 看板同拍拿到 indexVersion 与实体指纹两个信号：合并成一次重拉
+
+        settle(1, boardOverview('v2'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(labelOf(b)).toBe('林秀儿')
+        expect(b.stale).toBe(false)
+    })
+
+    it('应用内 saveEntity 改显示名：看板恰重拉一次，显示新名字', async() => {
+        const { ws, b } = await bootLoaded()
+
+        await ws.saveEntity({ ...ws.ws!.entities[0]!, displayName: '林秀儿' })
+        await vi.advanceTimersByTimeAsync(200)
+        expect(requestsDone()).toBe(2) // 自身落盘计代 + 指纹变化：同一个防抖窗口里合并成一次
+
+        settle(1, boardOverview('v2'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(labelOf(b)).toBe('林秀儿')
+        expect(b.stale).toBe(false)
+    })
+
+    it('应用内 createEntity / deleteEntity：看板各重拉一次；删档后显示名回退 ID', async() => {
+        const { ws, b } = await bootLoaded()
+
+        await ws.createEntity('character', '新角色')
+        await vi.advanceTimersByTimeAsync(200)
+        expect(requestsDone()).toBe(2)
+        settle(1, boardOverview('v2'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(b.stale).toBe(false)
+
+        disk.entities = [] // 档案已删：后端按 ID 回退
+        vi.mocked(ElMessageBox.confirm).mockResolvedValueOnce('confirm')
+        await ws.deleteEntity('lin')
+        await vi.advanceTimersByTimeAsync(200)
+        expect(requestsDone()).toBe(3)
+        settle(2, boardOverview('v3'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(labelOf(b)).toBe('lin')
         expect(b.stale).toBe(false)
     })
 })
