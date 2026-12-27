@@ -513,6 +513,27 @@ const eras = computed(() => timeline.overview?.eras ?? [])
       @locate="locateScene"
     />
 
+    <!-- 刷新失败但旧数据还在：内联横幅说明这是修改前的内容，给原因与重试。
+         不遮挡旧内容（三个视图的主体照常铺开），也不夺焦——role="status" 礼貌
+         播报（用户可继续阅读旧数据；整屏打断留给「从没加载成功」的错误态）。
+         点重试后 error 清空、横幅退场，「正在更新…」接管；再失败横幅带着
+         新原因回来。横幅只在 error 与旧数据并存时出现：索引变化但刷新成功
+         的全程不出现 -->
+    <div
+      v-if="timeline.overview && timeline.error"
+      class="tl-stale-banner"
+      role="status"
+    >
+      <i class="fa-solid fa-triangle-exclamation" />
+      <p>索引刷新失败，下面还是修改前的内容：{{ timeline.error }}</p>
+      <button
+        class="ink-btn ink-btn--sm"
+        @click="timeline.load()"
+      >
+        重试
+      </button>
+    </div>
+
     <!-- 索引警告：后端给出的「不阻断的数据问题」，逐条如实转述；没有警告时整块不占位 -->
     <div
       v-if="warnings.length > 0"
@@ -1012,6 +1033,35 @@ const eras = computed(() => timeline.overview?.eras ?? [])
 
   i {
     font-size: 11px;
+  }
+}
+
+// ── 刷新失败的过期横幅（沿用提示条的语言，换 danger 色：这是失败不是提醒） ──
+// 不遮挡旧内容、不夺焦：主体照常铺开，用户可以一边读旧数据一边决定重不重试
+.tl-stale-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 16px;
+  font-size: 11.5px;
+  color: var(--state-danger);
+  background: color-mix(in srgb, var(--state-danger) 8%, transparent);
+  border-bottom: 1px solid var(--divider);
+
+  i {
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  p {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  button {
+    flex-shrink: 0;
   }
 }
 

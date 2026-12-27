@@ -1101,6 +1101,91 @@ it('首次加载中与无数据（项目没打开）各有明确空态，不留�
 })
 
 // ══════════════════════════════════════════════════════════════
+// 刷新失败后的过期横幅（有旧数据时：内联提示 + 重试，不遮挡旧内容）
+// ══════════════════════════════════════════════════════════════
+
+/** 已加载成功，随后让下一次 timeline_overview 失败并触发一次索引刷新 */
+async function mountThenFailRefresh(): Promise<Mounted> {
+    const m = await mount()
+    pinia = m.pinia
+    bridge.invoke.mockImplementation(async(cmd: string, args: { root?: string; sceneId?: string } = {}) => {
+        if (cmd === 'timeline_overview') throw new Error('索引读不出来')
+
+        return baseInvoke(cmd, args)
+    })
+    m.store.indexVersion++
+    await vi.advanceTimersByTimeAsync(600) // 防抖重拉 → 失败
+
+    return m
+}
+
+it('刷新失败有旧数据：内容上方出现过期横幅（原因 + 重试），旧卡片保留、不进错误态', async() => {
+    const m = await mountThenFailRefresh()
+    const banner = q(m.root, '.tl-stale-banner')[0]
+    expect(banner, '应有内联过期横幅').toBeDefined()
+    expect(banner!.props.role).toBe('status') // 礼貌播报：不夺焦、不打断阅读
+    expect(banner!.content).toContain('修改前')
+    expect(banner!.content).toContain('索引读不出来')
+    expect(byText(banner!, 'button', '重试')).toBeDefined()
+
+    expect(cards(m.root).length).toBeGreaterThan(0) // 旧内容原样保留
+    expect(stateEl(m.root)).toBeUndefined() // 五种主体状态不被破坏（不冒充整屏错误）
+    expect(m.timeline.stale).toBe(true)
+})
+
+it('点重试：横幅退场换成「正在更新…」，成功后提示消失、内容换新', async() => {
+    const m = await mountThenFailRefresh()
+    let release!: (v: unknown) => void
+    bridge.invoke.mockImplementation(async(cmd: string, args: { root?: string; sceneId?: string } = {}) => {
+        if (cmd === 'timeline_overview') return new Promise(resolve => { release = resolve })
+
+        return baseInvoke(cmd, args)
+    })
+    disk = book({ bookTitle: '重试后的新书' })
+    const retry = byText(q(m.root, '.tl-stale-banner')[0]!, 'button', '重试')
+    expect(retry).toBeDefined()
+    await fire(retry!)
+
+    expect(q(m.root, '.tl-stale-banner')).toHaveLength(0) // 重试期间横幅退场
+    expect(m.root.content).toContain('正在更新…') // 现有「正在更新…」元素接管
+    expect(cards(m.root).length).toBeGreaterThan(0) // 旧内容仍在
+
+    release(book({ bookTitle: '重试后的新书' }))
+    await vi.advanceTimersByTimeAsync(0)
+    await settle()
+    expect(m.root.content).not.toContain('正在更新…')
+    expect(q(m.root, '.tl-stale-banner')).toHaveLength(0)
+    expect(m.timeline.overview?.bookTitle).toBe('重试后的新书')
+    expect(m.timeline.stale).toBe(false)
+})
+
+it('重试再失败：横幅带着原因再次出现，内容仍是旧数据', async() => {
+    const m = await mountThenFailRefresh()
+    const retry = byText(q(m.root, '.tl-stale-banner')[0]!, 'button', '重试')
+    expect(retry).toBeDefined()
+    await fire(retry!)
+    await vi.advanceTimersByTimeAsync(0)
+
+    const banner = q(m.root, '.tl-stale-banner')[0]
+    expect(banner, '重试失败后横幅应回来').toBeDefined()
+    expect(banner!.content).toContain('索引读不出来')
+    expect(m.timeline.overview?.bookTitle).toBe('雨夜行') // 还是旧的
+    expect(m.timeline.loading).toBe(false)
+    expect(cards(m.root).length).toBeGreaterThan(0)
+})
+
+it('索引变化但刷新成功：全程不出现过期横幅', async() => {
+    const m = await mount()
+    pinia = m.pinia
+    disk = book({ bookTitle: '外部修改后' })
+    m.store.indexVersion++
+    await vi.advanceTimersByTimeAsync(600) // 防抖重拉完成
+    expect(q(m.root, '.tl-stale-banner')).toHaveLength(0)
+    expect(m.timeline.overview?.bookTitle).toBe('外部修改后')
+    expect(m.root.content).not.toContain('过期')
+})
+
+// ══════════════════════════════════════════════════════════════
 // 跳转：新视图的 enter 一律接到 timeline.enterScene
 // ══════════════════════════════════════════════════════════════
 
@@ -1233,4 +1318,23 @@ it('外部更新：indexVersion 变化 → 重拉后可见集合与章节范围�
     await settle()
     expect(stateEl(m.root)?.content).toContain('没有符合条件的场景')
     expect(rangeText(m.root)).toBe('范围 · 第2章 夜行')
+})
+
+it('外部删除已筛选的章：章筛选清空、范围文案换成剩余章节口径（章号用新阅读序）', async() => {
+    const m = await mount()
+    pinia = m.pinia
+    m.timeline.chapter = 'ch_02'
+    await settle()
+    expect(rangeText(m.root)).toBe('范围 · 第2章 夜行')
+
+    // 第二章整章被删（不是被删空）：索引只剩两章，章号按新阅读序重排
+    disk = book({
+        chapters: CHAPTERS.filter(c => c.id !== 'ch_02'),
+        scenes:   SCENES.filter(s => s.chapterId !== 'ch_02').map((s, i) => ({ ...s, readingIndex: i })),
+    })
+    await notify(['fragments/s2_0001.md'])
+    expect(m.timeline.chapter).toBeNull()
+    expect(rangeText(m.root)).toBe('范围 · 全部章节 · 2 章')
+    expect(m.root.content).not.toContain('没有符合条件的场景')
+    expect(m.timeline.visibleIndices).toHaveLength(13)
 })
