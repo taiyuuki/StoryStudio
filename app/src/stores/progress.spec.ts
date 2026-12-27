@@ -601,9 +601,9 @@ describe('继续写作与行标注', () => {
         expect(p.currentSceneId).toBe('sc_01')
         expect(p.draftWords).toBeNull() // 还没有草稿
 
-        ws.editFragment('f', '草稿正文还没保存') // 未保存片段（防抖在途）
-        expect(p.draftWords).not.toBeNull()
-        expect(p.draftWords).toBe(ws.sceneWordCount) // 实时口径（含草稿）
+        ws.editFragment('f', '草稿正文还没保存') // 8 字草稿（已保存的是 7 字）
+        expect(p.draftWords).toBe(8) // 草稿本身的实时字数（透传 workspace.draftWords）
+        expect(p.draftWords).not.toBe(ws.sceneWordCount) // sceneWordCount 还是已保存口径
 
         ws.scene = sceneDetail('sc_02', 'ch_01', 'f2') // 从左侧目录树切了场景
         expect(p.currentSceneId).toBe('sc_02')

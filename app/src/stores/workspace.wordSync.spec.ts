@@ -57,6 +57,14 @@ interface SceneSeed {
 
     /** get_scene / 字数回执的磁盘口径（默认与快照一致：外部改完磁盘再发事件） */
     diskWordCount?: number
+
+    /** 多片段场景用：磁盘片段表（覆盖默认的单片段构造，全部按已保存处理） */
+    fragments?: { id: string, wordCount: number }[]
+}
+
+/** 种子场景的磁盘片段表：显式 fragments 优先，否则按单片段构造 */
+function fragmentsOf(s: SceneSeed) {
+    return s.fragments ?? [{ id: s.fragmentId ?? 'f_0001', wordCount: s.diskWordCount ?? s.wordCount }]
 }
 
 /** 当前「磁盘上」的内容：get_scene / scene_words_for_fragments / 快照照实返回 */
@@ -110,7 +118,7 @@ function workspaceSnapshot(root: string) {
                 pov:           null,
                 mood:          null,
                 summary:       null,
-                fragmentCount: 1,
+                fragmentCount: fragmentsOf(s).length,
                 wordCount:     s.wordCount,
             })),
         }],
@@ -178,8 +186,13 @@ async function notify(files: string[]) {
  *  （外部改盘的用例自己改 disk.sceneFragments / disk.words） */
 async function open(scenes: SceneSeed[], root = '/book') {
     seeds = scenes
-    disk.sceneFragments = new Map(scenes.map(s => [s.id, [frag(s.fragmentId ?? 'f_0001', s.diskWordCount ?? s.wordCount)]]))
-    disk.words = scenes.map(s => ({ sceneId: s.id, chapterId: 'ch_01', fragmentCount: 1, wordCount: s.diskWordCount ?? s.wordCount }))
+    disk.sceneFragments = new Map(scenes.map(s => [s.id, fragmentsOf(s).map(f => frag(f.id, f.wordCount))]))
+    disk.words = scenes.map(s => ({
+        sceneId:       s.id,
+        chapterId:     'ch_01',
+        fragmentCount: fragmentsOf(s).length,
+        wordCount:     s.diskWordCount ?? fragmentsOf(s).reduce((sum, f) => sum + f.wordCount, 0),
+    }))
     disk.wordsFails = false
     disk.wordsHang = false
     disk.bookTitle = '书'
@@ -420,22 +433,37 @@ describe('自动保存与草稿口径', () => {
         expect(ws.ws?.totalWords).toBe(20)
     })
 
-    it('草稿不计入：树与全书只认磁盘回执；draftWords 有草稿非 null、无草稿为 null', async() => {
+    it('草稿不计入树与全书：draftWords 反映草稿本身的字数；保存成功后归 null', async() => {
         const ws = await open([{ id: 'sc_01', wordCount: 10 }])
 
         expect(ws.draftWords).toBeNull() // 没有草稿
 
-        ws.editFragment('f_0001', '草稿正文尚未落盘') // 未保存片段（防抖在途）
+        ws.editFragment('f_0001', '雨夜渡口灯影摇晃人间灯火阑珊') // 14 字草稿（未保存）
         expect(ws.fragmentSave.f_0001).toBe('dirty')
-        expect(ws.draftWords).not.toBeNull() // 有草稿：看板行内标注实时数
-        expect(ws.draftWords).toBe(ws.sceneWordCount) // 实时口径（含草稿）
+        expect(ws.draftWords).toBe(14) // 草稿本身的实时字数（f.wordCount 还是已保存的 10）
+        expect(ws.sceneWordCount).toBe(10) // 场景实时和仍是已保存口径
         expect(ws.ws?.totalWords).toBe(10) // 树与全书仍只反映磁盘
 
         // 草稿落盘后回执把树推到磁盘口径：草稿标注随之消失
-        disk.words = [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 9 }]
+        disk.words = [{ sceneId: 'sc_01', chapterId: 'ch_01', fragmentCount: 1, wordCount: 14 }]
         await vi.advanceTimersByTimeAsync(800)
         await vi.advanceTimersByTimeAsync(0)
-        expect(ws.ws?.totalWords).toBe(9)
+        expect(ws.ws?.totalWords).toBe(14)
         expect(ws.draftWords).toBeNull()
+    })
+
+    it('多片段场景只有一部分是草稿：draftWords = 草稿字数 + 其余片段已保存字数', async() => {
+        const ws = await open([{
+            id:        'sc_01',
+            wordCount: 15, // 快照口径（10 + 5）
+            fragments: [{ id: 'f_0001', wordCount: 10 }, { id: 'f_0002', wordCount: 5 }],
+        }])
+
+        expect(ws.draftWords).toBeNull() // 都已保存
+
+        ws.editFragment('f_0001', '雨夜渡口灯影摇晃人间灯火阑珊') // 14 字草稿（防抖在途）
+        expect(ws.draftWords).toBe(19) // 14（草稿）+ 5（已保存的 f_0002）
+        expect(ws.ws?.chapters[0]?.scenes[0]?.wordCount).toBe(15) // 树仍是磁盘口径
+        expect(ws.ws?.totalWords).toBe(15)
     })
 })

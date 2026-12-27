@@ -2,7 +2,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { type FragmentDraft, useFragmentSaves } from './fragmentSaves'
+import { type FragmentDraft, countWords, useFragmentSaves } from './fragmentSaves'
 import { useUiStore } from './ui'
 import { useBookStore } from './book'
 import type {
@@ -157,14 +157,29 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         scene.value?.fragments.reduce((sum, f) => sum + (f.wordCount ?? 0), 0) ?? 0)
 
     /** 当前场景的草稿标注（写作进度看板的行内标记用）：有任何未保存片段时给
-     *  实时字数（sceneWordCount 含草稿），null = 没有草稿。树 / 全书是磁盘
-     *  口径（见 applySceneWords），这里故意把「正在写、还没存」的部分单独标出 */
+     *  实时字数——有草稿的片段按草稿正文的 countWords（f.wordCount 只在保存
+     *  回执时更新，草稿期间仍是已保存口径，直接用会虚低），其余片段用已保存
+     *  字数；null = 没有草稿。树 / 全书是磁盘口径（见 applySceneWords），这
+     *  里故意把「正在写、还没存」的部分单独标出。纯 computed：只在草稿变化
+     *  时重算，每次按键只算一个片段的字数，不触发任何请求，也不在进度看板
+     *  的指纹里 */
     const draftWords = computed<number | null>(() => {
         const cur = scene.value
         if (!cur) return null
-        const hasUnsaved = cur.fragments.some(f => (fragmentSave.value[f.id] ?? 'saved') !== 'saved')
+        let total = 0
+        let hasDraft = false
+        for (const f of cur.fragments) {
+            const d = draftFor(f.id)
+            if (d) {
+                hasDraft = true
+                total += countWords(d.local)
+            }
+            else {
+                total += f.wordCount ?? 0
+            }
+        }
 
-        return hasUnsaved ? sceneWordCount.value : null
+        return hasDraft ? total : null
     })
     const errorCount = computed(() => {
         const d = compileResult.value

@@ -368,8 +368,9 @@ export function useFragmentSaves(
  * 字数统计 — 与 Rust 端 story_ir::count_words 同口径：
  * CJK 每字计 1，连续 ASCII 字母数字串计 1，标点与空白不计。
  * 保持两端口径一致，避免保存后界面字数跳变。
+ * 导出供 workspace 的草稿标注复用（草稿正文没有保存回执的 wordCount）。
  */
-function countWords(text: string): number {
+export function countWords(text: string): number {
     let n = 0
     let inAsciiWord = false
     for (const ch of text) {
