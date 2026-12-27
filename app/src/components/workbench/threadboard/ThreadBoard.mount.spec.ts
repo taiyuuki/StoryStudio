@@ -368,3 +368,17 @@ it('沉寂卡带醒目标记；正在编辑的场景对应的触点行标注「�
     expect(descendants(rows.find(n => n.props['data-touch-scene'] === 'sc_09_2')!).some(n => n.content.includes('当前场景'))).toBe(true)
     expect(descendants(rows.find(n => n.props['data-touch-scene'] === 'sc_02_1')!).some(n => n.content.includes('当前场景'))).toBe(false)
 })
+
+it('同名卡的 ID 带可读色标记（is-duplicate），非同名卡不带', async() => {
+    const { root } = await mountBoard(SAMPLE_AT_SCENE_12)
+    const idSpanOf = (threadId: string) =>
+        descendants(cardOf(root, threadId)).find(n => String(n.props.class ?? '').split(/\s+/)
+            .includes('tb-card-id'))!
+
+    // 两张同名「旧信」：ID 是唯一区分手段，必须带可读色标记
+    expect(String(idSpanOf('t_dup_a').props.class).split(/\s+/)).toContain('is-duplicate')
+    expect(String(idSpanOf('t_dup_b').props.class).split(/\s+/)).toContain('is-duplicate')
+
+    // 非同名卡的 ID 只是辅助信息，保持淡色（不带标记）
+    expect(String(idSpanOf('t_yupei').props.class).split(/\s+/)).not.toContain('is-duplicate')
+})
