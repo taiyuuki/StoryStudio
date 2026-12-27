@@ -186,22 +186,67 @@ it('统计不完整：横幅常驻；提示默认逐条列出、可折叠；重�
 it('dangling 行按无正文处理：点击只展开计划、不发 enter，并说明原因', async() => {
     const { root, emitted } = await mountBoard(warningsOverview())
 
-    // ch_99 在未分卷组，默认收起，先展开
+    // ch_99 的失效计划行在未分卷组，默认收起，先展开
     handler(volumeHeadsOf(root).find(n => n.props['data-volume-key'] === 'loose')!, 'onClick')()
     await settle()
-    const row = rowOf(root, 'ch_99')
 
+    // 行键：无正文用计划序号（plan-9），不再用章节 ID
+    const row = rowOf(root, 'plan-9')
     expect(row.props['data-has-body']).toBe('false')
-    expect(row.props['data-action']).toBe('row-plan')
+    const titleBtn = descendants(row).find(n => n.props['data-action'] === 'row-plan')!
+    expect(titleBtn.props['data-action']).toBe('row-plan')
     expect(row.content).toContain('计划指向的章节不在阅读结构里')
 
-    handler(row, 'onClick')()
+    handler(titleBtn, 'onClick')({ stopPropagation: () => {} })
     await settle()
     expect(emitted.enter).toEqual([])
 
     // ch_99 的计划没有 goal / beats 等内容，但展开态本身要成立
     const toggle = descendants(row).find(n => n.props['data-action'] === 'toggle-plan')!
     expect(toggle.props['aria-expanded']).toBe(true)
+})
+
+it('两条失效计划指向同一个不存在的章节：行键各自独立、展开互不串', async() => {
+    const cloned = JSON.parse(JSON.stringify(warningsOverview())) as ProgressOverviewDto
+    cloned.chapters.push({
+        chapterId:          'ch_99',
+        title:              '第九章 夜航 · 备选计划',
+        readingIndex:       null,
+        volumeOrder:        0,
+        wordCount:          0,
+        fragmentCount:      0,
+        scenes:             [],
+        plan:               { index: 12, title: '第九章 夜航 · 备选计划', status: 'planned', summary: null, goal: '备选：把夜航改走运河', beats: [], hook: null, notes: null },
+        duplicatePlanCount: 0,
+    })
+    const { root, emitted } = await mountBoard(cloned)
+
+    // 未分卷组默认收起，先展开
+    handler(volumeHeadsOf(root).find(n => n.props['data-volume-key'] === 'loose')!, 'onClick')()
+    await settle()
+
+    // 两行的键分别是计划序号，没有重复键
+    const keys = rowsOf(root).map(n => n.props['data-chapter-key'])
+    expect(keys.filter(k => k === 'plan-9' || k === 'plan-12')).toEqual(['plan-9', 'plan-12'])
+
+    // 各自展开互不串：展开 plan-9，plan-12 仍收起；goal 只出现在各自的展开区
+    const row9 = rowOf(root, 'plan-9')
+    const row12 = rowOf(root, 'plan-12')
+    expect(row9.content).toContain('第九章 夜航')
+    expect(row12.content).toContain('第九章 夜航 · 备选计划')
+
+    const title9 = descendants(row9).find(n => n.props['data-action'] === 'row-plan')!
+    handler(title9, 'onClick')({ stopPropagation: () => {} })
+    await settle()
+    expect(title9.props['aria-expanded']).toBe(true)
+    expect(descendants(row12).find(n => n.props['data-action'] === 'row-plan')!.props['aria-expanded']).toBe(false)
+
+    const title12 = descendants(row12).find(n => n.props['data-action'] === 'row-plan')!
+    handler(title12, 'onClick')({ stopPropagation: () => {} })
+    await settle()
+    expect(row9.content).not.toContain('把夜航改走运河')
+    expect(row12.content).toContain('把夜航改走运河')
+    expect(emitted.enter).toEqual([])
 })
 
 it('计划文件读不出：计划指标不可用、行全部按无计划、全归未分卷', async() => {

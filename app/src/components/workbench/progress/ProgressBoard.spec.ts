@@ -138,6 +138,18 @@ function handler(node: HostNode, name: string): (e?: unknown) => void {
     return fn as (e?: unknown) => void
 }
 
+/** 模拟真实事件冒泡：从 target 节点起沿父链逐层调用同名处理器，每层把
+ *  currentTarget 换成当前节点（真实 DOM 语义）。用来钉住「行内按钮的按键
+ *  冒泡不能被行容器劫持」这类行为 */
+function bubble(node: HostNode, name: string, event: Record<string, unknown>): void {
+    let cur: HostNode | null = node
+    while (cur) {
+        const fn = cur.props[name]
+        if (typeof fn === 'function') (fn as (e: unknown) => void)({ ...event, currentTarget: cur })
+        cur = cur.parent
+    }
+}
+
 // ── 用例 ──────────────────────────────────────────────────
 
 it('验收样例：两种指标并列、行序一致；默认只展开第一卷', async() => {
@@ -258,19 +270,25 @@ it('状态筛选：只动行与卷的可见性，概览数字不变；全部恢�
 it('有正文的行：「继续写作」优先第一个 0 字场景，没有则最后一个；键盘 Enter / Space 等价', async() => {
     const { root, emitted } = await mountBoard(acceptanceOverview())
 
-    // ch_02 只有一个场景 → 目标就是它；点行与点按钮都发 enter
+    // ch_02 只有一个场景 → 目标就是它；点行（便利）与点按钮都发 enter
     handler(rowOf(root, 'ch_02'), 'onClick')()
     await settle()
     expect(emitted.enter).toEqual(['sc_03'])
-    const continueBtn = descendants(rowOf(root, 'ch_02')).find(n => n.props['data-action'] === 'continue')!
+    const row = rowOf(root, 'ch_02')
+    const titleBtn = descendants(row).find(n => n.props['data-action'] === 'row-enter')!
+    expect(titleBtn.props['data-action']).toBe('row-enter')
+    handler(titleBtn, 'onClick')({ stopPropagation: () => {} })
+    await settle()
+    expect(emitted.enter).toEqual(['sc_03', 'sc_03'])
+    const continueBtn = descendants(row).find(n => n.props['data-action'] === 'continue')!
     expect(continueBtn.props['data-scene-id']).toBe('sc_03')
     handler(continueBtn, 'onClick')({ stopPropagation: () => {} })
-    expect(emitted.enter).toEqual(['sc_03', 'sc_03'])
+    expect(emitted.enter).toEqual(['sc_03', 'sc_03', 'sc_03'])
 
-    // 键盘：Enter 与 Space 触发同一动作
-    handler(rowOf(root, 'ch_02'), 'onKeydown')({ key: 'Enter', preventDefault: () => {} })
-    handler(rowOf(root, 'ch_02'), 'onKeydown')({ key: ' ', preventDefault: () => {} })
-    expect(emitted.enter).toEqual(['sc_03', 'sc_03', 'sc_03', 'sc_03'])
+    // 键盘：标题是原生按钮，Enter / Space 由浏览器合成 click——各触发一次同一动作
+    handler(titleBtn, 'onClick')({ stopPropagation: () => {} })
+    handler(titleBtn, 'onClick')({ stopPropagation: () => {} })
+    expect(emitted.enter).toEqual(['sc_03', 'sc_03', 'sc_03', 'sc_03', 'sc_03'])
 })
 
 it('「继续写作」优先第一个 0 字场景（给 ch_01 造一个空场景验证）', async() => {
@@ -294,10 +312,14 @@ it('虚拟计划章行：点击只展开计划详情，不发 enter；再点收�
     handler(volumeHeadsOf(root)[1]!, 'onClick')()
     await settle()
     const row = rowOf(root, 'plan-3')
-    expect(row.props['data-action']).toBe('row-plan')
     expect(row.props['data-has-body']).toBe('false')
-    handler(row, 'onClick')()
+
+    // 行主操作在标题主按钮上（无正文 = 展开计划），行容器点击是便利入口
+    const titleBtn = descendants(row).find(n => n.props['data-action'] === 'row-plan')!
+    expect(titleBtn.props['aria-expanded']).toBe(false)
+    handler(titleBtn, 'onClick')({ stopPropagation: () => {} })
     await settle()
+    expect(titleBtn.props['aria-expanded']).toBe(true)
 
     // 计划展开：summary 与 beats 可见；goal / hook / notes 为空不显示；没有 enter
     expect(emitted.enter).toEqual([])
@@ -306,13 +328,13 @@ it('虚拟计划章行：点击只展开计划详情，不发 enter；再点收�
     expect(row.content).toContain('遇到故人')
     expect(row.content).not.toContain('目标')
 
-    const toggle = descendants(row).find(n => n.props['data-action'] === 'toggle-plan')!
-    expect(toggle.props['aria-expanded']).toBe(true)
-    handler(toggle, 'onClick')({ stopPropagation: () => {} })
+    // 再点标题收起；「计划」按钮的展开态同步
+    handler(titleBtn, 'onClick')({ stopPropagation: () => {} })
     await settle()
-    expect(toggle.props['aria-expanded']).toBe(false)
     expect(row.content).not.toContain('初入青竹会')
     expect(emitted.enter).toEqual([])
+    const toggle = descendants(row).find(n => n.props['data-action'] === 'toggle-plan')!
+    expect(toggle.props['aria-expanded']).toBe(false)
 })
 
 it('既有正文又有计划：行点击是继续写作，「计划」按钮只展开计划、不发 enter', async() => {
@@ -340,6 +362,45 @@ it('既有正文又有计划：行点击是继续写作，「计划」按钮只�
     handler(row, 'onClick')()
     await settle()
     expect(emitted.enter).toEqual(['sc_02', 'sc_02'])
+})
+
+it('行内按钮按 Enter / Space：keydown 冒泡不触发行激活、不吞按钮点击（返修回归）', async() => {
+    const { root, emitted } = await mountBoard(acceptanceOverview())
+    const row = rowOf(root, 'ch_01')
+    const planBtn = descendants(row).find(n => n.props['data-action'] === 'toggle-plan')!
+    const continueBtn = descendants(row).find(n => n.props['data-action'] === 'continue')!
+    const titleBtn = descendants(row).find(n => n.props['data-action'] === 'row-enter')!
+    const prevented: string[] = []
+    const noPrevent = (tag: string) => () => { prevented.push(tag) }
+
+    // 聚焦「计划」按 Enter / Space：keydown 沿按钮 → 行容器冒泡，谁都不处理、
+    // 不 preventDefault（不吞按钮的原生 click 合成），也不发 enter
+    bubble(planBtn, 'onKeydown', { key: 'Enter', target: planBtn, preventDefault: noPrevent('plan-Enter') })
+    bubble(planBtn, 'onKeydown', { key: ' ', target: planBtn, preventDefault: noPrevent('plan-Space') })
+    await settle()
+    expect(emitted.enter).toEqual([])
+    expect(planBtn.props['aria-expanded']).toBe(false)
+    expect(prevented).toEqual([])
+
+    // 浏览器随后合成 click：只切换计划
+    handler(planBtn, 'onClick')({ stopPropagation: () => {} })
+    await settle()
+    expect(planBtn.props['aria-expanded']).toBe(true)
+    expect(emitted.enter).toEqual([])
+
+    // 聚焦「继续写作」按 Enter：keydown 冒泡无效果；合成 click 恰好发一次 enter
+    bubble(continueBtn, 'onKeydown', { key: 'Enter', target: continueBtn, preventDefault: noPrevent('continue-Enter') })
+    bubble(continueBtn, 'onKeydown', { key: ' ', target: continueBtn, preventDefault: noPrevent('continue-Space') })
+    handler(continueBtn, 'onClick')({ stopPropagation: () => {} })
+    await settle()
+    expect(emitted.enter).toEqual(['sc_02'])
+    expect(prevented).toEqual([])
+
+    // 聚焦标题主按钮按 Enter / Space（原生合成 click）：恰好发一次 enter、计划不动
+    handler(titleBtn, 'onClick')({ stopPropagation: () => {} })
+    await settle()
+    expect(emitted.enter).toEqual(['sc_02', 'sc_02'])
+    expect(planBtn.props['aria-expanded']).toBe(true)
 })
 
 it('当前场景行带「正在写」与 aria-current；草稿字数只是标注，不动统计数字', async() => {

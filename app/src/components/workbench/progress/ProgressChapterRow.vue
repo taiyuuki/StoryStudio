@@ -10,8 +10,12 @@ import type { ProgressChapterDto } from '@/api/backend'
 // 计划、不调 AI、不自己跳转。
 //
 // 「有正文」= 关联到阅读结构里的章且有场景；dangling（chapterId 在但不在阅读
-// 序）与虚拟计划章都按无正文处理，行点击只展开计划详情。草稿字数只是行内标注，
-// 绝不计入任何已保存字数、不影响百分比。
+// 序）与虚拟计划章都按无正文处理，行主操作只展开计划详情。草稿字数只是行内
+// 标注，绝不计入任何已保存字数、不影响百分比。
+//
+// 可达性：行容器不做 role="button"（嵌套按钮属嵌套可交互元素），行的主操作
+// 是标题本身的原生按钮（Tab 可达，Enter / Space 合成 click）；「继续写作」
+// 与「计划」是行内另两个独立按钮；行容器的鼠标点击只是便利入口。
 const props = defineProps<{
 
     /** 本行数据（progress_overview 的一章） */
@@ -96,7 +100,11 @@ const diffText = computed(() => {
 const sceneText = computed(() =>
     hasBody.value ? `${row.value.scenes.length} 场景 · ${row.value.fragmentCount} 片段` : null)
 
-// ── 交互（行内按钮要拦下冒泡：行点击是另一个动作） ────────────
+// ── 交互 ──────────────────────────────────────────────────
+// 键盘全走原生按钮（标题主按钮 / 继续写作 / 计划），Enter / Space 由浏览器合成
+// click，行容器不再挂 keydown——否则内层按钮的按键冒泡上来会被当成行激活、还
+// 会吞掉按钮自己的点击（返修前正是这个缺陷）。行容器的鼠标点击只是便利入口，
+// 行内按钮一律 stopPropagation 防止重复触发。
 function activate(): void {
     if (hasBody.value && targetSceneId.value) {
         emit('enter', targetSceneId.value)
@@ -106,15 +114,15 @@ function activate(): void {
     if (row.value.plan !== null) emit('togglePlan')
 }
 
+/** 行容器便利点击（鼠标点行空白处；键盘不经过这里） */
 function onRowClick(): void {
     if (!clickable.value) return
     activate()
 }
 
-function onRowKeydown(e: { key: string, preventDefault?: () => void }): void {
-    if (e.key !== 'Enter' && e.key !== ' ') return
-    e.preventDefault?.()
-    if (!clickable.value) return
+/** 标题主按钮：键盘到达的行主操作（有正文 = 继续写作；无正文 = 展开计划） */
+function onTitleActivate(e?: { stopPropagation?: () => void }): void {
+    e?.stopPropagation?.()
     activate()
 }
 
@@ -136,20 +144,28 @@ function onPlanToggleClick(e?: { stopPropagation?: () => void }): void {
     :data-chapter-key="rowKey"
     :data-status="statusKind"
     :data-has-body="hasBody ? 'true' : 'false'"
-    :data-action="hasBody ? 'row-enter' : clickable ? 'row-plan' : undefined"
     :aria-current="current ? 'true' : undefined"
-    :aria-expanded="row.plan !== null && !hasBody ? planOpen : undefined"
-    :role="clickable ? 'button' : undefined"
-    :tabindex="clickable ? 0 : undefined"
     @click="onRowClick"
-    @keydown="onRowKeydown"
   >
     <div class="pw-row-title-line">
       <span
         v-if="readingLabel"
         class="pw-row-index"
       >{{ readingLabel }}</span>
-      <span class="pw-row-title">{{ row.title }}</span>
+      <button
+        v-if="clickable"
+        type="button"
+        class="pw-row-title-btn"
+        :data-action="hasBody ? 'row-enter' : 'row-plan'"
+        :aria-expanded="hasBody ? undefined : planOpen"
+        @click="onTitleActivate($event)"
+      >
+        {{ row.title }}
+      </button>
+      <span
+        v-else
+        class="pw-row-title"
+      >{{ row.title }}</span>
       <span
         v-if="current"
         class="pw-badge is-current"
@@ -284,11 +300,6 @@ function onPlanToggleClick(e?: { stopPropagation?: () => void }): void {
   &.is-dangling {
     border-color: color-mix(in srgb, var(--state-danger) 40%, var(--divider));
   }
-
-  &:focus-visible {
-    outline: 2px solid var(--ink-accent);
-    outline-offset: 2px;
-  }
 }
 
 .pw-row-title-line {
@@ -312,6 +323,35 @@ function onPlanToggleClick(e?: { stopPropagation?: () => void }): void {
   font-weight: 600;
   color: var(--ink-main);
   overflow-wrap: anywhere;
+}
+
+// 标题主按钮 = 行的主操作（有正文 = 继续写作；无正文 = 展开计划），键盘从这里
+// 到达；样式与纯文本标题一致，hover / focus 提示可点
+.pw-row-title-btn {
+  display: inline;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink-main);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--pw-accent-ink, var(--ink-accent));
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ink-accent);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
 }
 
 .pw-row-meta {

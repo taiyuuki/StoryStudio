@@ -100,9 +100,12 @@ interface VolumeGroup {
     rows:         ProgressChapterDto[]
 }
 
-/** 行键：正文章用章节 ID；虚拟计划章用计划序号（同名章靠它区分） */
+/** 行键：有正文（在阅读序里）用章节 ID；无正文一律用计划序号——多条失效计划
+ *  指向同一个不存在的章节时键不撞车，同名章也靠计划序号区分 */
 function rowKey(ch: ProgressChapterDto): string {
-    return ch.chapterId ?? (ch.plan ? `plan-${ch.plan.index}` : `row-${ch.readingIndex ?? ch.title}`)
+    if (ch.readingIndex !== null) return ch.chapterId ?? `row-${ch.readingIndex}`
+
+    return ch.plan ? `plan-${ch.plan.index}` : `row-${ch.title}`
 }
 
 /** 按卷分组：声明卷按卷序排，volumeOrder 不在已声明卷里的行（含 0）全归「未分卷」，
