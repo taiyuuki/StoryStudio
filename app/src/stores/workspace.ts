@@ -261,14 +261,28 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
+    // 同书并发刷新只认最新一次请求：迟到快照（逆序返回、同路径重开跨会话）
+    // 不得覆盖较新的数据；失败的提示同样只对仍有效的最新请求弹
+    let refreshSeq = 0
+
+    /** 整树刷新（ws 是各面板共享的单一数据源）。快照只认「发起时的项目 +
+     *  发起时的会话 + 最新一次请求」：同一路径重开换会话、逆序返回的旧快照
+     *  一律作废不落地；失败回执在请求已作废时静默（旧项目 / 旧会话的错误与
+     *  当前作者无关），仍然有效的失败照旧提示 */
     async function refresh(): Promise<void> {
         if (!root.value) return
+        const rootAtCall = root.value
+        const sessionAtCall = session
+        const request = ++refreshSeq
         try {
-            const project = root.value
-            const fresh = await api.refreshWorkspace(project)
-            if (root.value === project) ws.value = fresh
+            const fresh = await api.refreshWorkspace(rootAtCall)
+
+            // 旧项目 / 旧会话 / 已有更新请求的响应丢弃（runCompile 同款守卫）
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) return
+            ws.value = fresh
         }
         catch(err) {
+            if (root.value !== rootAtCall || session !== sessionAtCall || request !== refreshSeq) return
             ElMessage.error((err as Error).message)
         }
     }
@@ -327,8 +341,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     /** 切换 / 重读场景。返回结果供「跳回正文后关视图」这类调用方判断，别再拿
      *  「当前场景 ID 是否等于目标」推断成败——跨书同 ID、同场景重读失败都会误判：
      *  success=读取落地并已应用（切了场景或同场景合并），且落地时仍是当前导航；
-     *  failed=读取失败（错误提示照旧在这里弹出）；superseded=没有打开的项目，
-     *  或请求在落地前被作废（更新的导航、取消导航、项目关闭或重开） */
+     *  failed=仍然有效的最新请求读取失败（错误提示照旧在这里弹出）；
+     *  superseded=没有打开的项目，或请求在落地前被作废（更新的导航、取消导航、
+     *  项目关闭或重开）——作废之后的失败同样静默返回 superseded */
     async function selectScene(sceneId: string): Promise<SceneSelectResult> {
         if (!root.value) return 'superseded'
         const request = ++navigation
@@ -354,6 +369,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             return 'success'
         }
         catch(err) {
+
+            // 请求已作废（更新的导航、取消导航、项目关闭或重开）：这次失败
+            // 与当前会话无关，静默返回，不得在新会话里弹旧请求的错误
+            if (request !== navigation) return 'superseded'
             ElMessage.error((err as Error).message)
 
             return 'failed'
@@ -1436,29 +1455,35 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
-    /** §8.2 分流：场景级变更重拉当前场景，其余整树刷新；编译与统计总跟随 */
+    /** §8.2 分流：场景级变更重拉当前场景与草稿；凡有非片段文件（结构 /
+     *  线索 / 实体档案等）整树刷新恰好一次。两类按变更类型各自独立判断，
+     *  混合批次两边都做、互不排斥；编译与统计总跟随 */
     function routeFsBatch(files: Set<string>): void {
 
         // 线索文件一变就计代（在 refresh 之前、不管它成败——改坏时 refresh
         // 报错并保留旧 ws，只有这个代数能表达「文件变过了」）
         if (files.has('threads.toml')) threadsVersion.value++
         if ([...files].some(f => affectsIndex(f))) indexVersion.value++
+
+        // 片段正文 / 结构表：重拉当前场景与留在其他场景的草稿（看板从磁盘
+        // 读，不走 ws）。混合批次里它们与整树刷新并不互斥——实体面板、线索
+        // 面板读 ws，两边都要跟上
         const sceneScope = [...files].some(f => f.startsWith('fragments/') || f === 'structure.toml' || f === 'chapters.toml')
-        if (sceneScope) {
-            refreshDraftScenes(true)
+        if (sceneScope) refreshDraftScenes(true)
 
-            // 结构文件决定章节树形态，树也要跟（ws 整树替换是本 store 既有惯例）
-            if (files.has('structure.toml') || files.has('chapters.toml')) {
-                chaptersVersion.value++
-                void refresh()
+        // 结构文件决定章节树形态：计代；阅读序变化可能意味着外部删了片段，
+        // 找回列表跟随
+        if (files.has('structure.toml') || files.has('chapters.toml')) {
+            chaptersVersion.value++
+            void refreshDeletedFragments()
+        }
 
-                // 阅读序变化可能意味着外部删了片段：找回列表跟随
-                void refreshDeletedFragments()
-            }
-        }
-        else {
-            void refresh()
-        }
+        // 整树刷新：ws 整树替换是本 store 既有惯例。凡有非片段文件就刷新
+        // 恰好一次（结构 / 线索 / 档案 / 配置都改 ws 里的内容），纯片段批次
+        // 保持轻量不发请求。旧逻辑整批二选一，混合批次（如片段 + 实体档案）
+        // 会漏掉整树刷新，实体 / 线索面板读到旧值
+        if ([...files].some(f => !f.startsWith('fragments/'))) void refresh()
+
         scheduleCompile()
         void refreshStats()
     }
