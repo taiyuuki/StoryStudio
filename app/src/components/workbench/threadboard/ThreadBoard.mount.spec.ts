@@ -10,7 +10,7 @@
 // 说明：宿主节点的写法参考 timeline/heatmap/AppearanceHeatmap.mount.spec.ts 的
 // 极简 HostNode（那份文件不归本目录所有，这里独立实现一份，不从它 import）。
 // 看板没有虚拟列表与滚动量测，宿主节点不需要布局字段。
-import { createRenderer, h, nextTick } from 'vue'
+import { createRenderer, h, nextTick, ref } from 'vue'
 import { expect, it, onTestFinished } from 'vitest'
 import ThreadBoard from './ThreadBoard.vue'
 import {
@@ -36,6 +36,28 @@ class HostNode extends EventTarget {
 
     get content(): string {
         return this.text + this.children.map(n => n.content).join('')
+    }
+
+    /** 与真实 DOM 同名的向上查找（含自身），只支持 [attr="value"] 一种选择器，
+     *  供组件的 Esc 处理判断「按键是否来自查找框」 */
+    closest(selector: string): HostNode | null {
+        const attr = /^\[([\w-]+)="([^"]*)"]$/.exec(selector)
+        if (!attr) return null
+        const key = attr[1]!
+        const value = attr[2]
+        const hit = (n: HostNode): boolean => {
+            const v = n.props[key]
+
+            return v !== undefined && (value === undefined || String(v) === value)
+        }
+        if (hit(this)) return this
+        let n = this.parent
+        while (n) {
+            if (hit(n)) return n
+            n = n.parent
+        }
+
+        return null
     }
 }
 
@@ -98,12 +120,13 @@ interface Emitted {
 async function mountBoard(
     overview: ThreadBoardOverviewDto | null,
     extra: { loading?: boolean, error?: string, stale?: boolean, currentSceneId?: string | null } = {},
-): Promise<{ root: HostNode; emitted: Emitted }> {
+): Promise<{ root: HostNode; emitted: Emitted; setOverview: (ov: ThreadBoardOverviewDto | null) => Promise<void> }> {
     const emitted: Emitted = { enter: [], retry: 0, refresh: 0, pickChapter: [], close: 0 }
+    const state = ref<{ overview: ThreadBoardOverviewDto | null }>({ overview })
     const root = new HostNode('root')
     const app = renderer.createApp({
         setup: () => () => h(ThreadBoard, {
-            overview,
+            overview:       state.value.overview,
             loading:        extra.loading ?? false,
             error:          extra.error ?? '',
             stale:          extra.stale ?? false,
@@ -119,7 +142,13 @@ async function mountBoard(
     onTestFinished(() => app.unmount())
     await settle()
 
-    return { root, emitted }
+    // 模拟接入层重拉：同一组件实例（不重挂）换一份新引用的 overview
+    const setOverview = async(ov: ThreadBoardOverviewDto | null) => {
+        state.value = { overview: ov }
+        await settle()
+    }
+
+    return { root, emitted, setOverview }
 }
 
 const allOf = (root: HostNode) => descendants(root)
@@ -250,6 +279,77 @@ it('有旧数据时刷新失败：横幅可重试，旧线索卡仍在', async()
     const retry = byAction(root, 'retry')
     handler(retry, 'onClick')()
     expect(emitted.retry).toBe(1)
+    expect(emitted.refresh).toBe(0) // 横幅上的重试是 retry，不是 refresh
+})
+
+it('首次加载失败（overview 为 null）：整屏的重试按钮发 retry，不误发 refresh', async() => {
+    const { root, emitted } = await mountBoard(null, { error: '后端没应答' })
+    expect(sectionOf(root).props['data-state']).toBe('error')
+    expect(allOf(root).some(n => n.content.includes('看板加载失败：后端没应答'))).toBe(true)
+
+    // 整屏状态下只有这一个 retry 按钮，没有别的重试入口被误点
+    const retries = allOf(root).filter(n => n.props['data-action'] === 'retry')
+    expect(retries).toHaveLength(1)
+    handler(retries[0]!, 'onClick')()
+    expect(emitted.retry).toBe(1)
+    expect(emitted.refresh).toBe(0)
+})
+
+it('数据刷新后展开态按线索 ID 保留（同 ID 的卡仍展开）', async() => {
+    const { root, setOverview } = await mountBoard(SAMPLE_AT_SCENE_12)
+
+    // 展开「旧信的来客」
+    const card = cardOf(root, 't_letter')
+    const toggle = descendants(card).find(n => n.props['data-action'] === 'toggle')!
+    handler(toggle, 'onClick')()
+    await settle()
+    expect(toggle.props['aria-expanded']).toBe(true)
+
+    // 模拟接入层自动重拉：线索推进后同一实例收到一份新引用的 overview
+    const refreshed = JSON.parse(JSON.stringify(SAMPLE_AT_SCENE_12)) as ThreadBoardOverviewDto
+    await setOverview(refreshed)
+
+    const cardAfter = cardOf(root, 't_letter')
+    expect(cardAfter).toBeDefined()
+    expect(descendants(cardAfter).find(n => n.props['data-action'] === 'toggle')!.props['aria-expanded']).toBe(true)
+    expect(descendants(cardAfter).filter(n => 'data-touch-scene' in n.props)).toHaveLength(2)
+
+    // 未展开过的卡仍然收起（保留的是展开态，不是全展开）
+    expect(descendants(cardOf(root, 't_yupei')).find(n => n.props['data-action'] === 'toggle')!.props['aria-expanded']).toBe(false)
+})
+
+it('查找框里按 Esc：有查找词时清空查找、不关看板；词为空才关', async() => {
+    const { root, emitted } = await mountBoard(SAMPLE_AT_SCENE_12)
+    const section = sectionOf(root)
+    const search = byAction(root, 'search')
+
+    // 有查找词：Esc 清空查找（列表恢复），看板不关
+    search.value = 'YUPEI'
+    handler(search, 'onInput')({ target: search })
+    await settle()
+    expect(cardsOf(root)).toHaveLength(1)
+    handler(section, 'onKeydown')({ key: 'Escape', target: search, preventDefault: () => {} })
+    await settle()
+    expect(emitted.close).toBe(0)
+    expect(cardsOf(root)).toHaveLength(SAMPLE_AT_SCENE_12.threads.length)
+
+    // 查找词已空：Esc 照常关看板
+    handler(section, 'onKeydown')({ key: 'Escape', target: search, preventDefault: () => {} })
+    expect(emitted.close).toBe(1)
+})
+
+it('loading 在途：刷新与重试按钮置灰（disabled）', async() => {
+
+    // 刷新失败重拉在途：横幅 retry 存在且置灰，刷新按钮置灰
+    const { root } = await mountBoard(SAMPLE_AT_SCENE_12, { loading: true, error: '重拉失败' })
+    expect(byAction(root, 'refresh').props.disabled).toBe(true)
+    const retries = allOf(root).filter(n => n.props['data-action'] === 'retry')
+    expect(retries.length).toBeGreaterThanOrEqual(1)
+    expect(retries.every(n => n.props.disabled === true)).toBe(true)
+
+    // 整屏错误态（不在途）：整屏 retry 可点
+    const { root: errRoot } = await mountBoard(null, { error: '首次加载失败' })
+    expect(byAction(errRoot, 'retry').props.disabled).toBeFalsy()
 })
 
 it('沉寂卡带醒目标记；正在编辑的场景对应的触点行标注「当前场景」', async() => {

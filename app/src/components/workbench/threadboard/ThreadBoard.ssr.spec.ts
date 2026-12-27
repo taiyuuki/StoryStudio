@@ -107,11 +107,14 @@ describe('ThreadBoard SSR：第 30 章参照（支线阈值边界）', () => {
 })
 
 describe('ThreadBoard SSR：没有参照章', () => {
-    it('提示选章、下拉有占位项、相隔文案如实说', async() => {
+    it('提示选章、下拉有占位项（value="" 的 option）、相隔文案如实说', async() => {
         const out = await html(SAMPLE_NO_REFERENCE)
         const plain = text(out)
         expect(out).toContain('data-state="ready"')
         expect(plain).toContain('还没有参照章——选一章开始看')
+
+        // 占位项以 option 标签本身断言（提示句里的「选一章」不能满足这条）
+        expect(out).toContain('<option value=""')
         expect(plain).toContain('选一章')
         expect(plain).toContain('没有参照章，相隔无从谈起')
 
@@ -122,6 +125,15 @@ describe('ThreadBoard SSR：没有参照章', () => {
         // 章节下拉按阅读序给出全部章，第一项第 1 章
         expect(plain).toContain('第 1 章 标题01')
         expect(plain).toContain('第 40 章 标题40')
+    })
+
+    it('有参照时下拉里没有空值占位项，当前参照章为选中项', async() => {
+        const out = await html(SAMPLE_AT_SCENE_12)
+        expect(out).not.toContain('<option value=""')
+
+        // 当前参照章（第 12 章）的 option 带 selected
+        const refOption = /<option[^>]*value="ch_12"[^>]*>/.exec(out)?.[0] ?? ''
+        expect(refOption).toContain('selected')
     })
 })
 

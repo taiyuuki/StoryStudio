@@ -137,6 +137,17 @@ describe('来源归纳（同种合并）', () => {
         }
         expect(summarizeSources(mixed.sources)).toBe('林秀·已知、埋设锚点')
     })
+
+    it('两个来源归纳成同一标签时只出现一次（重复埋设锚点 / 同观察者同状态）', () => {
+
+        // 同一场景上登记了两条埋设锚点：归纳后只说一次「埋设锚点」
+        const planted = sampleThread(AT12, 't_yupei').latest!.sources[0]!
+        expect(summarizeSources([planted, { ...planted, observerKind: null }])).toBe('埋设锚点')
+
+        // 同一观察者的同一认知记了两遍：只说一次「林秀·已知」
+        const lin = sampleThread(AT12, 't_letter').latest!.sources[0]!
+        expect(summarizeSources([lin, { ...lin }])).toBe('林秀·已知')
+    })
 })
 
 describe('相隔文案的四种情形', () => {

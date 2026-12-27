@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import ThreadTouchRow from './ThreadTouchRow.vue'
 import {
     EMPTY_FILTER,
@@ -64,7 +64,9 @@ const emit = defineEmits<{
 /** 筛选条件（只缩小列表，顺序沿用后端给的顺序） */
 const filter = reactive<ThreadFilter>({ ...EMPTY_FILTER })
 
-/** 展开着的线索卡（默认收起），按线索 ID 记；换了数据整体清掉，免得新数据继承旧展开态 */
+/** 展开着的线索卡（默认收起），按线索 ID 记。数据刷新（线索推进 / 认知修改触发的
+ *  自动重拉）后同 ID 的卡仍保持展开——作者展开一张卡去推进线索，回来看板不应被
+ *  收起；换书时由上层重新挂载组件（:key）来重置 */
 const expanded = reactive(new Set<string>())
 
 /** 索引警告是否展开 */
@@ -80,18 +82,15 @@ const bodyState = computed<BoardViewState>(() => boardViewState(props.overview, 
 const viewState = computed<BoardViewState>(() => boardViewState(props.overview, props.loading, props.error, visible.value.length))
 
 const chapters = computed<TimelineChapterDto[]>(() => props.overview?.chapters ?? [])
-const thresholds = computed(() => props.overview?.thresholds ?? { main: 10, minor: 20 })
+
+// 阈值不做前端兜底：业务判断全部来自共享查询，前端出现第二份常量会被当成标准
+const thresholds = computed(() => props.overview?.thresholds)
 const counts = computed(() => props.overview ? boardCounts(props.overview) : { total: 0, dormant: 0, main: 0, minor: 0 })
 const warnings = computed<string[]>(() => props.overview?.warnings ?? [])
 
 const hasRef = computed(() => props.overview ? hasReference(props.overview.reference) : false)
 const refText = computed(() => props.overview ? referenceText(props.overview.reference, props.overview.chapters) : null)
 const isSceneRef = computed(() => props.overview?.reference.source === 'scene')
-
-// 换了数据（重拉 / 换参照章后重算）：按线索 ID 记住的展开态一律清掉
-watch(() => props.overview, () => {
-    expanded.clear()
-})
 
 // ── 交互 ──────────────────────────────────────────────────
 function isExpanded(id: string): boolean {
@@ -119,7 +118,7 @@ function onStatusChange(e: Event): void {
 }
 
 function onQueryInput(e: Event): void {
-    filter.query = (e.target as HTMLSelectElement).value
+    filter.query = (e.target as HTMLInputElement).value
 }
 
 /** 参照章下拉：选中当前参照章；用户换章就交给上层重算（组件不自行改参照） */
@@ -128,11 +127,20 @@ function onPickChapter(e: Event): void {
     if (id) emit('pickChapter', id)
 }
 
-/** Esc 在看板内任意位置关闭；原生下拉展开时按键归浏览器（收起下拉），不关看板 */
+/** Esc 在看板内任意位置关闭。两个例外：原生下拉展开时按键归浏览器（收起下拉）；
+ *  查找框里有查找词时 Esc 是「清空查找」（preventDefault 拦掉 WebKit 的原生清空，
+ *  由这里统一清，避免重复触发），不关看板——词已为空才照常关 */
 function onKeydown(e: KeyboardEvent): void {
     if (e.key !== 'Escape') return
-    const target = e.target as { tagName?: string } | null
+    const target = e.target as { tagName?: string, closest?: (s: string) => unknown } | null
     if (target && target.tagName === 'SELECT') return
+    const inSearch = !!target && typeof target.closest === 'function' && !!target.closest('[data-action="search"]')
+    if (inSearch && filter.query.trim() !== '') {
+        e.preventDefault()
+        filter.query = ''
+
+        return
+    }
     emit('close')
 }
 </script>
@@ -157,6 +165,7 @@ function onKeydown(e: KeyboardEvent): void {
             class="ink-btn ink-btn--sm"
             data-action="refresh"
             title="重新拉一遍线索与章节"
+            :disabled="loading"
             @click="emit('refresh')"
           >
             刷新
@@ -262,6 +271,7 @@ function onKeydown(e: KeyboardEvent): void {
         type="button"
         class="ink-btn ink-btn--sm"
         data-action="retry"
+        :disabled="loading"
         @click="emit('retry')"
       >
         重试
@@ -282,6 +292,7 @@ function onKeydown(e: KeyboardEvent): void {
           type="button"
           class="ink-btn ink-btn--sm"
           data-action="retry"
+          :disabled="loading"
           @click="emit('retry')"
         >
           重试
@@ -296,9 +307,9 @@ function onKeydown(e: KeyboardEvent): void {
         <i class="fa-solid fa-circle-notch fa-spin" />正在更新…
       </p>
 
-      <!-- 概览一行 -->
+      <!-- 概览一行（阈值直接来自 overview.thresholds，无前端兜底） -->
       <p class="tb-overview">
-        {{ counts.total }} 条线索 · 沉寂 {{ counts.dormant }} 条 · 主线 {{ counts.main }} / 支线 {{ counts.minor }} · 阈值 主线 {{ thresholds.main }} 章 / 支线 {{ thresholds.minor }} 章
+        {{ counts.total }} 条线索 · 沉寂 {{ counts.dormant }} 条 · 主线 {{ counts.main }} / 支线 {{ counts.minor }} · 阈值 主线 {{ thresholds?.main }} 章 / 支线 {{ thresholds?.minor }} 章
       </p>
 
       <!-- 筛选行 -->
@@ -487,6 +498,11 @@ function onKeydown(e: KeyboardEvent): void {
 }
 
 // ── 顶栏 ──────────────────────────────────────────────────
+// 在途时刷新 / 重试置灰：接入层会对在途请求去重，置灰只是让作者看清状态
+.ink-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 .tb-top {
   display: flex;
   flex-direction: column;
