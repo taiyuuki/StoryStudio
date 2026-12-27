@@ -389,7 +389,8 @@ pub fn sort_for_board(threads: &mut [ThreadActivity]) {
 ///
 /// 参照位置：`reference_scene` 优先（当前场景所在章），其次 `reference_chapter`；
 /// 两者都缺、或给的东西在结构里找不到 = 没有参照（相隔与沉寂全为 None）。
-/// threads.toml 不存在 / 为空 → 空线索表（新建项目）；存在但解析失败 → Err。
+/// threads.toml 不存在 / 为空 → 空线索表（新建项目）；存在但解析失败、
+/// 或读取失败（权限 / 路径被目录占用等，仅豁免「不存在」）→ Err。
 /// 不建 IR、不跑编译；要不要丢线程池由调用方（Tauri 命令）决定。
 pub fn thread_board_overview(
     paths: &ProjectPaths,
@@ -456,14 +457,17 @@ pub fn thread_board_overview(
         });
     let reference_pos = resolved.map(|(pos, _)| pos);
 
-    // threads.toml：不存在 / 空 = 新建项目（空线索表）；存在但坏 = 数据问题，报错
+    // threads.toml：不存在 / 空 = 新建项目（空线索表）；存在但坏 = 数据问题，报错；
+    // 其它读取错误（权限、路径被目录占用等）也如实报错——静默当成「没有线索」
+    // 会让看板显示不对的数据，应走失败 + 重试路径
     let threads = match std::fs::read_to_string(paths.threads_toml()) {
         Ok(content) => {
             ThreadsFile::from_toml_str(&content)
                 .map_err(|e| StudioError::Compile(format!("解析 threads.toml 失败: {e}")))?
                 .threads
         }
-        Err(_) => Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(StudioError::Io(format!("读取 threads.toml 失败: {e}"))),
     };
 
     // 观察者实体的显示名（角色 / 组织）：场景索引已把四类实体目录扫成表
@@ -721,6 +725,7 @@ state_timeline = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use story_ai_runtime::Tool as _;
     use story_project_format::init::init_project;
 
     /// 起一个空项目再覆盖成样例书（40 章 × 每章 2 场景 + 12 条线索 + lin 档案）
@@ -1394,6 +1399,99 @@ mod tests {
         assert!(thread_board_overview(&paths, Some("sc_01_1"), None).is_err());
     }
 
+    /// 读取错误不能静默当成「没有线索」：threads.toml 的位置被目录占用
+    /// （权限、IO 故障的同类）→ 必须报 Err（带文件名），让前端走失败 + 重试
+    #[test]
+    fn board_reports_thread_toml_read_errors_instead_of_silence() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_project(tmp.path(), "样例书").unwrap();
+        let mut structure =
+            String::from("[book]\nid = \"b_root\"\ntitle = \"样例书\"\nchapters = [\"ch_01\"]\n");
+        structure.push_str("\n[chapter.ch_01]\ntitle = \"标题01\"\nscenes = [\"sc_01_1\"]\n");
+        structure.push_str("\n[scene.sc_01_1]\ntitle = \"场景01-1\"\nfragments = []\n");
+        std::fs::write(tmp.path().join("structure.toml"), structure).unwrap();
+        // 把 threads.toml 的位置建成一个目录：读取必然失败且不是 NotFound
+        std::fs::create_dir(tmp.path().join("threads.toml")).unwrap();
+        let paths = ProjectPaths::new(tmp.path());
+
+        let err = thread_board_overview(&paths, Some("sc_01_1"), None).unwrap_err();
+        assert!(
+            matches!(err, StudioError::Io(ref m) if m.contains("threads.toml")),
+            "读取错误应报 Io 且带文件名: {err:?}"
+        );
+    }
+
+    /// 构想线索永不沉寂——即使它带着认知时间线、即使沉寂章数早已超过阈值
+    /// （回归：样例的 t_planned 没有触点，状态过滤对它根本不起作用，
+    /// 构想参与沉寂的变异会全绿漏网）
+    #[test]
+    fn board_planned_with_touches_never_dormant_and_agent_stays_silent() {
+        let tmp = setup_sample();
+        // 只有一条构想线索：三个叙事锚点都没设，仅一条认知时间线（lin 在 sc_02_1 起已知）
+        std::fs::write(
+            tmp.path().join("threads.toml"),
+            r#"[[thread]]
+id = "t_idea"
+title = "只有构想的暗线"
+priority = "main"
+[[thread.knowledge]]
+observer = { character = "lin" }
+state_timeline = [{ scene = "sc_02_1", state = "known" }]
+"#,
+        )
+        .unwrap();
+        let paths = ProjectPaths::new(tmp.path());
+
+        // 参照第 30 章：认知触点在第 2 章 → 相隔 28 ≥ 主线阈值 10，但构想不沉寂
+        let board = thread_board_overview(&paths, None, Some("ch_30")).unwrap();
+        assert_eq!(board.threads.len(), 1);
+        let t = &board.threads[0];
+        assert_eq!(t.status, "planned");
+        assert_eq!(
+            (t.dormant_chapters, t.dormant, t.threshold),
+            (Some(28), false, 10)
+        );
+        assert_eq!(t.anchors.len(), 1);
+        assert_eq!(t.anchors[0].kind, "knowledge");
+        assert_eq!(
+            t.latest
+                .as_ref()
+                .map(|l| (l.scene_id.as_str(), l.chapter_no)),
+            Some(("sc_02_1", 2))
+        );
+
+        // Agent 备稿同一参照场景也不出预警（两侧走同一个 analyze）
+        let tool = crate::tools::PrepareWritingTool::new(crate::tools::ToolContext::new(
+            tmp.path().to_path_buf(),
+        ));
+        let out = tool
+            .execute(&serde_json::json!({ "scene_id": "sc_30_1" }))
+            .unwrap();
+        assert!(!out.contains("伏笔沉寂预警"), "构想线索不得预警: {out}");
+    }
+
+    /// 落在参照章里的触点不算「之后」（future 只对严格在其后的章成立）——
+    /// 前端据此显示「在参照章之后」，参照章自身的触点标 future 会误导
+    #[test]
+    fn board_anchor_in_reference_chapter_is_not_future() {
+        let tmp = setup_sample();
+        let paths = ProjectPaths::new(tmp.path());
+        let board = thread_board_overview(&paths, Some("sc_13_1"), None).unwrap();
+
+        // t_future 的埋设点恰好在参照章（第 13 章）：future == false；第 35 章的仍为 true
+        let t = board.threads.iter().find(|t| t.id == "t_future").unwrap();
+        let planted = t.anchors.iter().find(|a| a.scene == "sc_13_1").unwrap();
+        assert!(!planted.future, "参照章自身的触点不算未来");
+        let late = t.anchors.iter().find(|a| a.scene == "sc_35_1").unwrap();
+        assert!(late.future);
+        // 相隔仍饱和到 0
+        assert_eq!(t.dormant_chapters, Some(0));
+
+        // 参照章之前的触点同样不是 future（t_letter：第 2 章埋设、第 9 章认知）
+        let letter = board.threads.iter().find(|t| t.id == "t_letter").unwrap();
+        assert!(letter.anchors.iter().all(|a| !a.future));
+    }
+
     /// 序列化键名用 camelCase（前端契约：backend.ts 的 DTO）
     #[test]
     fn board_serialization_uses_camel_case_keys() {
@@ -1622,6 +1720,58 @@ planted_at = "sc_00"
             out.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["t_d", "t_e", "t_c", "t_a", "t_b"]
         );
+    }
+
+    /// 同一条线索既有有效锚点又有失效引用：已定位的按阅读序在前、
+    /// 失效引用稳定地垫在后；最近动静与相隔章数不受失效锚点影响
+    #[test]
+    fn analyze_located_anchors_precede_dangling_in_reading_order() {
+        let file = ThreadsFile::from_toml_str(
+            r#"
+[[thread]]
+id = "t_mixed"
+title = "一半锚点失效"
+priority = "minor"
+planted_at = "sc_05_1"
+revealed_at = "sc_ghost"
+resolved_at = "sc_03_2"
+[[thread.knowledge]]
+observer = "reader"
+state_timeline = [{ scene = "sc_09_1", state = "known" }]
+"#,
+        )
+        .unwrap();
+        let names = HashMap::new();
+        // 场景表刻意不含 sc_ghost（失效引用）；阅读序：sc_03_2 < sc_05_1 < sc_09_1
+        let chapters: Vec<String> = (0..10).map(|i| format!("ch_{i:02}")).collect();
+        let scenes = vec![
+            placed("sc_03_2", 2, 5, Some("早场")),
+            placed("sc_05_1", 4, 8, None),
+            placed("sc_09_1", 8, 17, None),
+        ];
+        let out = analyze_thread_activity(&ThreadActivityInput {
+            threads: &file.threads,
+            chapter_ids: &chapters,
+            scenes: &scenes,
+            reference_chapter_pos: Some(9),
+            entity_names: &names,
+        });
+
+        let t = &out[0];
+        // 锚点顺序：有效触点按阅读序（sc_03_2 → sc_05_1 → sc_09_1），
+        // 失效引用 sc_ghost 垫底（枚举在 revealed 上，kind 保持 revealed）
+        let seq: Vec<&str> = t.anchors.iter().map(|a| a.scene.as_str()).collect();
+        assert_eq!(seq, ["sc_03_2", "sc_05_1", "sc_09_1", "sc_ghost"]);
+        let last = t.anchors.last().unwrap();
+        assert!(!last.located);
+        assert_eq!(last.kind, "revealed");
+        assert_eq!(last.chapter_id, None);
+        // 最近动静取已定位触点里阅读序最晚的 sc_09_1，sources 只含该场景的触点
+        let latest = t.latest.as_ref().unwrap();
+        assert_eq!(latest.scene_id, "sc_09_1");
+        assert_eq!(latest.sources.len(), 1);
+        assert_eq!(latest.sources[0].kind, "knowledge");
+        assert_eq!(t.dormant_chapters, Some(1));
     }
 
     /// derive_thread_status：弃用 > 已回收 > 已揭示 > 已埋设 > 构想
