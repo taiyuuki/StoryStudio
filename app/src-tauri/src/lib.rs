@@ -221,6 +221,9 @@ pub fn run() {
             commands::workflow_cancel,
             commands::workflow_status,
             commands::chapter_progress,
+            // 写作进度看板（只读快照）
+            commands::progress_overview,
+            commands::scene_words_for_fragments,
             // MCP 服务（外部 Agent 接入）
             commands::mcp_server_start,
             commands::mcp_server_stop,
