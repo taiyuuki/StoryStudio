@@ -554,6 +554,65 @@ describe('会话纪元', () => {
         expect(t.p.error).toBe('')
         expect(t.p.loading).toBe(false)
     })
+
+    // 变异回归钉（主管抽检发现的唯一存活变异）：load() 的 sessionAtCall ===
+    // epoch 守卫。上面「面板开着重开」的时序里，重开触发的新 load() 推进了
+    // seq，旧回执随后被 request !== seq 顺带挡住——删掉纪元守卫测试照样绿。
+    // 能单独观测纪元守卫的时序是「面板关着」：重开不发新请求、seq 不变，
+    // 此刻放行旧回执，它就是「最新一次请求」，只有纪元拦得住。故先放行旧
+    // 回执、后重开面板（与直觉顺序相反，正是为了让 seq 守卫不起作用）
+    it('面板关着时同路径重开：挂起的旧回执不得落进新会话，重开面板必须重拉', async() => {
+        const t = await bootViaApi('/book')
+        t.ui.activePanel = 'progress'
+        await vi.advanceTimersByTimeAsync(0)
+        expect(pending).toHaveLength(1) // 加载挂起
+
+        t.ui.activePanel = null // 关掉面板（回执仍在途）
+        await vi.advanceTimersByTimeAsync(0)
+        await t.ws.openRoot('/book') // 同路径重开（换会话不换路径）；面板关着 → 不发新请求
+        expect(requests()).toBe(1)
+
+        settle(0, ov('旧会话的快照')) // 此刻 seq 未变：只有纪元守卫能拦住这条回执
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.p.overview).toBeNull() // 旧会话的回执不得落进新会话（哪怕内容看起来一样）
+        expect(t.p.loading).toBe(false)
+
+        t.ui.activePanel = 'progress' // 重开面板：没有数据 → 新会话自己的 load()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(requests()).toBe(2)
+        expect(t.p.loading).toBe(true)
+
+        settle(1, ov('新会话的快照'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.p.overview?.bookTitle).toBe('新会话的快照')
+        expect(t.p.loading).toBe(false)
+        expect(t.p.stale).toBe(false)
+    })
+
+    it('面板关着时切书：旧书的挂起回执不落进新书，重开面板拉到新书数据', async() => {
+        const t = await bootViaApi('/book-a')
+        t.ui.activePanel = 'progress'
+        await vi.advanceTimersByTimeAsync(0)
+        expect(pending).toHaveLength(1)
+
+        t.ui.activePanel = null
+        await vi.advanceTimersByTimeAsync(0)
+        await t.ws.openRoot('/book-b') // 切书（root 变）；面板关着不发新请求
+        expect(requests()).toBe(1)
+
+        t.ui.activePanel = 'progress'
+        await vi.advanceTimersByTimeAsync(0)
+        expect(requests()).toBe(2)
+
+        settle(0, ov('旧书的快照')) // 旧书回执放行：root 守卫拦住
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.p.overview).toBeNull() // 新书数据不被覆盖
+
+        settle(1, ov('新书的数据'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.p.overview?.bookTitle).toBe('新书的数据')
+        expect(t.p.loading).toBe(false)
+    })
 })
 
 // ── 继续写作与行标注 ──────────────────────────────────────
