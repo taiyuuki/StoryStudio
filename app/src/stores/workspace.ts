@@ -1343,7 +1343,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
      *  线索 / 实体档案等）整树刷新恰好一次。两类按变更类型各自独立判断，
      *  混合批次两边都做、互不排斥；编译与统计总跟随 */
     function routeFsBatch(files: Set<string>): void {
-
         // 线索文件一变就计代（在 refresh 之前、不管它成败——改坏时 refresh
         // 报错并保留旧 ws，只有这个代数能表达「文件变过了」）
         if (files.has('threads.toml')) threadsVersion.value++
