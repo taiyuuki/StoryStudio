@@ -377,7 +377,7 @@ impl Tool for PrepareWritingTool {
                     .and_then(|ch| book_chapter_ids(document).iter().position(|c| c == ch))
             })
             .or_else(|| outline_index.map(|i| i.saturating_sub(1)));
-        let stale = thread_stale_warnings(&self.ctx, &scene_chapter_pos, target_ch_pos);
+        let stale = thread_stale_warnings(&self.ctx, document, target_ch_pos);
         if !stale.is_empty() {
             out.push_str("\n⚠️ 伏笔沉寂预警（主线已埋未收且久无动静，考虑在本章推进——advance_thread / set_thread_knowledge）:\n");
             for line in stale {
@@ -850,11 +850,6 @@ fn compact_value(v: &toml::Value) -> String {
 // 伏笔沉寂预警
 // ============================================================================
 
-/// 主线线索沉寂阈值（章）：已埋/已揭后超过这么多章无任何动静 → 预警
-const STALE_MAIN_CHAPTERS: usize = 10;
-/// 支线阈值（章）
-const STALE_MINOR_CHAPTERS: usize = 20;
-
 /// 书内章节顺序（阅读序）
 fn book_chapter_ids(document: &story_ir::DocumentGraph) -> Vec<String> {
     let Some(book_id) = document
@@ -893,12 +888,16 @@ fn build_scene_chapter_pos(
 /// 全书线索的沉寂扫描：已埋（planted）/已揭（revealed）未收的线索，
 /// 最近一次动静（叙事锚点 or 认知时间线任一场景）距写作前沿超过阈值时预警。
 ///
+/// 判断本体已抽到 [`crate::thread_activity`]（与桌面端伏笔追踪看板共用同一份，
+/// 阈值常量也只留那一份），这里只负责把文档图投影成共享查询的场景表，
+/// 再把结果压回一行行预警文本——输出格式与历史版本逐字一致。
+///
 /// 「最近动静」由既有数据推导，不新增逐章触碰记录——锚点与认知时间线
 /// 已经是线索活动的完整足迹。planned 线索不走这里（due_volume 卷级
 /// 体系已在编译诊断里分级）。
 fn thread_stale_warnings(
     ctx: &ToolContext,
-    scene_chapter_pos: &std::collections::HashMap<String, usize>,
+    document: &story_ir::DocumentGraph,
     frontier_chapter_pos: Option<usize>,
 ) -> Vec<String> {
     let Some(frontier) = frontier_chapter_pos else {
@@ -911,54 +910,51 @@ fn thread_stale_warnings(
         return Vec::new();
     };
 
-    let mut warnings: Vec<(usize, bool, String)> = Vec::new();
-    for t in &file.threads {
-        let status = super::knowledge::derive_thread_status(t);
-        if status != "planted" && status != "revealed" {
-            continue;
-        }
-        let is_main = t.priority == "main";
-        // 收集全部触点场景 → 最大章节序位
-        let touch_scenes: Vec<&String> = t
-            .planted_at
-            .as_ref()
-            .into_iter()
-            .chain(t.revealed_at.as_ref())
-            .chain(t.resolved_at.as_ref())
-            .chain(
-                t.knowledge
-                    .iter()
-                    .flat_map(|k| k.state_timeline.iter().map(|e| &e.scene)),
-            )
-            .collect();
-        let last_touch = touch_scenes
-            .iter()
-            .filter_map(|s| scene_chapter_pos.get(s.as_str()).copied())
-            .max();
-        let Some(last_touch) = last_touch else {
-            continue; // 锚点指向的场景不在结构里（坏引用另有编译诊断）
-        };
-        let dormant = frontier.saturating_sub(last_touch);
-        let threshold = if is_main {
-            STALE_MAIN_CHAPTERS
-        } else {
-            STALE_MINOR_CHAPTERS
-        };
-        if dormant >= threshold {
-            warnings.push((
-                dormant,
-                is_main,
-                format!(
-                    "  - {}（{}·{status}·{}）最近动静在第 {} 章，已沉寂 {dormant} 章\n",
-                    t.title,
-                    t.id,
-                    if is_main { "主线" } else { "支线" },
-                    last_touch + 1,
-                ),
-            ));
+    // 文档图 → 共享查询的场景表（阅读序；章序位与 build_scene_chapter_pos 同一口径）
+    let chapter_ids = book_chapter_ids(document);
+    let mut scenes: Vec<crate::thread_activity::PlacedScene> = Vec::new();
+    for (pos, ch_id) in chapter_ids.iter().enumerate() {
+        let sid = StableId::new_unchecked(ch_id);
+        for sc in document.scenes_of_chapter(&sid) {
+            scenes.push(crate::thread_activity::PlacedScene {
+                id: sc.as_str().to_string(),
+                chapter_pos: pos,
+                reading_index: document
+                    .reading_index(sc)
+                    .map_or(scenes.len(), |r| r as usize),
+                title: document.get_scene(sc).and_then(|s| s.title.clone()),
+            });
         }
     }
-    // 沉寂越久越靠前；同沉寂时主线优先
+
+    let analysis = crate::thread_activity::analyze_thread_activity(
+        &crate::thread_activity::ThreadActivityInput {
+            threads: &file.threads,
+            chapter_ids: &chapter_ids,
+            scenes: &scenes,
+            reference_chapter_pos: Some(frontier),
+            entity_names: &std::collections::HashMap::new(),
+        },
+    );
+
+    // 只取沉寂者，压回预警文本（沉寂越久越靠前；同沉寂时主线优先）
+    let mut warnings: Vec<(usize, bool, String)> = analysis
+        .into_iter()
+        .filter(|a| a.dormant)
+        .filter_map(|a| {
+            let d = a.dormant_chapters?;
+            let latest = a.latest.as_ref()?;
+            let line = format!(
+                "  - {}（{}·{}·{}）最近动静在第 {} 章，已沉寂 {d} 章\n",
+                a.title,
+                a.id,
+                a.status,
+                if a.is_main { "主线" } else { "支线" },
+                latest.chapter_no,
+            );
+            Some((d, a.is_main, line))
+        })
+        .collect();
     warnings.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     warnings.into_iter().map(|(_, _, line)| line).collect()
 }
@@ -1450,6 +1446,237 @@ planted_at = "sc_01_1"
         assert!(out.contains("已沉寂 11 章"), "{out}");
         assert!(!out.contains("已沉寂 33 章"), "{out}");
         assert!(!out.contains("第 34 章"), "{out}");
+    }
+
+    /// 预警行逐字格式：一行含标题、ID、状态、主线/支线、章号与沉寂章数
+    #[test]
+    fn prepare_stale_warning_line_verbatim() {
+        let tmp = setup();
+        let dir = tmp.path();
+
+        // 12 章单场景结构，第 1 章埋设主线 → 参照第 12 章沉寂 11 章
+        let mut structure = String::from("[book]\nid = \"b_root\"\ntitle = \"测试\"\nchapters = [");
+        let chapter_ids: Vec<String> = (1..=12).map(|i| format!("ch_{i:02}")).collect();
+        structure.push_str(
+            &chapter_ids
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        structure.push_str("]\n");
+        for (i, ch) in chapter_ids.iter().enumerate() {
+            structure.push_str(&format!(
+                "\n[chapter.{ch}]\ntitle = \"第{}章\"\nscenes = [\"sc_{:02}\"]\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        for i in 1..=12 {
+            structure.push_str(&format!(
+                "\n[scene.sc_{i:02}]\ntitle = \"场景{i}\"\nfragments = []\n"
+            ));
+        }
+        std::fs::write(dir.join("structure.toml"), structure).unwrap();
+        std::fs::write(
+            dir.join("threads.toml"),
+            r#"[[thread]]
+id = "t_stale"
+title = "旧玉佩"
+priority = "main"
+planted_at = "sc_01"
+"#,
+        )
+        .unwrap();
+
+        let tool = PrepareWritingTool::new(ToolContext::new(dir.to_path_buf()));
+        let out = tool
+            .execute(&serde_json::json!({ "scene_id": "sc_12" }))
+            .unwrap();
+        assert!(
+            out.contains("  - 旧玉佩（t_stale·planted·主线）最近动静在第 1 章，已沉寂 11 章\n"),
+            "{out}"
+        );
+    }
+
+    /// 验收序列：第 2 章埋设、参照第 12 章 → 相隔 10、沉寂，Agent 备稿输出预警；
+    /// 补一条第 9 章的角色认知变化（lin 在 sc_09_2 起已知）→ 相隔 3、最近动静
+    /// 指向第 9 章、不再沉寂，预警消失。看板与 Agent 走同一个
+    /// thread_activity::analyze，两侧结论必须同步翻转。
+    #[test]
+    fn prepare_stale_warning_shares_analyze_with_board() {
+        let tmp = setup();
+        let dir = tmp.path();
+
+        // 12 章 × 每章 2 场景
+        let mut structure = String::from("[book]\nid = \"b_root\"\ntitle = \"测试\"\nchapters = [");
+        let chapter_ids: Vec<String> = (1..=12).map(|i| format!("ch_{i:02}")).collect();
+        structure.push_str(
+            &chapter_ids
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        structure.push_str("]\n");
+        for (i, ch) in chapter_ids.iter().enumerate() {
+            let n = i + 1;
+            structure.push_str(&format!(
+                "\n[chapter.{ch}]\ntitle = \"第{n}章\"\nscenes = [\"sc_{n:02}_1\", \"sc_{n:02}_2\"]\n"
+            ));
+        }
+        for n in 1..=12 {
+            for k in 1..=2 {
+                structure.push_str(&format!(
+                    "\n[scene.sc_{n:02}_{k}]\ntitle = \"场景{n}-{k}\"\nfragments = []\n"
+                ));
+            }
+        }
+        std::fs::write(dir.join("structure.toml"), structure).unwrap();
+        std::fs::write(
+            dir.join("entities/characters/lin.toml"),
+            "id = \"lin\"\ndisplay_name = \"林秀\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("threads.toml"),
+            r#"[[thread]]
+id = "t_arc"
+title = "玉佩"
+priority = "main"
+planted_at = "sc_02_1"
+"#,
+        )
+        .unwrap();
+        let paths = story_project_format::ProjectPaths::new(dir);
+
+        // ① 参照第 12 章：相隔 10 ≥ 10 → 看板沉寂，Agent 预警
+        let board =
+            crate::thread_activity::thread_board_overview(&paths, Some("sc_12_1"), None).unwrap();
+        let t = &board.threads[0];
+        assert_eq!(t.id, "t_arc");
+        assert_eq!(
+            (t.status.as_str(), t.dormant_chapters, t.dormant),
+            ("planted", Some(10), true)
+        );
+        assert_eq!(
+            t.latest
+                .as_ref()
+                .map(|l| (l.scene_id.as_str(), l.chapter_no)),
+            Some(("sc_02_1", 2))
+        );
+
+        let tool = PrepareWritingTool::new(ToolContext::new(dir.to_path_buf()));
+        let out = tool
+            .execute(&serde_json::json!({ "scene_id": "sc_12_1" }))
+            .unwrap();
+        assert!(out.contains("伏笔沉寂预警"), "{out}");
+        assert!(
+            out.contains("  - 玉佩（t_arc·planted·主线）最近动静在第 2 章，已沉寂 10 章\n"),
+            "{out}"
+        );
+
+        // ② 补第 9 章角色认知 → 相隔 3、不再沉寂
+        std::fs::write(
+            dir.join("threads.toml"),
+            r#"[[thread]]
+id = "t_arc"
+title = "玉佩"
+priority = "main"
+planted_at = "sc_02_1"
+[[thread.knowledge]]
+observer = { character = "lin" }
+state_timeline = [{ scene = "sc_09_2", state = "known" }]
+"#,
+        )
+        .unwrap();
+
+        let board =
+            crate::thread_activity::thread_board_overview(&paths, Some("sc_12_1"), None).unwrap();
+        let t = &board.threads[0];
+        assert_eq!(
+            (t.dormant_chapters, t.dormant),
+            (Some(3), false),
+            "最近动静指到第 9 章后不再沉寂"
+        );
+        assert_eq!(
+            t.latest
+                .as_ref()
+                .map(|l| (l.scene_id.as_str(), l.chapter_no)),
+            Some(("sc_09_2", 9))
+        );
+        assert_eq!(t.anchors.len(), 2);
+        assert_eq!(t.anchors[1].observer_label.as_deref(), Some("林秀"));
+
+        let tool = PrepareWritingTool::new(ToolContext::new(dir.to_path_buf()));
+        let out = tool
+            .execute(&serde_json::json!({ "scene_id": "sc_12_1" }))
+            .unwrap();
+        assert!(!out.contains("伏笔沉寂预警"), "不再沉寂的线索不预警: {out}");
+    }
+
+    /// 桌面看板与 Agent 备稿对同一场景的沉寂结论一致：
+    /// board 的 dormant 集合（含沉寂章数）== 预警文本里解析出的集合
+    #[test]
+    fn prepare_and_board_agree_on_stale_set() {
+        let tmp = setup();
+        crate::thread_activity::sample_project::write_sample_project(tmp.path());
+        let paths = story_project_format::ProjectPaths::new(tmp.path());
+
+        for scene in ["sc_12_1", "sc_30_1", "sc_09_2"] {
+            let board =
+                crate::thread_activity::thread_board_overview(&paths, Some(scene), None).unwrap();
+            let mut board_rows: Vec<(String, usize)> = board
+                .threads
+                .iter()
+                .filter(|t| t.dormant)
+                .map(|t| (t.id.clone(), t.dormant_chapters.unwrap()))
+                .collect();
+            board_rows.sort();
+
+            let tool = PrepareWritingTool::new(ToolContext::new(tmp.path().to_path_buf()));
+            let out = tool
+                .execute(&serde_json::json!({ "scene_id": scene }))
+                .unwrap();
+            let mut agent_rows = parse_stale_rows(&out);
+            agent_rows.sort();
+
+            assert_eq!(
+                board_rows, agent_rows,
+                "参照 {scene}：看板与 Agent 的沉寂集合应一致"
+            );
+        }
+    }
+
+    /// 从备稿回执的预警块解析 (id, 沉寂章数)。行格式：
+    /// "  - {title}（{id}·{status}·{主线|支线}）最近动静在第 {n} 章，已沉寂 {d} 章"
+    fn parse_stale_rows(out: &str) -> Vec<(String, usize)> {
+        let mut rows = Vec::new();
+        let mut in_block = false;
+        for line in out.lines() {
+            if line.contains("伏笔沉寂预警") {
+                in_block = true;
+                continue;
+            }
+            if !in_block {
+                continue;
+            }
+            if !line.starts_with("  - ") {
+                break; // 预警块结束（下一个区块开始）
+            }
+            let Some((_, after_paren)) = line.split_once('（') else {
+                continue;
+            };
+            let Some((id, _)) = after_paren.split_once('·') else {
+                continue;
+            };
+            let Some((_, digits)) = line.split_once("已沉寂 ") else {
+                continue;
+            };
+            let d: String = digits.chars().take_while(|c| c.is_ascii_digit()).collect();
+            rows.push((id.to_string(), d.parse().unwrap()));
+        }
+        rows
     }
 
     /// brief 模式只针对场景：按章节准备时没有「这一场戏」的核心上下文

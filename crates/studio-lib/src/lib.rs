@@ -30,6 +30,7 @@ mod prompts;
 pub mod scene_index;
 pub mod search;
 pub mod stats;
+pub mod thread_activity;
 pub mod timeline;
 pub mod tools;
 pub mod workflow;
@@ -78,6 +79,12 @@ pub use scene_index::{
 pub use story_ai_runtime::ApiMode;
 pub use story_exporter::ChapterFile;
 pub use story_project_format::{ProjectPaths, StoryMeta};
+pub use thread_activity::{
+    analyze_thread_activity, derive_thread_status, sort_for_board, thread_board_overview,
+    BoardReference, BoardReferenceSource, PlacedScene, ThreadActivity, ThreadActivityInput,
+    ThreadAnchor, ThreadBoardOverview, ThreadThresholds, ThreadTouch, STALE_MAIN_CHAPTERS,
+    STALE_MINOR_CHAPTERS,
+};
 pub use timeline::{
     classify_step, days_from_civil, format_span, format_span_lower, gap_label, is_flashback_scene,
     is_time_diagnostic, last_day_of_month, normalize_ymd, numeric_ordinal, same_time_phrase,
