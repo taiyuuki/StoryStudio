@@ -238,7 +238,8 @@ export const useTimelineStore = defineStore('timeline', () => {
     const loading = ref(false)
     const error = ref('')
 
-    /** 数据过期（索引变了但还没重拉）：视图开着就防抖重拉，关着只标记 */
+    /** 数据过期（索引变了还没重拉，或最近一次重拉失败）：开着就防抖重拉，
+     *  关着等重开或下次变化；界面据此显示「正在更新…」与过期横幅 */
     const stale = ref(false)
 
     const order = ref<TimelineOrder>('story')
@@ -297,6 +298,37 @@ export const useTimelineStore = defineStore('timeline', () => {
         keyword.value = ''
     }
 
+    /** 新索引生效（一次成功加载落地）时对齐筛选：只清「能证实失效」的选择。
+     *  证实依据只有新 overview 自己——章 ID 不在 chapters、卷序号不在 volumes、
+     *  实体 ID 不在 entities、时间序数不在 story 的 dated 组里。这些值原本都取自
+     *  下拉选项，新索引里已无处显示（下拉没有这个选项），留着只会「文案说 A、
+     *  结果没有」；关键词、时间状态、仅看问题这类无法证实失效的，一律保留
+     *  （含恰好零命中，那是筛选语义，不是筛选失效）。 */
+    function reconcileFilters(ov: TimelineOverviewDto): void {
+        const chapterIds = new Set(ov.chapters.map(c => c.id))
+        const volumeOrders = new Set(ov.volumes.map(v => v.order))
+        const entityIds = new Set(ov.entities.map(e => e.id))
+        const timeOrdinals = new Set(ov.story.flatMap(g => g.kind === 'dated' && g.time ? [g.time.ordinal] : []))
+
+        // 章先清：卷的合法性不受章影响，卷章冲突分支只在两者都合法时才走。
+        // 卷以 volumes 为准——那是卷下拉的数据源（outline.toml 声明的全部卷，
+        // 允许还没放章节的空卷），按 chapters 判断会把合法的空卷选择误清
+        if (chapter.value != null && !chapterIds.has(chapter.value)) chapter.value = null
+        if (volume.value != null && !volumeOrders.has(volume.value)) volume.value = null
+
+        // 卷章都还合法但章已换卷：保章清卷——章是更窄的那条意图且仍存在（保住它，
+        // 下拉 / 范围 / 结果都能落在它身上）；反过来保卷清章会让仍有效的章选择凭空消失
+        if (volume.value != null && chapter.value != null) {
+            const picked = ov.chapters.find(c => c.id === chapter.value)
+            if (picked && picked.volumeOrder !== volume.value) volume.value = null
+        }
+
+        if (character.value != null && !entityIds.has(character.value)) character.value = null
+        if (pov.value != null && !entityIds.has(pov.value)) pov.value = null
+        if (timeFrom.value != null && !timeOrdinals.has(timeFrom.value)) timeFrom.value = null
+        if (timeTo.value != null && !timeOrdinals.has(timeTo.value)) timeTo.value = null
+    }
+
     // ── 时间问题集合（只来自编译结果，前端绝不自行判断某问题是否算数） ──
     /** timeRelated 诊断按 scenes 归到各场景；ok === false（解析失败）为空集合 */
     const issuesByScene = computed<Map<string, DiagDto[]>>(() => {
@@ -348,6 +380,13 @@ export const useTimelineStore = defineStore('timeline', () => {
         // 这次请求读的是第几版索引：回执到达时索引已经变过，说明数据是修改之前算的，
         // 不能拿它清掉过期标记——哪怕视图关着、没有更新的请求接手
         const version = workspace.indexVersion
+
+        // 真正发起加载，挂着的防抖重拉就没有存在意义了：这次读的就是当前版本
+        if (reloadTimer) {
+            clearTimeout(reloadTimer)
+            reloadTimer = null
+        }
+
         loading.value = true
         error.value = ''
         try {
@@ -355,12 +394,15 @@ export const useTimelineStore = defineStore('timeline', () => {
             if (!current()) return
             overview.value = data
             stale.value = workspace.indexVersion !== version
+            reconcileFilters(data) // 新索引生效：清掉失效的筛选（合法筛选原样保留）
         }
         catch(err) {
 
-            // 失败保留旧数据，界面上给出错误与重试
+            // 失败保留旧数据，但绝不能静默：标过期 + 记原因，界面给出横幅与重试。
+            // 不自动再发——重试只在用户点重试、索引再变、重开视图时发生
             if (!current()) return
             error.value = (err as Error).message
+            stale.value = true
         }
         finally {
             if (current()) loading.value = false
@@ -373,22 +415,42 @@ export const useTimelineStore = defineStore('timeline', () => {
         if (reloadTimer) clearTimeout(reloadTimer)
         reloadTimer = setTimeout(() => {
             reloadTimer = null
+            if (!ui.timelineOpen) return // 关着不自动重拉：重开时 open watcher 见过期立即拉
+            if (!stale.value) return // 已有请求把当前版本拉回来了：这次意图已达成
+
+            // 在途请求不重复发：等它落地（成功清过期 / 失败保留过期），
+            // 落地后仍过期就再等一个防抖窗口补拉
+            if (loading.value) {
+                scheduleReload()
+
+                return
+            }
             void load()
         }, 150)
     }
 
-    // 视图打开：没有数据或已过期 → 立即拉取
+    // 视图打开：没有数据或已过期 → 立即拉取（过期含刷新失败：重开必须重试）
     watch(() => ui.timelineOpen, open => {
         if (!open || !workspace.root) return
+
+        // 在途请求不重复发；但「开着 + 在途 + 过期」的回执可能早于更新的修改，落地后
+        // 仍然过期——裸 return 会把这个状态永久留在界面上（无提示也无横幅）。排一次
+        // 防抖补拉把不变量接住：到点时不再过期就什么都不做，仍过期就补拉，仍在途就继续等
+        if (loading.value) {
+            scheduleReload()
+
+            return
+        }
         if (!overview.value || stale.value) void load()
     })
 
-    // 索引变化：打开时防抖重拉（重拉中旧内容保留不闪空）；未打开只标过期
+    // 索引变化：旧数据立即失效——开着关着都立刻标过期（同步 flush，不给「开着时
+    // 从不标过期」留窗口）；开着再防抖重拉（重拉中旧内容保留不闪空），关着等重开
     watch(() => workspace.indexVersion, () => {
         if (!workspace.root) return
+        stale.value = true
         if (ui.timelineOpen) scheduleReload()
-        else stale.value = true
-    })
+    }, { flush: 'sync' })
 
     // 切换会话：换了项目，或同一项目重开（恢复存档后磁盘内容可能已不同）——数据、
     // 筛选、选中与滚动记忆清空，视图开着就重新加载；在途回执由纪元守卫作废

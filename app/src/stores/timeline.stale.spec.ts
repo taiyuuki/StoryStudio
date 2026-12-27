@@ -304,3 +304,273 @@ describe('时间线加载竞态', () => {
         expect(t.stale).toBe(false)
     })
 })
+
+// ── 刷新失败与过期提示 ──────────────────────────────────
+// 缺陷：视图开着时索引变化从不标过期，刷新失败只写 error 不动 stale——旧数据被静默
+// 当作新数据展示，关掉再打开也不重拉。这一组钉住修复后的语义：索引一变旧数据立即
+// 失效；失败保留旧内容但必须带着过期标记与原因；重试 / 索引再变 / 重开视图之外
+// 不自动发请求；在途不重复发。
+
+describe('刷新失败与过期提示', () => {
+
+    /** 已成功加载一次，随后让下一次重拉失败：站在「有旧内容的失败」上 */
+    async function bootLoadedThenFailing() {
+        vi.useFakeTimers()
+        const { ws, t, ui } = await boot()
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        pending[0](book('初版'))
+        await vi.advanceTimersByTimeAsync(0)
+        bridge.invoke.mockImplementation((cmd: string) =>
+            cmd === 'timeline_overview'
+                ? Promise.reject(new Error('索引读不出来'))
+                : Promise.reject(new Error(`unexpected: ${cmd}`)))
+        ws.indexVersion++ // 立刻标过期并防抖重拉 → 撞上失败
+        await vi.advanceTimersByTimeAsync(200)
+
+        expect(t.overview?.bookTitle).toBe('初版') // 旧数据保留
+        expect(t.error).toBe('Error: 索引读不出来')
+        expect(t.stale).toBe(true) // 失败也算过期：界面要提示，重开要重试
+
+        return { ws, t, ui }
+    }
+
+    /** 失败之后把后端换回「排队式」成功回执，供后续用例手动放行 */
+    function queueSuccesses(): void {
+        bridge.invoke.mockImplementation((cmd: string) => {
+            if (cmd !== 'timeline_overview') return Promise.reject(new Error(`unexpected: ${cmd}`))
+
+            return new Promise(resolve => { pending.push(resolve) })
+        })
+    }
+
+    it('索引一变立即使旧数据失效：视图开着也立刻标过期，不等回执也不等防抖', async() => {
+        vi.useFakeTimers()
+        const { ws, t, ui } = await boot()
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        pending[0](book('初版'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.stale).toBe(false)
+
+        ws.indexVersion++
+        expect(t.stale).toBe(true) // 同一拍生效：开着关着都一样
+        expect(t.overview?.bookTitle).toBe('初版') // 旧内容保留不闪空
+
+        await vi.advanceTimersByTimeAsync(200) // 防抖到期重拉
+        expect(pending).toHaveLength(2)
+        pending[1](book('改后'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.stale).toBe(false)
+    })
+
+    it('刷新失败后不自动重试：等待期间不发新请求', async() => {
+        const { t } = await bootLoadedThenFailing()
+        const after = requests()
+        await vi.advanceTimersByTimeAsync(1500)
+        expect(requests()).toBe(after) // 只有用户重试 / 索引再变 / 重开视图才再发
+        expect(t.stale).toBe(true)
+        expect(t.error).not.toBe('')
+    })
+
+    it('失败后索引再变：防抖补拉一次，成功后错误与过期一起消失', async() => {
+        const { ws, t } = await bootLoadedThenFailing()
+        pending = [] // 只数失败之后补发的请求
+        queueSuccesses()
+
+        ws.indexVersion++ // 又一次修改
+        await vi.advanceTimersByTimeAsync(200)
+        expect(pending).toHaveLength(1) // 恰好一次
+        pending[0](book('改后'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.overview?.bookTitle).toBe('改后')
+        expect(t.error).toBe('')
+        expect(t.stale).toBe(false)
+    })
+
+    it('失败后重开视图：立即重拉（过期含失败后），成功后提示消失', async() => {
+        const { t, ui } = await bootLoadedThenFailing()
+        pending = [] // 只数重开之后的请求
+        queueSuccesses()
+
+        ui.timelineOpen = false
+        await vi.advanceTimersByTimeAsync(0)
+        ui.timelineOpen = true // 重开：过期（含失败后）→ 立即拉，不等防抖
+        await vi.advanceTimersByTimeAsync(0)
+        expect(pending).toHaveLength(1)
+        pending[0](book('改后'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.overview?.bookTitle).toBe('改后')
+        expect(t.error).toBe('')
+        expect(t.stale).toBe(false)
+    })
+
+    it('失败后同路径 openRoot（恢复存档）：错误与过期不跨会话残留，视图开着自动重拉', async() => {
+        vi.useFakeTimers()
+        const disk = { title: '恢复前' }
+        const { ws, t, ui } = await bootViaApi(disk)
+        const base = bridge.invoke.getMockImplementation()
+        let failedOnce = false
+        bridge.invoke.mockImplementation((cmd: string, args: { sceneId?: string } = {}) => {
+            if (cmd === 'timeline_overview' && !failedOnce) {
+                failedOnce = true
+
+                return Promise.reject(new Error('索引读不出来'))
+            }
+
+            return base!(cmd, args)
+        })
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.error).toBe('Error: 索引读不出来')
+        expect(t.stale).toBe(true)
+        expect(t.overview).toBeNull() // 首次失败：没有旧数据可保留
+
+        disk.title = '恢复后'
+        await ws.openRoot('/book') // GitPanel 恢复存档的写法：同一路径重开
+        expect(t.error).toBe('') // 上一会话的错误不残留
+        expect(t.stale).toBe(false)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(pending).toHaveLength(1) // 新会话自己的加载
+        pending[0](book('恢复后'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.overview?.bookTitle).toBe('恢复后')
+    })
+
+    it('换项目：旧项目的错误、过期标记与旧数据都不残留', async() => {
+        const { ws, t, ui } = await bootLoadedThenFailing()
+        ui.timelineOpen = false // 关着换项目：不发新请求，正好看清「不残留」
+        await vi.advanceTimersByTimeAsync(0)
+        ws.root = '/book2'
+        await nextTick()
+        expect(t.overview).toBeNull()
+        expect(t.error).toBe('')
+        expect(t.stale).toBe(false)
+        expect(t.loading).toBe(false)
+    })
+
+    it('重拉在途时索引又变：在途不重复发，早于修改的回执不清过期，落地后再补拉', async() => {
+        vi.useFakeTimers()
+        const { ws, t, ui } = await boot()
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        pending[0](book('初版'))
+        await vi.advanceTimersByTimeAsync(0)
+
+        ws.indexVersion++ // 第一次修改：防抖重拉
+        await vi.advanceTimersByTimeAsync(200)
+        expect(pending).toHaveLength(2)
+
+        ws.indexVersion++ // 第二次修改落在重拉在途时
+        const before = requests()
+        await vi.advanceTimersByTimeAsync(300)
+        expect(requests()).toBe(before) // 在途不重复发
+
+        pending[1](book('第一次修改的回执')) // 它早于第二次修改
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.overview?.bookTitle).toBe('第一次修改的回执')
+        expect(t.stale).toBe(true) // 不能清过期
+
+        await vi.advanceTimersByTimeAsync(200) // 落地后补拉一次
+        expect(pending).toHaveLength(3)
+        pending[2](book('第二次修改之后'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.overview?.bookTitle).toBe('第二次修改之后')
+        expect(t.stale).toBe(false)
+    })
+
+    it('请求在途时关掉视图、期间索引又变、落地前重开：落地后补拉一次，最终拿到修改之后的数据', async() => {
+        vi.useFakeTimers()
+        const { ws, t, ui } = await boot()
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        pending[0](book('初版'))
+        await vi.advanceTimersByTimeAsync(0)
+
+        ws.indexVersion++ // 修改 1：150ms 后重拉在途
+        await vi.advanceTimersByTimeAsync(200)
+        expect(pending).toHaveLength(2)
+
+        ui.timelineOpen = false // 在途时关掉
+        await vi.advanceTimersByTimeAsync(0) // 让「关」先被 watcher 看见（同一拍内开关会被合并）
+        ws.indexVersion++ // 修改 2：视图关着，不排防抖
+        ui.timelineOpen = true // 落地前重开：在途不重复发，但必须排下后续补拉
+
+        pending[1](book('修改1')) // 回执落地：发起在修改 2 之前，清不掉过期
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.overview?.bookTitle).toBe('修改1')
+        expect(t.stale).toBe(true)
+
+        await vi.advanceTimersByTimeAsync(200) // 防抖到期：补拉恰好一次
+        expect(requests()).toBe(3)
+        pending[2](book('修改2'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.overview?.bookTitle).toBe('修改2')
+        expect(t.stale).toBe(false)
+        expect(t.loading).toBe(false)
+    })
+
+    it('同样的关 / 变 / 重开，但在途回执落地时版本没有变：不得多发请求', async() => {
+        vi.useFakeTimers()
+        const { ws, t, ui } = await boot()
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        pending[0](book('初版'))
+        await vi.advanceTimersByTimeAsync(0)
+
+        ws.indexVersion++ // 修改 1：防抖重拉在途
+        await vi.advanceTimersByTimeAsync(200)
+        expect(pending).toHaveLength(2)
+
+        ui.timelineOpen = false
+        await vi.advanceTimersByTimeAsync(0) // 让「关」先被 watcher 看见
+        ui.timelineOpen = true // 关了马上重开（没有新修改）：补拉排上了
+        pending[1](book('修改1')) // 它读的就是当前版本：落地即不再过期
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.overview?.bookTitle).toBe('修改1')
+        expect(t.stale).toBe(false)
+
+        await vi.advanceTimersByTimeAsync(300) // 补拉到点：不再过期，什么都不做
+        expect(requests()).toBe(2)
+    })
+
+    it('防抖到点时视图已关：不在后台拉取，重开时立即拉', async() => {
+        vi.useFakeTimers()
+        const { ws, t, ui } = await boot()
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        pending[0](book('初版'))
+        await vi.advanceTimersByTimeAsync(0)
+        const afterFirst = requests()
+
+        ws.indexVersion++ // 修改：排上防抖
+        ui.timelineOpen = false // 到点之前关掉
+        await vi.advanceTimersByTimeAsync(300)
+        expect(requests()).toBe(afterFirst) // 到点时视图关着：放弃，不在后台拉
+        expect(t.stale).toBe(true)
+
+        ui.timelineOpen = true // 重开：过期 → 立即拉
+        await vi.advanceTimersByTimeAsync(0)
+        expect(requests()).toBe(afterFirst + 1)
+        pending[1](book('改后'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(t.stale).toBe(false)
+    })
+
+    it('防抖窗口内索引连变：只补拉一次', async() => {
+        vi.useFakeTimers()
+        const { ws, ui } = await boot()
+        ui.timelineOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        pending[0](book('初版'))
+        await vi.advanceTimersByTimeAsync(0)
+        const before = requests()
+
+        ws.indexVersion++
+        ws.indexVersion++
+        await vi.advanceTimersByTimeAsync(149)
+        expect(requests()).toBe(before) // 窗口内不发
+        await vi.advanceTimersByTimeAsync(1)
+        expect(requests()).toBe(before + 1) // 恰好一次
+    })
+})
