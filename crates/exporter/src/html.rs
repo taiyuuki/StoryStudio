@@ -22,15 +22,18 @@
 //!
 //! 正文渲染（手写 Markdown 子集，无新依赖，确定性行为）：
 //!
-//! - 按行渲染：「一行一段」——空行只是段落分隔不产生元素，其余非空行渲染为块级元素
-//! - 行内语法：`**x**` / `__x__` → `<strong>`；`*x*` / `_x_` → `<em>`；
-//!   `~~x~~` → `<del>`；`` `x` `` → `<code>`；`[文字](URL)` → URL 安全时 `<a>`（否则只留
-//!   文字）；`![替代文字](URL)` → 绝不输出 `<img>`，按链接处理
+//! - 按行渲染：「一行一段」——空行只是段落分隔不产生元素，其余非空行渲染为块级元素；
+//!   行内渲染结果为空的行（如 `[]()`）不产生任何元素，避免空 `<p>`
+//! - 行内语法：`***x***` / `___x___` → `<strong><em>`；`**x**` / `__x__` → `<strong>`；
+//!   `*x*` / `_x_` → `<em>`；`~~x~~` → `<del>`；`` `x` `` → `<code>`；
+//!   `[文字](URL)` → URL 安全时 `<a>`（否则只留文字）；`![替代文字](URL)` → 绝不输出
+//!   `<img>`，按链接处理
 //! - 安全 URL 白名单：`http:` / `https:` / `mailto:` / `#片段` / 无 scheme 的相对路径；
 //!   其余 scheme（含 `javascript:` / `data:` / `vbscript:` / `file:` 以及大小写、空白、
 //!   制表符混淆变体）一律视为不安全，只输出链接文字；URL 写入属性值前整体转义
-//! - 行首 `#{1,6} ` 标题降级为 `<p class="body-heading"><strong>标题文字</strong></p>`，
-//!   不产生 h1/h2/h3（书名 h1 / 章节 h2 / 场景 h3 的层级不被正文破坏）
+//! - 行首 `#{1,6} ` 标题降级为 `<p class="body-heading"><strong>标题文字</strong></p>`
+//!   （标题文字同样走行内渲染，嵌套在外层 strong 内），不产生 h1/h2/h3
+//!   （书名 h1 / 章节 h2 / 场景 h3 的层级不被正文破坏）
 //! - 分隔线（3 个以上 `-` / `*` / `_`，可含空格）→ `<hr>`；场景分隔用
 //!   `<hr class="scene-break">`
 //! - 围栏代码块、引用块、列表等不实现，遇到时按普通文字段落转义显示；
@@ -64,6 +67,7 @@ const CSS: &str = r#":root {
   --ink: #1c1c1c;
   --muted: #595959;
   --rule: #c9c9c9;
+  --link: #1a4d8f;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -71,6 +75,7 @@ const CSS: &str = r#":root {
     --ink: #d6d2cb;
     --muted: #97918a;
     --rule: #3d3d3d;
+    --link: #7fb4e6;
   }
 }
 * {
@@ -110,6 +115,7 @@ p.toc-heading {
   font-size: 1.1em;
   margin: 0 0 1em;
   overflow-wrap: anywhere;
+  text-indent: 0;
 }
 ol.toc-list {
   list-style: none;
@@ -169,6 +175,10 @@ p.body-heading {
   overflow-wrap: anywhere;
   break-after: avoid;
 }
+main.book-body p a {
+  color: var(--link);
+  text-decoration: underline;
+}
 hr {
   border: none;
   border-top: 1px solid var(--rule);
@@ -202,6 +212,10 @@ ul.character-list li {
   margin: 0.3em 0;
   overflow-wrap: anywhere;
 }
+p.appendix-empty {
+  text-indent: 0;
+  color: var(--muted);
+}
 @media (max-width: 600px) {
   body {
     padding: 1.25rem 0.9rem 3rem;
@@ -225,7 +239,8 @@ ul.character-list li {
     padding: 0;
     font-size: 12pt;
   }
-  a {
+  a,
+  main.book-body p a {
     text-decoration: none;
     color: inherit;
   }
@@ -459,6 +474,7 @@ fn is_safe_url(url: &str) -> bool {
 // ============================================================================
 
 /// 渲染场景正文：非空行渲染为块级元素，仅空白的行只是段落分隔。
+/// 行内渲染结果为空的行（如 `[]()`）不产生任何元素，避免空 `<p>`。
 fn render_body(body: &str, out: &mut String) {
     for line in body.lines() {
         if line.trim().is_empty() {
@@ -469,14 +485,24 @@ fn render_body(body: &str, out: &mut String) {
             continue;
         }
         if let Some(heading) = line_heading_text(line) {
-            // Markdown 标题降级：不产生 h1/h2/h3，保持文档层级由书名/章节/场景持有
-            out.push_str("<p class=\"body-heading\"><strong>");
-            push_escaped(out, heading.trim());
-            out.push_str("</strong></p>\n");
+            // Markdown 标题降级：不产生 h1/h2/h3，保持文档层级由书名/章节/场景持有。
+            // 标题文字同样走行内渲染（嵌套在外层 strong 内），与段落行为一致。
+            let mut rendered = String::new();
+            render_inline(heading.trim(), &mut rendered);
+            if !rendered.is_empty() {
+                out.push_str("<p class=\"body-heading\"><strong>");
+                out.push_str(&rendered);
+                out.push_str("</strong></p>\n");
+            }
+            continue;
+        }
+        let mut rendered = String::new();
+        render_inline(line, &mut rendered);
+        if rendered.is_empty() {
             continue;
         }
         out.push_str("<p>");
-        render_inline(line, out);
+        out.push_str(&rendered);
         out.push_str("</p>\n");
     }
 }
@@ -550,7 +576,8 @@ fn render_inline_chars(chars: &[char], out: &mut String) {
             }
         }
 
-        // 成对包裹标记：**x** / __x__ / *x* / _x_ / ~~x~~ / `x`
+        // 成对包裹标记：***x*** / ___x___ / **x** / __x__ / *x* / _x_ / ~~x~~ / `x`
+        // （三字符标记优先于双字符，避免 ***粗斜体*** 被拆成 *<strong>…</strong>*）
         if let Some(marker) = opening_marker(chars, i) {
             let mlen = marker.chars().count();
             // `_` 系标记的 intraword 保护（借鉴 CommonMark）：
@@ -561,16 +588,20 @@ fn render_inline_chars(chars: &[char], out: &mut String) {
             // flanking：开标记后不能是空白
             if open_ok && chars.get(i + mlen).is_some_and(|c| !c.is_whitespace()) {
                 if let Some(close) = find_closing_marker(chars, i + mlen, marker, guard) {
-                    let tag = match marker {
-                        "**" | "__" => "strong",
-                        "*" | "_" => "em",
-                        "~~" => "del",
-                        "`" => "code",
+                    // 标签由外到内嵌套输出（三连 = strong 包 em）
+                    let tags: &[&str] = match marker {
+                        "***" | "___" => &["strong", "em"],
+                        "**" | "__" => &["strong"],
+                        "*" | "_" => &["em"],
+                        "~~" => &["del"],
+                        "`" => &["code"],
                         _ => unreachable!("未知标记"),
                     };
-                    out.push('<');
-                    out.push_str(tag);
-                    out.push('>');
+                    for tag in tags {
+                        out.push('<');
+                        out.push_str(tag);
+                        out.push('>');
+                    }
                     if marker == "`" {
                         // 行内代码：内容纯转义，不递归渲染行内语法
                         let inner: String = chars[i + mlen..close].iter().collect();
@@ -578,9 +609,11 @@ fn render_inline_chars(chars: &[char], out: &mut String) {
                     } else {
                         render_inline_chars(&chars[i + mlen..close], out);
                     }
-                    out.push_str("</");
-                    out.push_str(tag);
-                    out.push('>');
+                    for tag in tags.iter().rev() {
+                        out.push_str("</");
+                        out.push_str(tag);
+                        out.push('>');
+                    }
                     i = close + mlen;
                     continue;
                 }
@@ -629,9 +662,10 @@ fn split_link_at(chars: &[char], i: usize) -> Option<(usize, usize, usize, usize
     Some((text_end, url_start, url_end, url_end + 1))
 }
 
-/// 位置 `i` 处的成对包裹标记（双字符优先，避免 `**` 被当成两个 `*`）
+/// 位置 `i` 处的成对包裹标记（长标记优先：三字符先于双字符，双字符先于单字符，
+/// 避免 `***` 被当成 `**`、`**` 被当成两个 `*`）
 fn opening_marker(chars: &[char], i: usize) -> Option<&'static str> {
-    const MARKERS: [&str; 6] = ["**", "__", "~~", "*", "_", "`"];
+    const MARKERS: [&str; 8] = ["***", "___", "**", "__", "~~", "*", "_", "`"];
     MARKERS
         .iter()
         .find(|m| {
@@ -824,8 +858,15 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 锚点检查辅助
+    // 检查辅助
     // -----------------------------------------------------------------------
+
+    /// 提取内嵌 `<style>` 段（含起始标签，不含结束标签）
+    fn style_section(html: &str) -> &str {
+        let start = html.find("<style>").expect("缺少 <style>");
+        let end = html.find("</style>").expect("缺少 </style>");
+        &html[start..end]
+    }
 
     /// 收集文档中所有 `id="..."` 值（CSS 内无 `id="` 字样，不会误收集）
     fn collect_ids(html: &str) -> Vec<&str> {
@@ -1551,6 +1592,63 @@ mod tests {
     }
 
     #[test]
+    fn export_html_triple_marker_renders_strong_em() {
+        let mut ir = StoryIR::new();
+        add_book(&mut ir, "b_001", "测试");
+        put_chapter(&mut ir, "ch_01", "章节");
+        set_children(&mut ir, "b_001", &["ch_01"]);
+        put_scene(
+            &mut ir,
+            "sc_01",
+            "ch_01",
+            None,
+            &[
+                "***粗斜体***一闪",
+                "___下划粗斜___",
+                "**粗体**与*斜体*依旧",
+                // 三连找不到闭标记时回退到双连：首个 `*` 按文字保留
+                "***未闭合**尾",
+            ],
+        );
+        set_children(&mut ir, "ch_01", &["sc_01"]);
+
+        let output = export_default(&ir);
+        let html = &output.content;
+
+        assert!(html.contains("<p><strong><em>粗斜体</em></strong>一闪</p>"));
+        assert!(html.contains("<p><strong><em>下划粗斜</em></strong></p>"));
+        assert!(html.contains("<p><strong>粗体</strong>与<em>斜体</em>依旧</p>"));
+        // `***未闭合**`：三连失败回退，`**未闭合**` 成对，残余按行内结构输出
+        assert!(html.contains("<p>*<strong>未闭合</strong>尾</p>"));
+    }
+
+    #[test]
+    fn export_html_empty_link_line_produces_no_empty_paragraph() {
+        let mut ir = StoryIR::new();
+        add_book(&mut ir, "b_001", "测试");
+        put_chapter(&mut ir, "ch_01", "章节");
+        set_children(&mut ir, "b_001", &["ch_01"]);
+        put_scene(
+            &mut ir,
+            "sc_01",
+            "ch_01",
+            None,
+            &["[]()", "前后行", "[](#x)"],
+        );
+        set_children(&mut ir, "ch_01", &["sc_01"]);
+
+        let output = export_default(&ir);
+        let html = &output.content;
+
+        // `[]()` 行内渲染为空 → 整行不产生任何元素，不输出空 <p>
+        assert!(!html.contains("<p></p>"));
+        assert_eq!(html.matches("<p>").count(), 2);
+        assert!(html.contains("<p>前后行</p>"));
+        // 空文字的安全锚点链接仍输出（段落非空）
+        assert!(html.contains("<a href=\"#x\" rel=\"noopener noreferrer\"></a>"));
+    }
+
+    #[test]
     fn export_html_body_heading_demoted() {
         let mut ir = StoryIR::new();
         add_book(&mut ir, "b_001", "测试");
@@ -1581,6 +1679,62 @@ mod tests {
     }
 
     #[test]
+    fn export_html_body_heading_inline_rendering() {
+        let mut ir = StoryIR::new();
+        add_book(&mut ir, "b_001", "测试");
+        put_chapter(&mut ir, "ch_01", "章节");
+        set_children(&mut ir, "b_001", &["ch_01"]);
+        put_scene(
+            &mut ir,
+            "sc_01",
+            "ch_01",
+            None,
+            &[
+                "# 带强调 **粗**与[链接](https://e.com/a)行",
+                "## 转义 <b>保持</b>",
+            ],
+        );
+        set_children(&mut ir, "ch_01", &["sc_01"]);
+
+        let output = export_default(&ir);
+        let html = &output.content;
+
+        // 标题文字走行内渲染（嵌套在外层 strong 内），与段落行为一致
+        assert!(html.contains(
+            "<p class=\"body-heading\"><strong>带强调 <strong>粗</strong>与<a href=\"https://e.com/a\" rel=\"noopener noreferrer\">链接</a>行</strong></p>"
+        ));
+        // 原始 HTML 在标题内仍按文字转义
+        assert!(html.contains(
+            "<p class=\"body-heading\"><strong>转义 &lt;b&gt;保持&lt;/b&gt;</strong></p>"
+        ));
+    }
+
+    #[test]
+    fn export_html_css_link_theme_and_indent_rules() {
+        let ir = make_test_ir();
+        let output = export_default(&ir);
+        let style = style_section(&output.content);
+
+        // --link 变量：浅色墨蓝、暗色浅蓝（正文链接随主题可读）
+        assert!(style.contains("--link: #1a4d8f;"), "缺少浅色 --link 变量");
+        assert!(style.contains("--link: #7fb4e6;"), "缺少暗色 --link 变量");
+        // 正文链接跟随主题变量并带下划线；目录链接保持 inherit
+        assert!(style.contains(
+            "main.book-body p a {\n  color: var(--link);\n  text-decoration: underline;\n}"
+        ));
+        assert!(style.contains("ol.toc-list a {\n  color: inherit;"));
+        // 目录标题与附录占位取消段首缩进（不继承 p 的 text-indent: 2em）
+        assert!(style.contains(
+            "p.toc-heading {\n  text-align: center;\n  font-size: 1.1em;\n  margin: 0 0 1em;\n  overflow-wrap: anywhere;\n  text-indent: 0;\n}"
+        ));
+        assert!(style.contains("p.appendix-empty {\n  text-indent: 0;\n  color: var(--muted);\n}"));
+        // 打印样式以同特异性选择器覆盖正文链接（无下划线、继承文字色）
+        assert!(style.contains(
+            "a,\n  main.book-body p a {\n    text-decoration: none;\n    color: inherit;\n  }"
+        ));
+    }
+
+    #[test]
     fn export_html_horizontal_rules() {
         let mut ir = StoryIR::new();
         add_book(&mut ir, "b_001", "测试");
@@ -1604,8 +1758,8 @@ mod tests {
         assert!(html.contains("<p>--</p>"));
         // 含文字的行不是分隔线，按行内渲染
         assert!(html.contains("<p>- - 文字</p>"));
-        // `***分**` 按嵌套解析：外层 strong，不成对的 `*` 在内容中转义原样保留
-        assert!(html.contains("<p><strong>*分</strong>隔</p>"));
+        // `***分**`：三连找不到闭标记时回退——首个 `*` 按文字保留，`**分**` 正常成对
+        assert!(html.contains("<p>*<strong>分</strong>隔</p>"));
     }
 
     // -----------------------------------------------------------------------
@@ -1643,7 +1797,7 @@ mod tests {
         assert!(!html.contains("url("));
         // 恰好一个 <style>，且其中不引用远程资源
         assert_eq!(html.matches("<style>").count(), 1);
-        let style = &html[html.find("<style>").unwrap()..html.find("</style>").unwrap()];
+        let style = style_section(html);
         assert!(!style.to_lowercase().contains("http"));
         assert!(!style.contains("@import"));
         assert!(!style.contains("url("));
