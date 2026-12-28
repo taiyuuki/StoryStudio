@@ -97,9 +97,7 @@ async function exportWhole() {
 }
 
 async function exportByChapter() {
-
-    // HTML 本轮为单文件整本导出，不支持按章（按钮已禁用，此处兜底防误触发）
-    if (busy.value || isHtml.value) return
+    if (busy.value || isHtml.value) return // HTML 本轮为单文件整本导出，不支持按章（按钮已禁用，此处兜底防误触发）
     if (!store.root) return
     const s = snapshotOptions()
     busy.value = true
@@ -227,18 +225,13 @@ async function revealLast() {
         class="ink-btn"
         style="width: 100%"
         data-action="export-chapter"
+        :title="isHtml ? 'HTML 为单文件整本导出，暂不支持按章导出' : undefined"
         :disabled="busy || isHtml"
         @click="exportByChapter"
       >
         <i class="fa-solid fa-layer-group" />
         按章导出
       </button>
-      <p
-        v-if="isHtml"
-        class="ep-chapter-note"
-      >
-        HTML 为单文件整本导出，暂不支持按章导出。
-      </p>
     </div>
 
     <div
@@ -287,7 +280,7 @@ async function revealLast() {
     border-color 0.2s,
     background 0.2s;
 
-  &:hover {
+  &:not(:disabled):hover {
     color: var(--ink-main);
   }
 
@@ -335,12 +328,6 @@ async function revealLast() {
     flex: 1;
     min-width: 0;
   }
-}
-
-.ep-chapter-note {
-  margin: 0;
-  font-size: 11px;
-  color: var(--ink-muted);
 }
 
 .ep-last {

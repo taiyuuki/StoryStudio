@@ -260,12 +260,20 @@ it('选中 HTML：隐藏「段首缩进」，HTML 说明气泡出现，其余选
     expect(helpTips(root)).toHaveLength(2) // 追加 HTML 导出说明
 })
 
-it('HTML 下「按章导出」禁用，绕过禁用直调也不发任何导出命令', async() => {
+it('HTML 下「按章导出」禁用（原因在悬停提示），绕过禁用直调也不发任何导出命令', async() => {
     const { root } = await mountPanel()
+    const hasNoteNode = () => descendants(root).some(n => hasClass(n, 'ep-chapter-note'))
+
+    // Markdown 下：无悬停提示，也没有任何常驻说明节点
+    expect(chapterButton(root)!.props.title).toBeUndefined()
+    expect(hasNoteNode()).toBe(false)
+
     clickFormat(root, 'html')
     await settle()
 
     expect(chapterButton(root)!.props.disabled, 'HTML 下按章导出应禁用').toBe(true)
+    expect(String(chapterButton(root)!.props.title)).toContain('暂不支持按章导出')
+    expect(hasNoteNode()).toBe(false) // 禁用原因只进气泡与悬停提示，不落常驻文字
 
     clickChapter(root)
     await settle()
