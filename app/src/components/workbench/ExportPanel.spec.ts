@@ -1,0 +1,511 @@
+// @vitest-environment merge-test
+// 导出面板 — HTML 格式接入与导出流程回归（Vue 自定义渲染器挂真实组件）
+//
+// Vitest 跑在 Node、没有 DOM：用 merge-test 环境生成客户端 render 函数，把
+// ExportPanel 挂到自带的宿主节点上，直接调用编译产物放在节点上的事件处理器
+// 来模拟点击、读取节点 props 断言禁用状态。钉住的行为：HTML 整本导出走
+// export_html 且「后端产出 → 保存对话框 → 写盘 → 提示」成一条龙；HTML 不
+// 支持按章（按钮禁用、绕过禁用直调也不发分章命令）；点击导出瞬间对格式 /
+// 项目 / 选项做快照（导出中切换格式不得错配对话框）；取消 / 失败 / 重复点
+// 击的边界；Markdown / TXT 的行为与改动前一致。
+//
+// 说明：宿主节点的写法参考 ThreadPanel.board-entry.spec.ts 的极简 HostNode
+// （那份文件不归本任务所有，这里独立实现一份，不从它 import）。
+import { createRenderer, defineComponent, h, nextTick } from 'vue'
+import { beforeEach, expect, it, onTestFinished, vi } from 'vitest'
+
+const bridge = vi.hoisted(() => ({
+    invoke: vi.fn(),
+    listen: vi.fn(),
+    save:   vi.fn(),
+    open:   vi.fn(),
+    reveal: vi.fn(),
+
+    // 脚本里的 ElMessage 经 AutoImport 的 ElementPlusResolver 落到 element-plus/es，
+    // 模板组件走同一入口；两个入口共享同一组桩，断言只用这一份
+    msg: { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
+}))
+
+// ui store 在模块加载期就读 localStorage（persist 配置）：必须先于 import 打桩。
+// 本文件不会 unstubAllGlobals，打一次桩即可全程使用
+vi.hoisted(() => {
+    vi.stubGlobal('localStorage', {
+        getItem:    () => null,
+        setItem:    () => {},
+        removeItem: () => {},
+        clear:      () => {},
+    })
+})
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: bridge.listen }))
+vi.mock('@tauri-apps/plugin-dialog', () => ({ save: bridge.save, open: bridge.open }))
+vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemInDir: bridge.reveal }))
+vi.mock('element-plus', () => ({
+    ElMessage:    bridge.msg,
+    ElMessageBox: {},
+}))
+
+// ElSwitch / ElPopover / ElMessage 经 unplugin（AutoImport + Components）解析为
+// element-plus/es 的命名导入 + 各自的样式入口；样式表在 Node 里解析不了（也不
+// 影响交互契约），mock 掉（HelpTip 的气泡还牵 tooltip / base 两个样式入口，见
+// HelpTip.vue 顶部注释）。ElPopover 依赖布局 API 与 teleport，按
+// HelpTip.mount.spec 的契约给个替身（收起时只渲染参照元素）；ElSwitch 给个可
+// 点击切换的替身来驱动 v-model。
+vi.mock('element-plus/es/components/switch/style/css', () => ({}))
+vi.mock('element-plus/es/components/popover/style/css', () => ({}))
+vi.mock('element-plus/es/components/tooltip/style/css', () => ({}))
+vi.mock('element-plus/es/components/base/style/css', () => ({}))
+vi.mock('element-plus/es', () => ({
+    ElMessage:    bridge.msg,
+    ElMessageBox: {},
+    ElSwitch:     defineComponent({
+        props: { modelValue: Boolean },
+        emits: ['update:modelValue'],
+        setup(props, { emit }) {
+            return () => h('button', { class: 'stub-switch', onClick: () => emit('update:modelValue', !props.modelValue) })
+        },
+    }),
+    ElPopover: defineComponent({
+        inheritAttrs: false,
+        props:        { visible: Boolean },
+        emits:        ['update:visible'],
+        setup(props, { slots }) {
+            return () => [slots.reference?.(), props.visible ? slots.default?.() : null]
+        },
+    }),
+}))
+
+import { createPinia, disposePinia, setActivePinia } from 'pinia'
+import ExportPanel from './ExportPanel.vue'
+import { useWorkspaceStore } from '@/stores/workspace'
+
+// ── 宿主节点：只有树形结构与 props，没有任何布局 ──────────────
+class HostNode extends EventTarget {
+    children: HostNode[] = []
+    parent:   HostNode | null = null
+    props:    Record<string, unknown> = {}
+    value = ''
+    text = ''
+    style:    Record<string, string> = {}
+
+    constructor(public tag: string, public _text = '') {
+        super()
+
+        // 渲染器只在更新时调 setText，初始文本在 createText 的参数里，直接落进 text
+        this.text = _text
+    }
+
+    get content(): string {
+        return this.text + this.children.map(n => n.content).join('')
+    }
+
+    focus() {}
+}
+
+function insertNode(node: HostNode, parent: HostNode, anchor: HostNode | null): void {
+    node.parent = parent
+    const nodes = parent.children
+    nodes.splice(anchor ? nodes.indexOf(anchor) : nodes.length, 0, node)
+}
+
+const renderer = createRenderer<HostNode, HostNode>({
+    createElement: tag => new HostNode(tag),
+    createText:    text => new HostNode('#text', text),
+    createComment: () => new HostNode('#comment'),
+    setText(node, text) { node.text = text },
+    setElementText(node, text) { node.text = text },
+    patchProp(node, key, _, value) { node.props[key] = value },
+    parentNode:    node => node.parent,
+    nextSibling(node) {
+        const nodes = node.parent?.children ?? []
+
+        return nodes[nodes.indexOf(node) + 1] ?? null
+    },
+    insert: insertNode,
+    remove(node) {
+        const nodes = node.parent!.children
+        nodes.splice(nodes.indexOf(node), 1)
+    },
+    insertStaticContent(content, parent, anchor) {
+        const node = new HostNode('#static', content.replace(/<[^>]+>/g, ''))
+        insertNode(node, parent, anchor)
+
+        return [node, node]
+    },
+})
+
+// ── 挂载与查找辅助 ────────────────────────────────────────
+function descendants(node: HostNode): HostNode[] {
+    const out: HostNode[] = []
+    for (const child of node.children) {
+        out.push(child)
+        out.push(...descendants(child))
+    }
+
+    return out
+}
+
+/** 微任务与渲染各滚几轮：invoke / save 的 resolve 链要跨多个 await 才落到 UI */
+async function settle(rounds = 4): Promise<void> {
+    for (let i = 0; i < rounds; i++) {
+        await Promise.resolve()
+        await nextTick()
+    }
+}
+
+function handler(node: HostNode, name: string): (e?: unknown) => void {
+    const fn = node.props[name]
+    expect(fn, `${node.tag}（${String(node.props['data-action'] ?? node.props['data-fmt'] ?? '')}）上应有 ${name} 处理器`).toBeTypeOf('function')
+
+    return fn as (e?: unknown) => void
+}
+
+const byData = (root: HostNode, key: string, value: string) =>
+    descendants(root).find(n => n.props[key] === value)
+
+const fmtButton = (root: HostNode, fmt: string) => byData(root, 'data-fmt', fmt)
+const wholeButton = (root: HostNode) => byData(root, 'data-action', 'export-whole')
+const chapterButton = (root: HostNode) => byData(root, 'data-action', 'export-chapter')
+const optionRow = (root: HostNode, opt: string) => byData(root, 'data-opt', opt)
+
+const clickFormat = (root: HostNode, fmt: string) => handler(fmtButton(root, fmt)!, 'onClick')()
+const clickWhole = (root: HostNode) => handler(wholeButton(root)!, 'onClick')()
+const clickChapter = (root: HostNode) => handler(chapterButton(root)!, 'onClick')()
+
+const hasClass = (node: HostNode, cls: string) => String(node.props.class ?? '').split(' ')
+    .includes(cls)
+
+/** 切换一行选项里的开关（替身按钮点击即向外发 update:modelValue） */
+async function toggleOption(root: HostNode, opt: string): Promise<void> {
+    const row = optionRow(root, opt)
+    expect(row, `应有 ${opt} 选项行`).toBeDefined()
+    const sw = descendants(row!).find(n => hasClass(n, 'stub-switch'))
+    expect(sw, `${opt} 行内应有开关`).toBeDefined()
+    handler(sw!, 'onClick')()
+    await settle()
+}
+
+/** invoke 里第一条指定命令的参数（该命令必须被调用过） */
+function firstInvoke(cmd: string): Record<string, unknown> {
+    const hit = bridge.invoke.mock.calls.find(([c]) => c === cmd)
+    expect(hit, `应调用过 ${cmd}`).toBeDefined()
+
+    return hit![1] as Record<string, unknown>
+}
+
+const invokeCount = (cmd: string) => bridge.invoke.mock.calls.filter(([c]) => c === cmd).length
+
+/** 各格式的整本 / 分章回执（filename 与后端契约一致） */
+function stubOutputs() {
+    bridge.invoke.mockImplementation((cmd: string) => {
+        if (cmd === 'export_html') return Promise.resolve({ content: '<html><body>雨夜行</body></html>', filename: 'manuscript.html' })
+        if (cmd === 'export_markdown') return Promise.resolve({ content: '# 雨夜行', filename: 'manuscript.md' })
+        if (cmd === 'export_txt') return Promise.resolve({ content: '雨夜行', filename: 'manuscript.txt' })
+        if (cmd === 'export_chapters') return Promise.resolve([{ filename: 'ch-1.md', content: '一' }, { filename: 'ch-2.md', content: '二' }])
+        if (cmd === 'export_chapters_txt') return Promise.resolve([{ filename: 'ch-1.txt', content: '一' }])
+        if (cmd === 'write_text_file') return Promise.resolve(undefined)
+
+        return Promise.reject(new Error(`unexpected: ${cmd}`))
+    })
+}
+
+async function mountPanel() {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+
+    // 真实 ui store 需要 document（applyTheme 改 classList）；workspace 建 store 时
+    // 就会连带建 ui，必须在任何 store 之前静默
+    vi.stubGlobal('document', { documentElement: { classList: { remove: vi.fn(), add: vi.fn() } } })
+
+    stubOutputs()
+    bridge.save.mockResolvedValue('/out/book.html')
+    bridge.open.mockResolvedValue('/out/dir')
+
+    const ws = useWorkspaceStore()
+    ws.root = '/book'
+
+    const root = new HostNode('root')
+    const app = renderer.createApp(ExportPanel)
+    app.use(pinia)
+    app.mount(root)
+    onTestFinished(() => {
+        app.unmount()
+        disposePinia(pinia)
+    })
+    await settle()
+
+    return { root, ws }
+}
+
+const helpTips = (root: HostNode) => descendants(root).filter(n => n.tag === 'button' && hasClass(n, 'helptip-btn'))
+
+beforeEach(() => {
+    vi.clearAllMocks()
+})
+
+it('选中 HTML：隐藏「段首缩进」，HTML 说明气泡出现，其余选项保留', async() => {
+    const { root } = await mountPanel()
+    expect(helpTips(root)).toHaveLength(1) // 内容范围说明常驻
+    expect(optionRow(root, 'paragraphIndent')).toBeUndefined() // Markdown 下就没有
+
+    clickFormat(root, 'html')
+    await settle()
+
+    expect(hasClass(fmtButton(root, 'html')!, 'is-active')).toBe(true)
+    expect(optionRow(root, 'paragraphIndent'), 'HTML 下不应有段首缩进（由内嵌 CSS 负责）').toBeUndefined()
+    expect(optionRow(root, 'includeAppendix')).toBeDefined()
+    expect(optionRow(root, 'sceneTitles')).toBeDefined()
+    expect(optionRow(root, 'chapterNumbering')).toBeDefined()
+    expect(helpTips(root)).toHaveLength(2) // 追加 HTML 导出说明
+})
+
+it('HTML 下「按章导出」禁用（原因在悬停提示），绕过禁用直调也不发任何导出命令', async() => {
+    const { root } = await mountPanel()
+    const hasNoteNode = () => descendants(root).some(n => hasClass(n, 'ep-chapter-note'))
+
+    // Markdown 下：无悬停提示，也没有任何常驻说明节点
+    expect(chapterButton(root)!.props.title).toBeUndefined()
+    expect(hasNoteNode()).toBe(false)
+
+    clickFormat(root, 'html')
+    await settle()
+
+    expect(chapterButton(root)!.props.disabled, 'HTML 下按章导出应禁用').toBe(true)
+    expect(String(chapterButton(root)!.props.title)).toContain('暂不支持按章导出')
+    expect(hasNoteNode()).toBe(false) // 禁用原因只进气泡与悬停提示，不落常驻文字
+
+    clickChapter(root)
+    await settle()
+
+    // workspace store 挂载后有自身的后台轮询，这里钉住「不发任何导出命令」
+    expect(invokeCount('export_chapters')).toBe(0)
+    expect(invokeCount('export_chapters_txt')).toBe(0)
+    expect(invokeCount('export_markdown')).toBe(0)
+    expect(invokeCount('export_txt')).toBe(0)
+    expect(invokeCount('export_html')).toBe(0)
+})
+
+it('HTML 导出整本：export_html 参数与开关一致，对话框 / 写盘 / 提示成一条龙', async() => {
+    const { root } = await mountPanel()
+    clickFormat(root, 'html')
+    await settle()
+    await toggleOption(root, 'includeAppendix')
+    await toggleOption(root, 'sceneTitles')
+    await toggleOption(root, 'chapterNumbering')
+
+    bridge.save.mockResolvedValue('/out/小说.html')
+    clickWhole(root)
+    await settle()
+
+    expect(firstInvoke('export_html')).toEqual({
+        root:             '/book',
+        includeAppendix:  true,
+        sceneTitles:      true,
+        chapterNumbering: true,
+    })
+    expect(bridge.save).toHaveBeenCalledWith({
+        title:       '导出整本 HTML',
+        defaultPath: 'manuscript.html',
+        filters:     [{ name: 'HTML 网页', extensions: ['html'] }],
+    })
+    expect(firstInvoke('write_text_file')).toEqual({
+        path:    '/out/小说.html',
+        content: '<html><body>雨夜行</body></html>',
+    })
+    expect(bridge.msg.success).toHaveBeenCalledWith('整本导出完成')
+    expect(bridge.msg.error).not.toHaveBeenCalled()
+    expect(wholeButton(root)!.props.disabled).toBe(false) // 成功后 busy 复位
+})
+
+it('取消保存对话框：不写文件、不报错，busy 复位后可再次导出', async() => {
+    const { root } = await mountPanel()
+    clickFormat(root, 'html')
+    await settle()
+    bridge.save.mockResolvedValue(null)
+
+    clickWhole(root)
+    await settle()
+
+    expect(bridge.save).toHaveBeenCalledTimes(1)
+    expect(invokeCount('write_text_file')).toBe(0)
+    expect(bridge.msg.error).not.toHaveBeenCalled()
+    expect(bridge.msg.success).not.toHaveBeenCalled()
+    expect(wholeButton(root)!.props.disabled).toBe(false)
+
+    clickWhole(root)
+    await settle()
+    expect(invokeCount('export_html')).toBe(2)
+})
+
+it('后端失败：提示错误信息，busy 复位', async() => {
+    const { root } = await mountPanel()
+    clickFormat(root, 'html')
+    await settle()
+    bridge.invoke.mockImplementation((cmd: string) =>
+        cmd === 'export_html' ? Promise.reject(new Error('磁盘不可用')) : Promise.resolve(undefined))
+
+    clickWhole(root)
+    await settle()
+
+    // backend 的 call 会把非字符串错误包装成 String(err) 再抛
+    expect(bridge.msg.error).toHaveBeenCalledWith('Error: 磁盘不可用')
+    expect(invokeCount('write_text_file')).toBe(0)
+    expect(bridge.msg.success).not.toHaveBeenCalled()
+    expect(wholeButton(root)!.props.disabled).toBe(false)
+})
+
+it('导出进行中重复点击：不发起第二次 export_html', async() => {
+    const { root } = await mountPanel()
+    clickFormat(root, 'html')
+    await settle()
+
+    let release!: (v: { content: string, filename: string }) => void
+    const gate = new Promise<{ content: string, filename: string }>(resolve => { release = resolve })
+    bridge.invoke.mockImplementation((cmd: string) =>
+        cmd === 'export_html' ? gate : Promise.resolve(undefined))
+    bridge.save.mockResolvedValue(null)
+
+    clickWhole(root)
+    await settle()
+    expect(wholeButton(root)!.props.disabled).toBe(true) // 进行中按钮禁用
+
+    clickWhole(root) // 绕过禁用直调 handler：函数内兜底必须拦住
+    await settle()
+    expect(invokeCount('export_html')).toBe(1)
+
+    release({ content: '<html>x</html>', filename: 'manuscript.html' })
+    await settle()
+    expect(wholeButton(root)!.props.disabled).toBe(false) // 结束后复位
+})
+
+it('导出进行中切换格式：保存对话框仍是点击时的 HTML', async() => {
+    const { root } = await mountPanel()
+    clickFormat(root, 'html')
+    await settle()
+
+    let release!: (v: { content: string, filename: string }) => void
+    const gate = new Promise<{ content: string, filename: string }>(resolve => { release = resolve })
+    bridge.invoke.mockImplementation((cmd: string) =>
+        cmd === 'export_html' ? gate : Promise.resolve(undefined))
+    bridge.save.mockResolvedValue(null)
+
+    clickWhole(root)
+    await settle()
+
+    expect(fmtButton(root, 'txt')!.props.disabled).toBe(true) // 导出中格式按钮禁用
+    clickFormat(root, 'txt') // 即便以任何途径把格式切走，也不得影响进行中的这次导出
+    await settle()
+    expect(hasClass(fmtButton(root, 'txt')!, 'is-active')).toBe(true) // 界面确实切走了
+
+    release({ content: '<html>x</html>', filename: 'manuscript.html' })
+    await settle()
+
+    expect(bridge.save).toHaveBeenCalledTimes(1)
+    expect(bridge.save.mock.calls[0][0]).toMatchObject({
+        title:       '导出整本 HTML',
+        defaultPath: 'manuscript.html',
+        filters:     [{ name: 'HTML 网页', extensions: ['html'] }],
+    })
+})
+
+it('回归 Markdown：整本导出仍走 export_markdown，参数与对话框不变', async() => {
+    const { root } = await mountPanel()
+    bridge.save.mockResolvedValue('/out/book.md')
+
+    clickWhole(root)
+    await settle()
+
+    expect(firstInvoke('export_markdown')).toEqual({
+        root:             '/book',
+        includeAppendix:  false,
+        sceneTitles:      false,
+        chapterNumbering: false,
+    })
+    expect(bridge.save.mock.calls[0][0]).toMatchObject({
+        title:       '导出整本 Markdown',
+        defaultPath: 'manuscript.md',
+        filters:     [{ name: 'Markdown', extensions: ['md'] }],
+    })
+    expect(bridge.msg.success).toHaveBeenCalledWith('整本导出完成')
+    expect(optionRow(root, 'paragraphIndent')).toBeUndefined()
+})
+
+it('回归 TXT：整本导出携带 paragraphIndent，且「段首缩进」开关可关', async() => {
+    const { root } = await mountPanel()
+    clickFormat(root, 'txt')
+    await settle()
+    expect(optionRow(root, 'paragraphIndent'), 'TXT 下应有段首缩进选项').toBeDefined()
+
+    await toggleOption(root, 'paragraphIndent') // 默认开 → 关
+    bridge.save.mockResolvedValue('/out/book.txt')
+    clickWhole(root)
+    await settle()
+
+    expect(firstInvoke('export_txt')).toEqual({
+        root:             '/book',
+        includeAppendix:  false,
+        sceneTitles:      false,
+        chapterNumbering: false,
+        paragraphIndent:  false,
+    })
+    expect(bridge.save.mock.calls[0][0]).toMatchObject({
+        title:   '导出整本 TXT',
+        filters: [{ name: '纯文本', extensions: ['txt'] }],
+    })
+})
+
+it('回归 Markdown 按章导出：export_chapters → 选目录 → 逐文件写入', async() => {
+    const { root } = await mountPanel()
+    bridge.invoke.mockImplementation((cmd: string) => {
+        if (cmd === 'export_chapters') return Promise.resolve([{ filename: 'ch-1.md', content: '一' }, { filename: 'ch-2.md', content: '二' }])
+        if (cmd === 'write_text_file') return Promise.resolve(undefined)
+
+        return Promise.reject(new Error(`unexpected: ${cmd}`))
+    })
+    bridge.open.mockResolvedValue('/out/dir')
+
+    expect(chapterButton(root)!.props.disabled).toBe(false) // Markdown 下按章可用
+    clickChapter(root)
+    await settle()
+
+    expect(firstInvoke('export_chapters')).toEqual({
+        root:             '/book',
+        includeAppendix:  false,
+        sceneTitles:      false,
+        chapterNumbering: false,
+    })
+    expect(bridge.open).toHaveBeenCalledWith(expect.objectContaining({ directory: true }))
+    expect(bridge.invoke.mock.calls.filter(([c]) => c === 'write_text_file')).toEqual([
+        ['write_text_file', { path: '/out/dir/ch-1.md', content: '一' }],
+        ['write_text_file', { path: '/out/dir/ch-2.md', content: '二' }],
+    ])
+    expect(bridge.msg.success).toHaveBeenCalledWith('已导出 2 个章节文件')
+})
+
+it('回归 TXT 按章导出：export_chapters_txt 携带 paragraphIndent', async() => {
+    const { root } = await mountPanel()
+    clickFormat(root, 'txt')
+    await settle()
+    await toggleOption(root, 'paragraphIndent') // 关掉缩进，验证参数透传
+
+    bridge.invoke.mockImplementation((cmd: string) => {
+        if (cmd === 'export_chapters_txt') return Promise.resolve([{ filename: 'ch-1.txt', content: '一' }])
+        if (cmd === 'write_text_file') return Promise.resolve(undefined)
+
+        return Promise.reject(new Error(`unexpected: ${cmd}`))
+    })
+    bridge.open.mockResolvedValue('/out/dir')
+
+    clickChapter(root)
+    await settle()
+
+    expect(firstInvoke('export_chapters_txt')).toEqual({
+        root:             '/book',
+        includeAppendix:  false,
+        sceneTitles:      false,
+        chapterNumbering: false,
+        paragraphIndent:  false,
+    })
+    expect(bridge.msg.success).toHaveBeenCalledWith('已导出 1 个章节文件')
+})

@@ -2032,6 +2032,11 @@ export const api = {
             paragraphIndent,
         })
     },
+
+    /** 导出为单个可离线阅读的 HTML（整本，含目录与内嵌样式；本轮不分章） */
+    exportHtml(root: string, includeAppendix: boolean, sceneTitles: boolean, chapterNumbering: boolean) {
+        return call<ExportOutputDto>('export_html', { root, includeAppendix, sceneTitles, chapterNumbering })
+    },
     writeTextFile(path: string, content: string) {
         return call<void>('write_text_file', { path, content })
     },
