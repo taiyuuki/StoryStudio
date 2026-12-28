@@ -48,7 +48,12 @@ const wordOptions = WORD_OPTIONS.map(n => [String(n), n] as const)
 <template>
   <div class="bm-form">
     <div class="bm-field">
-      <label>题材</label>
+      <label>
+        题材
+        <HelpTip label="关于书籍信息的说明">
+          题材、主线与体量会传给续排大纲与逐章成书，作为走向与篇幅基准；填写后随时可改。
+        </HelpTip>
+      </label>
       <div class="bm-chips">
         <button
           v-for="g in genreChips"
@@ -83,7 +88,7 @@ const wordOptions = WORD_OPTIONS.map(n => [String(n), n] as const)
     </div>
 
     <div class="bm-field">
-      <label>一句话主线 <span class="bm-tip">续排大纲与逐章成书的走向基准</span></label>
+      <label>一句话主线</label>
       <textarea
         rows="2"
         :value="modelValue.premise ?? ''"
@@ -102,7 +107,7 @@ const wordOptions = WORD_OPTIONS.map(n => [String(n), n] as const)
     </div>
 
     <div class="bm-field">
-      <label>简介 <span class="bm-tip">给读者看的封底文案</span></label>
+      <label>简介</label>
       <textarea
         rows="3"
         :value="modelValue.blurb ?? ''"
@@ -221,12 +226,6 @@ const wordOptions = WORD_OPTIONS.map(n => [String(n), n] as const)
     font-weight: 600;
     color: var(--ink-main);
   }
-}
-
-.bm-tip {
-  font-size: 10.5px;
-  font-weight: 400;
-  color: var(--ink-disabled);
 }
 
 .bm-chips {

@@ -624,10 +624,10 @@ const gridRows = computed<RenderRow[]>(() => {
       <span class="hm-lg"><span class="hm-swatch num is-zero">0</span>0 表示没有出场记录，不代表角色没有出场</span>
       <span class="hm-lg"><span class="hm-swatch num is-empty">—</span>空章（本章没有场景）</span>
       <span class="hm-lg"><span class="hm-swatch num is-filtered">—</span>无匹配（本章场景都被筛掉了）</span>
-      <span class="hm-lg-hint">
-        依据片段开头的出场锚点（appears），只统计角色；POV / 提及 / 间接指代 / 地点等非角色实体不计入。
-        没标锚点的场景不计入，所以 0 不代表角色没有出场。
-      </span>
+      <HelpTip label="关于出场热度的统计口径">
+        <p>数字来自片段开头的出场锚点（appears），只统计角色；POV / 提及 / 间接指代 / 地点等非角色实体不计入。</p>
+        <p>没标锚点的场景不计入，所以 0 不代表角色没有出场。</p>
+      </HelpTip>
     </div>
 
     <!-- 空态：逐条区分原因 -->
@@ -947,13 +947,6 @@ const gridRows = computed<RenderRow[]>(() => {
 .hm-lg b {
   font-weight: 600;
   color: var(--ink-main);
-}
-
-.hm-lg-hint {
-  flex-basis: 100%;
-  font-size: 11px;
-  line-height: 1.6;
-  color: var(--ink-muted);
 }
 
 .hm-swatches {

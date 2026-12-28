@@ -10,7 +10,13 @@
 import { createRenderer, createSSRApp, h, nextTick, ref } from 'vue'
 import type { Ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
+import { ID_INJECTION_KEY } from 'element-plus/es'
 import { expect, it, onTestFinished, vi } from 'vitest'
+
+// 图例旁的说明气泡（HelpTip）按需引入 ElPopover 样式，Node 里解析不了
+vi.mock('element-plus/es/components/popover/style/css', () => ({}))
+vi.mock('element-plus/es/components/tooltip/style/css', () => ({}))
+vi.mock('element-plus/es/components/base/style/css', () => ({}))
 import {
     NO_DATA_MARK,
     buildAppearanceHeatmap,
@@ -417,11 +423,7 @@ it('大规模冒烟：一趟扫描成表，格子 O(1) 取数；窗口化后待�
     const maxRows = Math.ceil((HEATMAP_FALLBACK_HEIGHT - HEATMAP_HEADER_H) / HEATMAP_ROW_H) + 1 + 2 * HEATMAP_OVERSCAN
     const maxCols = Math.ceil((HEATMAP_FALLBACK_WIDTH - HEATMAP_LABEL_W) / HEATMAP_COL_W) + 1 + 2 * HEATMAP_OVERSCAN
 
-    const html = await renderToString(createSSRApp(AppearanceHeatmap, {
-        overview:       ov,
-        visibleIndices: all,
-        chapterIds,
-    }))
+    const html = await renderHtml({ overview: ov, visibleIndices: all, chapterIds })
     const cellCount = (html.match(/<button[^>]*data-entity-id=/g) ?? []).length
     const rowCount = (html.match(/data-heat-row=/g) ?? []).length
     const headCount = (html.match(/role="columnheader"[^>]*data-chapter-id=|data-chapter-id=[^>]*role="columnheader"/g) ?? []).length
@@ -443,11 +445,16 @@ async function renderHtml(over: {
     visibleIndices?: readonly number[]
     chapterIds?:     readonly string[]
 } = {}): Promise<string> {
-    return renderToString(createSSRApp(AppearanceHeatmap, {
+    const app = createSSRApp(AppearanceHeatmap, {
         overview:       over.overview ?? BOOK,
         visibleIndices: over.visibleIndices ?? ALL_SCENES,
         chapterIds:     over.chapterIds ?? ALL_CHAPTERS,
-    }))
+    })
+
+    // 应用是纯客户端渲染；这里只为让说明气泡（ElPopover）在 SSR 下生成弹层 id 时不告警
+    app.provide(ID_INJECTION_KEY, { prefix: 0, current: 0 })
+
+    return renderToString(app)
 }
 
 /** 从 SSR 输出里取某个数据格的 button：属性串与去掉标签后的文本 */
@@ -470,17 +477,18 @@ it('SSR 可渲染：根节点、grid、查找框、图例与稳定定位属性�
     expect(html).toContain('type="search"')
     expect(html).toContain('aria-label="查找角色"')
 
-    // 图例常驻，把依据与边界说清
+    // 图例常驻：色阶含义与 0 / — 的边界说清；统计口径（出场锚点、不计入项）收在图例旁的
+    // 说明气泡里，收起时不进文档流——只钉气泡入口在
     for (const phrase of [
         '确认出场',
-        '出场锚点',
-        'POV / 提及 / 间接指代 / 地点等非角色实体不计入',
         '0 表示没有出场记录，不代表角色没有出场',
         '空章',
         '无匹配',
+        'aria-label="关于出场热度的统计口径"',
     ]) {
         expect(html).toContain(phrase)
     }
+    expect(html).not.toContain('出场锚点')
 
     // 列头带 data-chapter-id；行首带 data-entity-id，文本是显示名
     expect(html).toMatch(/role="columnheader"[^>]*data-chapter-id="ch2"|data-chapter-id="ch2"[^>]*role="columnheader"/)
@@ -701,7 +709,10 @@ const renderer = createRenderer<ElementNode, ElementNode>({
         nodes.splice(nodes.indexOf(node), 1)
     },
 
-    // 模板里成片的静态节点（图例等）会被编译器整体提升成一段 HTML 串：这里不解析标签，
+    // 说明气泡（ElPopover）teleport 到 body：给个空的宿主节点当落点，免得 Vue 告警找不到
+    querySelector: () => new ElementNode('body'),
+
+    // 模板里成片的静态节点会被编译器整体提升成一段 HTML 串：这里不解析标签，
     // 只留下文字，断言文本时看到的仍是渲染出来的字
     insertStaticContent(content, parent, anchor) {
         const node = new ElementNode('#static', content.replace(/<[^>]+>/g, ''))
@@ -777,6 +788,7 @@ async function mount(init: {
             },
         }),
     })
+    app.provide(ID_INJECTION_KEY, { prefix: 0, current: 0 })
     app.mount(root)
     onTestFinished(() => app.unmount())
     await settle()

@@ -12,7 +12,7 @@
 // 失败 / 无数据 / 空项目 / 筛选无结果五种状态分开说；新视图的 enter 一律接到
 // timeline.enterScene，成功落地才关视图。
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
-import { createRenderer, nextTick } from 'vue'
+import { createRenderer, defineComponent, nextTick } from 'vue'
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest'
 
 const bridge = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }))
@@ -35,7 +35,21 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: bridge.listen }))
 vi.mock('element-plus', () => ({
     ElMessage:    { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
     ElMessageBox: { prompt: vi.fn(), confirm: vi.fn() },
+
+    // 热度图图例旁的说明气泡（HelpTip）用的弹层：这里只要能挂载，气泡交互见 HelpTip.mount.spec
+    ElPopover:    defineComponent({
+        inheritAttrs: false,
+        props:        { visible: Boolean },
+        setup(props, { slots }) {
+            return () => [slots.reference?.(), props.visible ? slots.default?.() : null]
+        },
+    }),
 }))
+
+// 说明气泡按需引入的 ElPopover 样式，Node 里解析不了
+vi.mock('element-plus/es/components/popover/style/css', () => ({}))
+vi.mock('element-plus/es/components/tooltip/style/css', () => ({}))
+vi.mock('element-plus/es/components/base/style/css', () => ({}))
 vi.mock('@/stores/book', () => ({ useBookStore: () => ({ running: false }) }))
 
 import { ElMessage } from 'element-plus'

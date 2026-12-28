@@ -356,8 +356,10 @@ function moveChapter(gi: number, dir: -1 | 1) {
 
     <template v-else>
       <p class="cp-hint">
-        整理分卷与每一章的脉络——「逐章成书」会按这里的顺序动笔。
-        共 {{ outline.chapters.length }} 章 · 已完成 {{ completedCount }}。
+        共 {{ outline.chapters.length }} 章 · 已完成 {{ completedCount }}
+        <HelpTip label="关于章节脉络的说明">
+          整理分卷与每一章的脉络——「逐章成书」会按这里的顺序动笔。
+        </HelpTip>
         <span
           v-if="saving"
           class="cp-saving"

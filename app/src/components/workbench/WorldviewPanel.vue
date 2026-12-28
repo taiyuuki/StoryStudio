@@ -259,14 +259,6 @@ function moveEra(i: number, dir: -1 | 1) {
     </div>
 
     <template v-else>
-      <p class="wp-hint">
-        概念、体系与历法在此维护
-        <span
-          v-if="saving"
-          class="wp-saving"
-        ><i class="fa-solid fa-floppy-disk" /> 保存中…</span>
-      </p>
-
       <!-- 分栏 tab -->
       <div class="wp-tabs">
         <button
@@ -288,8 +280,11 @@ function moveEra(i: number, dir: -1 | 1) {
       <!-- 基础概念 -->
       <section v-show="activeTab === 'concepts'">
         <div class="wp-toolbar">
-          <span class="wp-count-hint num">世界规则、纪元、种族等基本设定</span>
           <span style="flex: 1" />
+          <span
+            v-if="saving"
+            class="wp-saving"
+          ><i class="fa-solid fa-floppy-disk" /> 保存中…</span>
           <button
             class="wp-mini-btn"
             @click="conceptCreating = true"
@@ -432,8 +427,11 @@ function moveEra(i: number, dir: -1 | 1) {
       <!-- 力量体系 -->
       <section v-show="activeTab === 'systems'">
         <div class="wp-toolbar">
-          <span class="wp-count-hint num">修炼、魔法、异能的等级与规则</span>
           <span style="flex: 1" />
+          <span
+            v-if="saving"
+            class="wp-saving"
+          ><i class="fa-solid fa-floppy-disk" /> 保存中…</span>
           <button
             class="wp-mini-btn"
             @click="systemCreating = true"
@@ -601,9 +599,17 @@ function moveEra(i: number, dir: -1 | 1) {
 
       <!-- 纪元 -->
       <section v-show="activeTab === 'eras'">
-        <p class="wp-era-hint">
-          先后顺序即时间顺序；场景时间锚（如「灵历3217年」）按此折算比较。
-        </p>
+        <div class="wp-toolbar">
+          <span class="wp-era-cap">先后顺序即时间顺序</span>
+          <HelpTip label="关于纪元的说明">
+            场景时间锚（如「灵历3217年」）按纪元先后折算比较。
+          </HelpTip>
+          <span style="flex: 1" />
+          <span
+            v-if="saving"
+            class="wp-saving"
+          ><i class="fa-solid fa-floppy-disk" /> 保存中…</span>
+        </div>
 
         <div
           v-if="wv.eras.length"
@@ -674,18 +680,10 @@ function moveEra(i: number, dir: -1 | 1) {
   color: var(--ink-muted);
 }
 
-.wp-hint {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.8;
-  color: var(--ink-muted);
-}
-
 .wp-saving {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  margin-left: 6px;
   color: var(--ink-accent);
 }
 
@@ -746,10 +744,9 @@ function moveEra(i: number, dir: -1 | 1) {
   margin-bottom: 9px;
 }
 
-.wp-count-hint {
-  font-size: 11px;
-  color: var(--ink-disabled);
-  letter-spacing: 0.03em;
+.wp-era-cap {
+  font-size: 11.5px;
+  color: var(--ink-muted);
 }
 
 .wp-mini-btn {
@@ -915,13 +912,6 @@ function moveEra(i: number, dir: -1 | 1) {
     background: var(--state-danger);
     color: #fff;
   }
-}
-
-.wp-era-hint {
-  margin: 0 0 10px;
-  font-size: 11px;
-  line-height: 1.7;
-  color: var(--ink-muted);
 }
 
 .wp-eras {

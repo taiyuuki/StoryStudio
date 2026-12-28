@@ -183,7 +183,10 @@ function onKeydown(e: KeyboardEvent) {
 
     <template v-else-if="selected">
       <p class="pp-hint">
-        项目级覆盖：保存后写入 prompts/ 目录，随项目进版本档案
+        <HelpTip label="关于提示词覆盖的说明">
+          <p>项目级覆盖：保存后写入 <code>prompts/</code> 目录，随项目进版本档案。修改对下一次 AI 调用生效，妙笔对话为下一轮生效。</p>
+          <p>只开放输出自由文本的提示词：检测报告、断言抽取、建书草稿、节拍设计等输出被程序解析的提示词不开放自定义，以免改坏输出格式导致解析失败。</p>
+        </HelpTip>
         <span
           v-if="saving"
           class="pp-saving"
@@ -304,10 +307,6 @@ function onKeydown(e: KeyboardEvent) {
           保存
         </button>
       </div>
-
-      <p class="pp-foot">
-        修改对下一次 AI 调用生效；妙笔对话为下一轮生效。仅开放输出自由文本的提示词——检测报告、断言抽取、建书草稿、节拍设计等输出被程序解析的提示词不开放自定义，以免改坏输出格式导致解析失败。
-      </p>
     </template>
 
     <div
@@ -476,13 +475,6 @@ function onKeydown(e: KeyboardEvent) {
   &.is-dirty {
     color: var(--ink-accent);
   }
-}
-
-.pp-foot {
-  margin: 0;
-  font-size: 10.5px;
-  line-height: 1.7;
-  color: var(--ink-disabled);
 }
 
 .pp-empty {

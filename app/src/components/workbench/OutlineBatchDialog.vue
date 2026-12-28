@@ -87,8 +87,10 @@ function cancelGenerating() {
         class="obd-form"
       >
         <p class="obd-tip">
-          接着第 {{ existingCount }} 章往后排。AI 会看主线、最近的章节脉络和已写完章节的梗概来续，
-          所以写到哪儿排到哪儿正合适。已有 {{ existingCount }} 章。
+          已有 {{ existingCount }} 章，接着往后排
+          <HelpTip label="关于续排的说明">
+            AI 会参考主线、最近的章节脉络和已写完章节的梗概来续，所以写到哪儿排到哪儿正合适。
+          </HelpTip>
         </p>
         <div class="wz-row">
           <div class="wz-field">
@@ -135,9 +137,6 @@ function cancelGenerating() {
 
       <!-- 编辑 -->
       <template v-else-if="draft">
-        <p class="obd-tip">
-          增删改随意，保存后追加到章节脉络末尾（不影响已写的章节）。
-        </p>
         <div class="obd-editor">
           <OutlineForm
             v-model="draft"

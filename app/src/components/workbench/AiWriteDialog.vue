@@ -25,10 +25,6 @@ async function run() {
     :close-on-click-modal="!store.aiWriting"
   >
     <div class="ai-dialog">
-      <p class="ai-tip">
-        <i class="fa-solid fa-circle-info" />
-        妙笔会结合本场景已写内容和视角角色的设定进行续写，写好的内容会自动接在场景末尾。
-      </p>
       <textarea
         v-model="instruction"
         rows="4"
@@ -62,19 +58,6 @@ async function run() {
   display: flex;
   flex-direction: column;
   gap: 14px;
-}
-
-.ai-tip {
-  display: flex;
-  gap: 8px;
-  font-size: 12.5px;
-  line-height: 1.7;
-  color: var(--ink-muted);
-
-  i {
-    color: var(--ink-accent);
-    margin-top: 4px;
-  }
 }
 
 textarea {

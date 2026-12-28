@@ -223,8 +223,6 @@ const STATE_HINT: Record<NarrativeEmptyState, string> = {
       <span class="ns-stat">已填 <span class="num">{{ structure.totals.filled }}</span></span>
       <span :class="['ns-stat', { 'is-blank': structure.totals.blank > 0 }]">未填 <span class="num">{{ structure.totals.blank }}</span></span>
 
-      <span class="ns-hint">按阅读顺序 · 点击场景标题进入正文</span>
-
       <button
         type="button"
         class="ns-switch"
@@ -426,14 +424,8 @@ const STATE_HINT: Record<NarrativeEmptyState, string> = {
   }
 }
 
-.ns-hint {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--ink-muted);
-  white-space: nowrap;
-}
-
 .ns-switch {
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;

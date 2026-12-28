@@ -692,7 +692,7 @@ onActivated(() => void scrollToBottom())
               v-else
               class="mention-title"
             >
-              @ 引用章节 / 场景 / 片段 — 输入即过滤，↑↓ 选择，Enter 插入；场景行按 Tab 列出其片段
+              @ 引用章节 / 场景 / 片段 · ↑↓ 选择 · Enter 插入 · 场景行按 Tab 列片段
             </span>
             <button
               class="ink-icon-btn mention-close"

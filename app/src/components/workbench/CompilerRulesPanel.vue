@@ -42,11 +42,12 @@ function sevLabel(sev: string): string {
     </div>
 
     <template v-else>
-      <p class="cr-note">
-        项目级质检规则（config/compiler.toml）。关闭一条规则作用于
-        <em>整个项目</em>——该类问题全项目都不再报告，包括当前尚未命中的；
-        恢复后回到原有级别与覆盖设置。
-      </p>
+      <div class="cr-head">
+        <span class="cr-title">项目级质检规则</span>
+        <HelpTip label="关于质检规则的说明">
+          <p>规则保存在 <code>config/compiler.toml</code>。关闭一条规则作用于<b>整个项目</b>——该类问题全项目都不再报告，包括当前尚未命中的；恢复后回到原有级别与覆盖设置。</p>
+        </HelpTip>
+      </div>
 
       <div
         v-if="loading && rules.length === 0"
@@ -132,15 +133,16 @@ function sevLabel(sev: string): string {
   }
 }
 
-.cr-note {
-  font-size: 11.5px;
-  line-height: 1.7;
-  color: var(--ink-muted);
+.cr-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 18px;
+}
 
-  em {
-    font-style: normal;
-    color: var(--state-warning);
-  }
+.cr-title {
+  font-size: 12.5px;
+  color: var(--ink-main);
 }
 
 .cr-loading {

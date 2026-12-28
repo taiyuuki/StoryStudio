@@ -40,7 +40,12 @@ const concept = defineModel<BookConceptDto>({ required: true })
       />
     </div>
     <div class="wz-field">
-      <label>主线（核心设定与主线脉络，后续章节生成会以此为纲）</label>
+      <label>
+        主线
+        <HelpTip label="关于主线的说明">
+          核心设定与主线脉络，后续设定与章节生成都以此为纲。
+        </HelpTip>
+      </label>
       <textarea
         v-model="concept.premise"
         rows="5"

@@ -501,12 +501,9 @@ function goBack() {
                 <input
                   v-model="customGenre"
                   maxlength="20"
-                  placeholder="预设不合意就写一个，如：无限流、克苏鲁、赛博朋克"
+                  placeholder="预设不合意就写一个（优先于预设），如：无限流、克苏鲁、赛博朋克"
                 >
               </div>
-              <p class="ab-sec-hint">
-                填了自定义题材就优先用它；否则选预设；都不想定就选「自动」，AI 会顺着灵感自己判断
-              </p>
             </section>
 
             <!-- 篇幅与节奏 -->
@@ -549,9 +546,6 @@ function goBack() {
                   >
                 </div>
               </div>
-              <p class="ab-sec-hint">
-                设定阶段建几个主要角色（3-12）；灵感里写了人数就照实填
-              </p>
               <div class="wz-field">
                 <label>单章字数</label>
                 <div class="word-chips">
@@ -646,18 +640,22 @@ function goBack() {
               </div>
             </section>
 
-            <p class="ab-hint">
-              <i class="fa-solid fa-circle-info" />
-              分四步走：AI 想候选 → 你挑一个改定 → AI 搭设定 → 你增删改后保存 → 排首批章节大纲。不必走完全程——每一步存完都能直接打开开写，剩下的以后在项目里补；长篇也不必一次排完大纲，写一段排一段。
-            </p>
-
-            <button
-              class="ink-btn ink-btn--primary ink-btn--lg ab-run"
-              @click="generateConcepts"
-            >
-              <i class="fa-solid fa-feather-pointed" />
-              开始开书
-            </button>
+            <div class="ab-run-row">
+              <HelpTip
+                label="关于开书流程的说明"
+                placement="top-start"
+              >
+                <p>分四步：AI 想候选 → 你挑一个改定 → AI 搭设定 → 你增删改后保存 → 排首批章节大纲。</p>
+                <p>不必走完全程：每一步存完都能直接打开开写，剩下的以后在项目里补；长篇也不必一次排完大纲，写一段排一段。</p>
+              </HelpTip>
+              <button
+                class="ink-btn ink-btn--primary ink-btn--lg ab-run"
+                @click="generateConcepts"
+              >
+                <i class="fa-solid fa-feather-pointed" />
+                开始开书
+              </button>
+            </div>
             <div
               v-if="error"
               class="ab-error-inline"
@@ -707,9 +705,6 @@ function goBack() {
                 <span class="cand-blurb">{{ c.blurb }}</span>
               </button>
             </div>
-            <p class="step-tip">
-              点候选换方向，下面直接改；都不满意就重想。
-            </p>
             <ConceptForm v-model="concept" />
             <div class="step-actions">
               <button
@@ -751,9 +746,6 @@ function goBack() {
             v-else-if="step === 2 && worldDraft"
             class="step-body"
           >
-            <p class="step-tip">
-              增删改随意——名字、关系、伏笔都会原样落盘；保存后随时也能在「设定」「叙事线索」面板里继续改。
-            </p>
             <p
               v-if="worldReport"
               class="step-tip text-ink-disabled"
@@ -801,9 +793,6 @@ function goBack() {
             v-else-if="step === 3 && outlineDraft"
             class="step-body"
           >
-            <p class="step-tip">
-              先排这 {{ outlineDraft.chapters.length }} 章（长篇以后写一段排一段，在「逐章成书」面板里续排）。
-            </p>
             <OutlineForm
               v-model="outlineDraft"
               :character-names="outlineCharNames"
@@ -870,7 +859,7 @@ function goBack() {
               <span><i class="fa-solid fa-list-ol" /> 已排 {{ outlineSaved }} 章</span>
             </div>
             <p class="rep-hint">
-              骨架齐了。打开后可以先翻翻设定和章节，然后到右栏「逐章成书」开始写正文；写到后面随时续排大纲。
+              打开后到右栏「逐章成书」开始写正文，写到后面随时续排大纲。
             </p>
             <div class="rep-actions">
               <button
@@ -1042,12 +1031,6 @@ function goBack() {
   }
 }
 
-.ab-sec-hint {
-  margin: 0;
-  font-size: 11.5px;
-  color: var(--ink-disabled);
-}
-
 // 灵感输入：大输入框 + 字数角标
 .idea-box {
   position: relative;
@@ -1200,22 +1183,14 @@ function goBack() {
   }
 }
 
-.ab-hint {
+.ab-run-row {
   display: flex;
-  gap: 7px;
-  font-size: 11.5px;
-  line-height: 1.8;
-  color: var(--ink-muted);
-
-  i {
-    color: var(--ink-accent);
-    margin-top: 4px;
-    flex-shrink: 0;
-  }
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
 }
 
 .ab-run {
-  align-self: center;
   min-width: 220px;
 }
 

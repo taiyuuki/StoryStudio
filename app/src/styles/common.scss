@@ -352,6 +352,45 @@ textarea:not([data-no-grow]) {
   max-width: 420px;
 }
 
+// ── 说明气泡（HelpTip）────────────────────────────────────
+// 气泡由 ElPopover teleport 到 body 下，组件的 scoped 样式够不着，写在这里。
+// 选择器多带一个 .el-popper：Element Plus 的组件样式是运行时按需注入的，排在
+// 本文件之后，同优先级时会盖掉这里的字号 / 内边距
+.el-popper.el-popover.helptip-popper {
+  padding: 10px 13px;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--ink-sec);
+  box-shadow: var(--ui-shadow-hover);
+  user-select: text;
+}
+
+.helptip-body {
+  p + p {
+    margin-top: 6px;
+  }
+
+  ul,
+  ol {
+    padding-left: 1.3em;
+  }
+
+  b,
+  strong {
+    color: var(--ink-main);
+  }
+
+  code {
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--surface-2);
+    font-family: 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
+    font-size: 12px;
+  }
+}
+
 // 标题印章字
 .seal-font {
   font-family: 'Songti SC', 'STSong', 'SimSun', serif;

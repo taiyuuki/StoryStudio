@@ -387,9 +387,10 @@ const kindOptions: { value: EntityKind; label: string }[] = [
           </option>
         </select>
         <div class="ap-form-row">
-          <span class="text-ink-muted">
-            悬疑里的凶手指代（摆的人/写的人…）可先建占位实体归拢，真名揭晓后合并
-          </span>
+          <HelpTip label="关于归拢的说明">
+            悬疑里的凶手指代（摆的人 / 写的人…）可先建占位实体归拢，真名揭晓后合并。
+          </HelpTip>
+          <span style="flex: 1" />
           <button
             class="ink-btn ink-btn--sm ink-btn--primary"
             :disabled="!expanded.targetId"

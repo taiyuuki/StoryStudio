@@ -49,6 +49,7 @@ declare module 'vue' {
     FragmentHistoryDialog: typeof import('./components/workbench/FragmentHistoryDialog.vue')['default']
     GitDiffDialog: typeof import('./components/workbench/GitDiffDialog.vue')['default']
     GitPanel: typeof import('./components/workbench/GitPanel.vue')['default']
+    HelpTip: typeof import('./components/common/HelpTip.vue')['default']
     KnowledgeMatrixDialog: typeof import('./components/workbench/KnowledgeMatrixDialog.vue')['default']
     MarkdownView: typeof import('./components/common/MarkdownView.vue')['default']
     NarrativeStructure: typeof import('./components/workbench/timeline/narrative/NarrativeStructure.vue')['default']

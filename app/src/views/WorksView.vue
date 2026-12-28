@@ -98,7 +98,12 @@ async function pickAndOpen() {
             <h2 class="works-title">
               作品
             </h2>
-            <span class="works-sub text-ink-muted">共 {{ projects.length }} 部 · 点击卡片继续写作</span>
+            <span class="works-sub text-ink-muted">
+              共 {{ projects.length }} 部
+              <HelpTip label="关于作品存放的说明">
+                作品以纯文本形式保存在你选择的文件夹里，随时可备份、可迁移。
+              </HelpTip>
+            </span>
           </div>
           <div class="works-actions">
             <button
@@ -128,10 +133,6 @@ async function pickAndOpen() {
             @remove="ui.forgetProject"
           />
         </div>
-
-        <p class="works-foot text-ink-muted">
-          作品以纯文本形式保存在你选择的文件夹里，随时可备份、可迁移
-        </p>
       </template>
     </div>
 
@@ -193,13 +194,6 @@ async function pickAndOpen() {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(212px, 1fr));
   gap: 16px;
-}
-
-.works-foot {
-  margin-top: 36px;
-  text-align: center;
-  font-size: 12px;
-  letter-spacing: 0.1em;
 }
 
 // ── 空态 ─────────────────────────────────────────────────

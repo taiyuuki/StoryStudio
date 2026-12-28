@@ -328,7 +328,12 @@ async function removeEvidence(a: AssertionDto, ev: EvidenceRefDto) {
 <template>
   <div class="assertion-panel">
     <div class="ap-head">
-      <span class="text-ink-muted">知识断言 · {{ activeCount }} 生效</span>
+      <span class="text-ink-muted">
+        知识断言 · {{ activeCount }} 生效
+        <HelpTip label="关于知识断言的说明">
+          断言记录上帝视角的事实真相（假死也算活着）；正文表象与角色认知差请用「叙事线索」的可见性体现。
+        </HelpTip>
+      </span>
       <button
         class="ink-btn ink-btn--sm ink-btn--primary"
         @click="openCreate()"
@@ -337,10 +342,6 @@ async function removeEvidence(a: AssertionDto, ev: EvidenceRefDto) {
         新断言
       </button>
     </div>
-
-    <p class="ap-note">
-      断言记录上帝视角的事实真相（假死也算活着）；正文表象与角色认知差请用「叙事线索」的可见性体现。
-    </p>
 
     <!-- 过滤 -->
     <div class="ap-filter">
@@ -621,13 +622,6 @@ async function removeEvidence(a: AssertionDto, ev: EvidenceRefDto) {
   align-items: center;
   justify-content: space-between;
   font-size: 12px;
-}
-
-.ap-note {
-  font-size: 11.5px;
-  line-height: 1.7;
-  color: var(--ink-disabled);
-  margin: -6px 0 0;
 }
 
 .ap-filter {

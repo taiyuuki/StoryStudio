@@ -81,8 +81,9 @@ function observerIcon(kind: string): string {
           <span class="lg lg-known">知晓</span>
           <span class="lg lg-suspected">起疑</span>
           <span class="lg lg-unknown">未知</span>
-          <span class="lg">·</span>
-          <span class="hint">格子 = 该观察者对线索的最新认知（悬停看定格场景）；空格 = 未跟踪</span>
+          <HelpTip label="关于认知矩阵的读法">
+            格子 = 该观察者对线索的最新认知，悬停可看定格场景；空格 = 未跟踪。
+          </HelpTip>
         </p>
         <div class="matrix-scroll">
           <table class="matrix-table">
@@ -191,12 +192,6 @@ function observerIcon(kind: string): string {
   .lg-known { background: rgba(74, 157, 107, 0.16); color: var(--success, #4a9d6b); }
   .lg-suspected { background: rgba(200, 150, 60, 0.18); color: #b8862d; }
   .lg-unknown { background: var(--surface-2); color: var(--ink-muted); }
-
-  .hint {
-    margin-left: 4px;
-    font-size: 11px;
-    color: var(--ink-disabled);
-  }
 }
 
 .matrix-scroll {

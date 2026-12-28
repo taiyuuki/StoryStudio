@@ -14,6 +14,11 @@ vi.mock('element-plus', () => ({
     ElMessage:    { error: vi.fn(), warning: vi.fn(), success: vi.fn() },
     ElMessageBox: { prompt: vi.fn(), confirm: vi.fn() },
 }))
+
+// 规则管理子面板里的说明气泡（HelpTip）按需引入 ElPopover 样式，Node 里解析不了
+vi.mock('element-plus/es/components/popover/style/css', () => ({}))
+vi.mock('element-plus/es/components/tooltip/style/css', () => ({}))
+vi.mock('element-plus/es/components/base/style/css', () => ({}))
 vi.mock('@/stores/ui', () => ({ useUiStore: () => ({ lastScene: {}, activePanel: null, rememberProject: vi.fn(), rememberScene: vi.fn() }) }))
 
 import DiagnosticsPanel from './DiagnosticsPanel.vue'

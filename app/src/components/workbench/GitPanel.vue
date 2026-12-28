@@ -20,6 +20,9 @@ const message = ref('')
 const committing = ref(false)
 const restoringId = ref<string | null>(null)
 
+/** 说明气泡的正文：启用前（标题旁）与启用后（工具行）各有一个入口，文案只写一份 */
+const ARCHIVE_NOTE = '妙笔批改与逐章成书会自动存档；正文、设定、章节脉络一起回滚，任何时点可整体恢复。恢复前会先备份当前状态，历史不丢。'
+
 /** 改动对比目标（null = 对话框关闭） */
 const diffTarget = ref<GitDiffTarget | null>(null)
 
@@ -148,11 +151,12 @@ onActivated(() => void refresh())
       <div class="gi-icon">
         <i class="fa-solid fa-code-branch" />
       </div>
-      <h3>版本档案</h3>
-      <p class="text-ink-muted">
-        为这本书启用 git 快照：AI 批量改稿前后自动存档，任何时点可整体恢复——
-        正文、设定、章节脉络一起回滚，改坏了也不怕。
-      </p>
+      <h3>
+        版本档案
+        <HelpTip label="关于版本档案的说明">
+          {{ ARCHIVE_NOTE }}
+        </HelpTip>
+      </h3>
       <button
         class="ink-btn ink-btn--primary"
         @click="initRepo"
@@ -172,6 +176,9 @@ onActivated(() => void refresh())
           <i :class="status.dirty ? 'fa-solid fa-circle-dot' : 'fa-solid fa-circle-check'" />
           {{ status.dirty ? '有未存档变更' : '已全部存档' }}
         </span>
+        <HelpTip label="关于版本档案的说明">
+          {{ ARCHIVE_NOTE }}
+        </HelpTip>
         <span class="git-flex" />
         <button
           class="ink-icon-btn"
@@ -258,10 +265,6 @@ onActivated(() => void refresh())
           </div>
         </div>
       </div>
-
-      <p class="git-foot">
-        妙笔批改与逐章成书会自动存档；恢复永远先备份当前状态，历史不丢。
-      </p>
     </template>
 
     <GitDiffDialog v-model:target="diffTarget" />
@@ -318,13 +321,10 @@ onActivated(() => void refresh())
   }
 
   h3 {
+    display: inline-flex;
+    align-items: center;
     font-size: 16px;
     color: var(--ink-main);
-  }
-
-  p {
-    font-size: 12.5px;
-    line-height: 1.9;
   }
 }
 
@@ -451,11 +451,5 @@ onActivated(() => void refresh())
 
 .gi-restore {
   flex-shrink: 0;
-}
-
-.git-foot {
-  font-size: 11px;
-  color: var(--ink-disabled);
-  line-height: 1.7;
 }
 </style>

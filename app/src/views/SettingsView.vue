@@ -734,10 +734,12 @@ function goBack() {
           <i class="fa-solid fa-arrow-left" />
         </button>
         <div class="sv-titles">
-          <h1>AI 设置</h1>
-          <p class="text-ink-muted">
-            档案保存在你自己的电脑上（~/.story-studio/config.json），所有作品共用
-          </p>
+          <h1>
+            AI 设置
+            <HelpTip label="关于配置存放的说明">
+              档案保存在你自己的电脑上（<code>~/.story-studio/config.json</code>），所有作品共用。
+            </HelpTip>
+          </h1>
         </div>
       </header>
 
@@ -891,7 +893,12 @@ function goBack() {
                 v-if="draft.provider === 'openai'"
                 class="wz-field sv-mode-field"
               >
-                <label>接口模式</label>
+                <label>
+                  接口模式
+                  <HelpTip label="关于接口模式的说明">
+                    绝大多数兼容服务只支持 Chat；Responses 是 OpenAI 原生接口（GPT-5 / o 系列），请求地址与格式都不同。
+                  </HelpTip>
+                </label>
                 <div class="sv-mode-seg">
                   <button
                     type="button"
@@ -910,7 +917,6 @@ function goBack() {
                     Responses
                   </button>
                 </div>
-                <label class="sv-mini">绝大多数兼容服务只支持 Chat；Responses 是 OpenAI 原生接口（GPT-5 / o 系列），请求地址与格式都不同</label>
               </div>
 
               <!-- ── 模型与生成 ──────────────────────────── -->
@@ -1046,7 +1052,12 @@ function goBack() {
                   name="extra"
                 >
                   <div class="wz-field">
-                    <label>私有参数（深合并进请求体，支持各服务的私有字段，如 top_p、enable_thinking）</label>
+                    <label>
+                      私有参数
+                      <HelpTip label="关于私有参数的说明">
+                        深合并进请求体，支持各服务的私有字段，如 <code>top_p</code>、<code>enable_thinking</code>。
+                      </HelpTip>
+                    </label>
                     <textarea
                       v-model="extraBodyText"
                       rows="4"
@@ -1268,9 +1279,12 @@ function goBack() {
               <span>用途分配</span>
             </div>
             <p class="sv-purpose-sub">
-              没单独指定的用途，都用默认档案<template v-if="activeProfileName">
+              未指定的用途跟随默认档案<template v-if="activeProfileName">
                 「{{ activeProfileName }}」
-              </template>（在「AI 服务商」里点卡片切换）
+              </template>
+              <HelpTip label="关于默认档案的说明">
+                在「AI 服务商」里点卡片切换默认档案。
+              </HelpTip>
             </p>
             <div class="sv-purpose-list">
               <div
@@ -1321,10 +1335,10 @@ function goBack() {
                   @change="setAgentTurns(($event.target as HTMLInputElement).value, $event.target as HTMLInputElement)"
                 >
               </div>
-              <span class="sv-card-note sv-opt-note">
-                一轮对话里最多连续请求工具的次数。默认 40；通读全书、批量改稿等长任务可调高（上限 200）。
-                越高越费 token，中途纠偏也越难；改完对妙笔的下一轮对话生效。
-              </span>
+              <HelpTip label="关于每轮工具调用上限的说明">
+                <p>一轮对话里最多连续请求工具的次数，默认 40；通读全书、批量改稿等长任务可调高（上限 {{ AGENT_TURNS_MAX }}）。</p>
+                <p>越高越费 token，中途纠偏也越难；改完对妙笔的下一轮对话生效。</p>
+              </HelpTip>
             </div>
           </div>
         </section>
@@ -1349,12 +1363,11 @@ function goBack() {
             <div class="sv-mcp-body">
               <div class="sv-mcp-text">
                 <p class="sv-purpose-sub">
-                  把当前项目的创作工具集暴露给外部 Agent（ZCode / Claude 等）。
-                  仅监听本机；服务跟随当前打开的项目自动切换，Token 持久化在
-                  ~/.story-studio/mcp-token，换书、重启都不变——外部客户端配置一次长期有效。
-                </p>
-                <p class="sv-card-note">
-                  端口默认 {{ MCP_PORT_DEFAULT }}；只读模式仅暴露查询类工具，不会改动项目内容。
+                  把当前项目的创作工具集暴露给外部 Agent（ZCode / Claude 等）
+                  <HelpTip label="关于 MCP 服务的说明">
+                    <p>仅监听本机；服务跟随当前打开的项目自动切换。Token 持久化在 <code>~/.story-studio/mcp-token</code>，换书、重启都不变，外部客户端配置一次长期有效。</p>
+                    <p>端口默认 {{ MCP_PORT_DEFAULT }}；只读模式仅暴露查询类工具，不会改动项目内容。</p>
+                  </HelpTip>
                 </p>
               </div>
               <div class="sv-mcp-opts">
@@ -1407,6 +1420,9 @@ function goBack() {
                     </ElDropdownMenu>
                   </template>
                 </ElDropdown>
+                <HelpTip label="关于接入配置的说明">
+                  通用 JSON 适用于 Claude Code / Cursor / Cline / Cherry Studio 等大多数客户端；手动填表单时，请求头填 <code>Authorization: Bearer &lt;Token&gt;</code>。
+                </HelpTip>
               </div>
               <div class="sv-mcp-fields">
                 <div class="sv-mcp-field">
@@ -1443,10 +1459,6 @@ function goBack() {
                   </button>
                 </div>
               </div>
-              <p class="sv-card-note sv-mcp-hint">
-                通用 JSON 适用于 Claude Code / Cursor / Cline / Cherry Studio 等大多数客户端；
-                手动填表单时，请求头填 <code class="num">Authorization: Bearer &lt;Token&gt;</code>。
-              </p>
             </template>
             <p
               v-else-if="!workspace.root"
@@ -1466,7 +1478,12 @@ function goBack() {
           <div class="fusion-card sv-about-card">
             <div class="card-head">
               <i class="fa-solid fa-circle-info" />
-              <span>关于与更新</span>
+              <span>
+                关于与更新
+                <HelpTip label="关于更新检查的说明">
+                  启动时自动检查新版本（已跳过的版本不提醒）；更新包来自 GitHub Release 并经签名校验，下载安装后重启生效。
+                </HelpTip>
+              </span>
             </div>
             <div class="sv-about-body">
               <div class="sv-about-row">
@@ -1512,10 +1529,6 @@ function goBack() {
                   前往 Release 页
                 </button>
               </div>
-              <p class="sv-card-note">
-                启动时自动检查新版本（已跳过的版本不提醒）；更新包来自 GitHub Release
-                并经签名校验，下载安装后重启生效。
-              </p>
             </div>
           </div>
         </section>
@@ -1549,11 +1562,6 @@ function goBack() {
     font-weight: 600;
     letter-spacing: 0.08em;
     color: var(--ink-main);
-  }
-
-  p {
-    margin-top: 4px;
-    font-size: 12px;
   }
 }
 
@@ -1957,19 +1965,6 @@ function goBack() {
   }
 }
 
-// 设置项旁 / 下方的补充说明
-.sv-card-note {
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.7;
-  color: var(--ink-muted);
-}
-
-.sv-opt-note {
-  flex: 1;
-  min-width: 200px;
-}
-
 // ── 编辑区 ──────────────────────────────────────────────
 .sv-form {
   display: flex;
@@ -2325,10 +2320,6 @@ function goBack() {
   .sv-mcp-text {
     flex: 1;
     min-width: 260px;
-
-    .sv-card-note {
-      margin-top: 4px;
-    }
   }
 
   .sv-mcp-opts {
@@ -2436,17 +2427,6 @@ function goBack() {
 
   .sv-mcp-field-spacer {
     flex: 0 0 30px;
-  }
-
-  .sv-mcp-hint {
-    margin-top: 10px;
-
-    code {
-      padding: 1px 5px;
-      border-radius: 4px;
-      background: var(--surface-2);
-      font-size: 10.5px;
-    }
   }
 }
 

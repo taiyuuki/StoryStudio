@@ -121,11 +121,6 @@ async function revealLast() {
 
 <template>
   <div class="export-panel">
-    <div class="ep-desc">
-      <i class="fa-solid fa-file-lines" />
-      <p>把整本书导出为 Markdown 或纯文本文稿，纯文本模式会自动清除格式标记。</p>
-    </div>
-
     <div class="ep-format">
       <button
         v-for="f in formats"
@@ -140,50 +135,22 @@ async function revealLast() {
     </div>
 
     <div class="ep-option">
-      <div>
-        <div class="eo-label">
-          角色一览
-        </div>
-        <div class="eo-sub">
-          在文末附上所有角色的设定速览
-        </div>
-      </div>
+      <span class="eo-label">文末附角色一览</span>
       <ElSwitch v-model="opts.includeAppendix" />
     </div>
     <div class="ep-option">
-      <div>
-        <div class="eo-label">
-          场景标题
-        </div>
-        <div class="eo-sub">
-          开启时显示每场戏的标题，关闭时用分割线分隔
-        </div>
-      </div>
+      <span class="eo-label">场景标题</span>
       <ElSwitch v-model="opts.sceneTitles" />
     </div>
     <div class="ep-option">
-      <div>
-        <div class="eo-label">
-          章节编号
-        </div>
-        <div class="eo-sub">
-          自动加上「第N章」前缀
-        </div>
-      </div>
+      <span class="eo-label">章节编号</span>
       <ElSwitch v-model="opts.chapterNumbering" />
     </div>
     <div
       v-if="isTxt"
       class="ep-option"
     >
-      <div>
-        <div class="eo-label">
-          段首缩进
-        </div>
-        <div class="eo-sub">
-          每段开头加两个全角空格，符合投稿排版习惯
-        </div>
-      </div>
+      <span class="eo-label">段首缩进</span>
       <ElSwitch v-model="opts.paragraphIndent" />
     </div>
 
@@ -224,22 +191,6 @@ async function revealLast() {
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-
-.ep-desc {
-  display: flex;
-  gap: 9px;
-  padding: 12px;
-  border-radius: 10px;
-  background: var(--surface-2);
-  font-size: 12px;
-  line-height: 1.8;
-  color: var(--ink-muted);
-
-  i {
-    color: var(--ink-accent);
-    margin-top: 4px;
-  }
 }
 
 .ep-format {
@@ -290,12 +241,6 @@ async function revealLast() {
 .eo-label {
   font-size: 13px;
   color: var(--ink-main);
-}
-
-.eo-sub {
-  margin-top: 2px;
-  font-size: 11px;
-  color: var(--ink-muted);
 }
 
 .ep-actions {

@@ -219,9 +219,6 @@ function sceneTitle(s: SceneDto): string {
       </div>
       <template v-else>
         <BookMetaForm v-model="meta" />
-        <p class="meta-hint">
-          题材、主线与体量会传给续排大纲与逐章成书，作为走向与篇幅基准；填写后随时可改。
-        </p>
       </template>
       <template #footer>
         <button
@@ -435,13 +432,6 @@ function sceneTitle(s: SceneDto): string {
   display: flex;
   justify-content: center;
   padding: 30px 0;
-  color: var(--ink-muted);
-}
-
-.meta-hint {
-  margin: 14px 0 0;
-  font-size: 11.5px;
-  line-height: 1.7;
   color: var(--ink-muted);
 }
 

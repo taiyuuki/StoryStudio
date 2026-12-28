@@ -180,9 +180,12 @@ async function openBookPanel(root: string) {
       </div>
       <p class="welcome-hint">
         把作品文件夹直接拖进窗口，也能打开
-      </p>
-      <p class="home-foot text-ink-muted">
-        作品以纯文本形式保存在你选择的文件夹里，随时可备份、可迁移
+        <HelpTip
+          label="关于作品存放的说明"
+          placement="top"
+        >
+          作品以纯文本形式保存在你选择的文件夹里，随时可备份、可迁移。
+        </HelpTip>
       </p>
     </div>
 
@@ -297,10 +300,6 @@ async function openBookPanel(root: string) {
           <span class="rr-time">{{ formatRelativeTime(p.openedAt) }}</span>
         </div>
       </div>
-
-      <p class="home-foot text-ink-muted">
-        作品以纯文本形式保存在你选择的文件夹里，随时可备份、可迁移
-      </p>
     </div>
 
     <NewProjectDialog
@@ -590,13 +589,6 @@ async function openBookPanel(root: string) {
   font-size: 11.5px;
   letter-spacing: 0.1em;
   color: var(--ink-disabled);
-}
-
-.home-foot {
-  margin-top: 40px;
-  text-align: center;
-  font-size: 12px;
-  letter-spacing: 0.1em;
 }
 
 // ── 拖放打开作品 ─────────────────────────────────────────

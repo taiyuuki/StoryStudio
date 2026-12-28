@@ -165,11 +165,6 @@ async function create() {
         </div>
       </label>
 
-      <div class="hint">
-        <i class="fa-solid fa-circle-info" />
-        不选也行，会根据书名在「文稿/StoryStudio」里自动创建一个文件夹，所有内容都保存在里面
-      </div>
-
       <!-- 书籍信息（可选）——册页式折叠 -->
       <div
         class="meta-fold"
@@ -269,21 +264,6 @@ async function create() {
   }
 }
 
-.hint {
-  display: flex;
-  gap: 7px;
-  align-items: flex-start;
-  margin: 2px 0 20px;
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--ink-muted);
-
-  i {
-    margin-top: 4px;
-    flex-shrink: 0;
-  }
-}
-
 .npd-foot {
   display: flex;
   align-items: center;
@@ -293,7 +273,7 @@ async function create() {
 
 // ── 册页式折叠开关：两侧墨线渐隐，展开体左缘一道朱色「书脊」 ──
 .meta-fold {
-  margin: 2px 0 18px;
+  margin: 6px 0 18px;
 }
 
 .meta-toggle {

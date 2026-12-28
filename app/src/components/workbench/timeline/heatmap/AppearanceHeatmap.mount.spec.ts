@@ -16,6 +16,12 @@
 import { createRenderer, h, nextTick, ref } from 'vue'
 import type { Ref } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { ID_INJECTION_KEY } from 'element-plus/es'
+
+// 图例旁的说明气泡（HelpTip）按需引入 ElPopover 样式，Node 里解析不了
+vi.mock('element-plus/es/components/popover/style/css', () => ({}))
+vi.mock('element-plus/es/components/tooltip/style/css', () => ({}))
+vi.mock('element-plus/es/components/base/style/css', () => ({}))
 import AppearanceHeatmap from './AppearanceHeatmap.vue'
 import {
     HEATMAP_COL_W,
@@ -185,6 +191,9 @@ const renderer = createRenderer<HostNode, HostNode>({
         const nodes = node.parent!.children
         nodes.splice(nodes.indexOf(node), 1)
     },
+
+    // 说明气泡（ElPopover）teleport 到 body：给个空的宿主节点当落点，免得 Vue 告警找不到
+    querySelector: () => new HostNode('body'),
     insertStaticContent(content, parent, anchor) {
         const node = new HostNode('#static', content.replace(/<[^>]+>/g, ''))
         insertNode(node, parent, anchor)
@@ -309,6 +318,9 @@ async function mountHeatmap(init: {
             onEnter:        () => {},
         }),
     })
+
+    // 应用里同样由入口注入；缺了它 ElPopover 在挂载时会告警
+    app.provide(ID_INJECTION_KEY, { prefix: 0, current: 0 })
     let unmounted = false
     const unmountApp = () => {
         if (!unmounted) {
