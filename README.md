@@ -40,6 +40,8 @@
   AI 产出遇到硬伤当场暂停，等你决策再继续
 - **AI 深度协作**：续写一句话接上你的文风；「妙笔」对话式改稿、查设定、记录事实；
   逐章成书流水线（节拍 → 整章 → 质检）自动跑完一章；多档案多 Provider，按用途分配模型
+- **成书导出**：Markdown / TXT / HTML 三种格式；HTML 是单个离线阅读文件——内嵌排版与
+  可点击目录，断网也能读，浏览器直接打印或另存为 PDF
 - **完全开放**：CLI 开箱即用；内置 MCP 服务器把项目工具集暴露给任意 Agent，
   支持只读模式与跨进程读写闸门
 
@@ -56,7 +58,8 @@
 story-studio init 我的小说                    # 新建项目
 story-studio compile -d <项目目录>            # 解析 + 全量检查
 story-studio timeline -d <项目目录>            # 全书故事时间线（--order reading 看叙事顺序）
-story-studio export -d <项目目录> -f markdown -o out --appendix
+story-studio export -d <项目目录> -f markdown -o out --appendix   # Markdown（默认）；-f txt 纯文本，加 --indent 段首缩进
+story-studio export -d <项目目录> -f html -o 我的小说.html        # 单文件离线阅读版：内嵌目录与排版，可打印成 PDF
 story-studio write -d <项目目录> -s <场景ID>  # AI 续写
 story-studio workflow run -d <项目目录>       # 逐章成书流水线
 ```
