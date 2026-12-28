@@ -651,14 +651,33 @@ fn render_link(out: &mut String, label: &str, url: &str) {
 
 /// 解析位置 `i` 处（`chars[i] == '['`）的 `[text](url)`。
 /// 返回 `(text 结束下标, url 起始下标, url 结束下标, 整个链接结束下标)`。
-/// url 取第一个 `)` 之前的内容（与 Markdown / TXT 剥离行为一致）。不是行内链接则 None。
+///
+/// url 按**括号配平**截取（CommonMark 语义，允许目标含配对括号如
+/// `https://e.com/wiki/A_(b)`）：从 `(` 起深度为 1，遇 `(` 加一、遇 `)` 减一，
+/// 深度回到 0 的那个 `)` 才是链接结束；扫描到行尾仍未配平则整段不是链接
+/// （调用方按普通文字转义处理，不留孤立括号）。
 fn split_link_at(chars: &[char], i: usize) -> Option<(usize, usize, usize, usize)> {
     let text_end = chars[i + 1..].iter().position(|&c| c == ']')? + i + 1;
     if chars.get(text_end + 1) != Some(&'(') {
         return None;
     }
     let url_start = text_end + 2;
-    let url_end = chars[url_start..].iter().position(|&c| c == ')')? + url_start;
+    let mut depth = 1usize;
+    let mut url_end = None;
+    for (offset, &c) in chars[url_start..].iter().enumerate() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    url_end = Some(url_start + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let url_end = url_end?;
     Some((text_end, url_start, url_end, url_end + 1))
 }
 
@@ -1387,13 +1406,16 @@ mod tests {
         for scheme in ["javascript:", "data:", "vbscript:", "file:"] {
             assert!(!lower.contains(scheme), "不应出现 {scheme}");
         }
-        // 链接文字保留（url 截断到第一个 `)`，多余的尾括号按普通文字输出）
-        assert!(html.contains("点我"));
-        assert!(html.contains("<p>x)</p>"));
+        // 链接按括号配平截取：整个 URL（含配对括号）判为不安全，只留文字，无孤立括号
+        assert!(html.contains("<p>一点我二</p>"));
+        assert!(html.contains("<p>x</p>"));
         assert!(html.contains("<p>y</p>"));
         assert!(html.contains("<p>z</p>"));
         assert!(html.contains("<p>f</p>"));
-        assert!(html.contains("<p>t)</p>"));
+        assert!(html.contains("<p>t</p>"));
+        // 正文区域无任何孤立括号残留（CSS 的 var() 在 head 中，不在此范围）
+        let main_body = &html[html.find("<main").unwrap()..];
+        assert!(!main_body.contains(')'));
         // 场景内不存在任何链接输出（rel 属性仅在 URL 安全时输出，
         // 文档自身的目录/回目录链接不含 rel）
         assert!(!html.contains("rel=\"noopener noreferrer\""));
@@ -1446,7 +1468,7 @@ mod tests {
             "sc_01",
             "ch_01",
             None,
-            &["开头![插图](https://e.com/a.png)结尾 ![坏图](javascript:alert(1))"],
+            &["开头![插图](https://e.com/a.png)结尾 ![坏图](javascript:alert(1))。"],
         );
         set_children(&mut ir, "ch_01", &["sc_01"]);
 
@@ -1459,9 +1481,9 @@ mod tests {
         assert!(
             html.contains("<a href=\"https://e.com/a.png\" rel=\"noopener noreferrer\">插图</a>")
         );
-        // 不安全 URL 只留文字
+        // 不安全 URL 只留文字（括号配平，无孤立括号残留）
         assert!(html.contains("开头"));
-        assert!(html.contains("结尾 坏图"));
+        assert!(html.contains("结尾 坏图。"));
     }
 
     #[test]
@@ -1482,11 +1504,46 @@ mod tests {
         let output = export_default(&ir);
         let html = &output.content;
 
-        // URL 里的引号被转义，不能截断 href 属性注入 onclick
-        assert!(html.contains("onclick=&quot;alert(1"));
+        // URL（括号配平到末尾的 `)`）里的引号被转义，不能截断 href 属性注入 onclick
+        assert!(html.contains("onclick=&quot;alert(1)"));
         assert!(!html.contains("onclick=\"alert"));
-        // 属性值中的引号实体化后，<a 标签属性完好
-        assert!(html.contains("<a href=\"https://e.com/&quot; onclick=&quot;alert(1\" rel=\"noopener noreferrer\">x</a>"));
+        // 属性值中的引号实体化后，<a 标签属性完好，段落无孤立括号
+        assert!(html.contains(
+            "<p><a href=\"https://e.com/&quot; onclick=&quot;alert(1)\" rel=\"noopener noreferrer\">x</a></p>"
+        ));
+    }
+
+    #[test]
+    fn export_html_link_url_balanced_parens() {
+        let mut ir = StoryIR::new();
+        add_book(&mut ir, "b_001", "测试");
+        put_chapter(&mut ir, "ch_01", "章节");
+        set_children(&mut ir, "b_001", &["ch_01"]);
+        put_scene(
+            &mut ir,
+            "sc_01",
+            "ch_01",
+            None,
+            &[
+                "见[维基](https://en.wikipedia.org/wiki/A_(b))条目",
+                "残缺[x](https://e.com/a",
+                "空括号[a](https://e.com/())对",
+            ],
+        );
+        set_children(&mut ir, "ch_01", &["sc_01"]);
+
+        let output = export_default(&ir);
+        let html = &output.content;
+
+        // 目标含配对括号：href 完整到末尾 `)`，其后无多余文字
+        assert!(html.contains(
+            "<a href=\"https://en.wikipedia.org/wiki/A_(b)\" rel=\"noopener noreferrer\">维基</a>条目"
+        ));
+        // 到行尾未配平：整行不是链接，按文字转义输出
+        assert!(html.contains("<p>残缺[x](https://e.com/a</p>"));
+        assert!(!html.contains("rel=\"noopener noreferrer\">x</a>"));
+        // 空括号对计入选取范围：href 含 ()
+        assert!(html.contains("<a href=\"https://e.com/()\" rel=\"noopener noreferrer\">a</a>对"));
     }
 
     // -----------------------------------------------------------------------
