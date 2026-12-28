@@ -92,7 +92,7 @@ enum Commands {
     Export {
         #[arg(short, long, default_value = ".")]
         dir: String,
-        /// 导出格式：markdown / txt / html
+        /// 导出格式：markdown（别名 md）/ txt / html
         #[arg(short, long, default_value = "markdown")]
         format: String,
         #[arg(short, long)]
@@ -1295,6 +1295,7 @@ mod tests {
         let chapter = mutations::create_chapter(&p, "第一章 风起").unwrap();
         let scene = mutations::create_scene(&p, &chapter, "雨夜", None).unwrap();
         mutations::create_fragment(&p, &scene, "林风推开门，雨水顺着屋檐滴落。").unwrap();
+        mutations::create_fragment(&p, &scene, "屋内烛火摇曳。").unwrap();
         mutations::create_entity(&p, EntityKind::Character, "林风").unwrap();
         (dir, root.display().to_string())
     }
