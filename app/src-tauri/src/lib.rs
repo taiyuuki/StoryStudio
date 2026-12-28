@@ -179,6 +179,7 @@ pub fn run() {
             commands::export_chapters,
             commands::export_txt,
             commands::export_chapters_txt,
+            commands::export_html,
             commands::write_text_file,
             // AI
             commands::get_ai_config,

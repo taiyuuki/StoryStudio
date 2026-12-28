@@ -92,13 +92,14 @@ enum Commands {
     Export {
         #[arg(short, long, default_value = ".")]
         dir: String,
+        /// 导出格式：markdown / txt / html
         #[arg(short, long, default_value = "markdown")]
         format: String,
         #[arg(short, long)]
         output: Option<String>,
         #[arg(long)]
         appendix: bool,
-        /// TXT 段首缩进（两个全角空格）
+        /// TXT 段首缩进（两个全角空格）；仅 TXT 生效，Markdown / HTML 忽略
         #[arg(long)]
         indent: bool,
     },
@@ -752,13 +753,29 @@ fn cmd_timeline(args: TimelineArgs) -> Result<(), StudioError> {
 // export
 // ============================================================================
 
-fn cmd_export(
+/// `run_export` 的执行结果：导出内容 + 可选的落盘回执
+#[derive(Debug)]
+struct ExportDone {
+    /// 用户传入的原始格式串（回显 `-o` 输出时保持原样）
+    format: String,
+    /// 导出库给出的文件名（如 manuscript.md / manuscript.html）；仅测试断言用
+    #[cfg_attr(not(test), expect(dead_code))]
+    filename: String,
+    /// 导出内容
+    content: String,
+    /// 用户传入的原始输出路径（`Some` 时文件已写入）
+    output_path: Option<String>,
+}
+
+/// 导出执行层：选格式 → 调用 story_studio_lib → `-o` 存在时落盘。
+/// 不做任何终端打印，便于单元测试；`cmd_export` 负责按现状输出。
+fn run_export(
     dir: &str,
     format: &str,
     output: Option<&str>,
     include_appendix: bool,
     paragraph_indent: bool,
-) -> Result<(), StudioError> {
+) -> Result<ExportDone, StudioError> {
     let project_dir = PathBuf::from(dir);
     let result = match format {
         "markdown" | "md" => {
@@ -771,25 +788,46 @@ fn cmd_export(
             false,
             paragraph_indent,
         )?,
+        "html" => story_studio_lib::export_html(&project_dir, include_appendix, false, false)?,
         other => {
             return Err(StudioError::Config(format!(
-                "不支持的导出格式：{other}（支持: markdown, txt）"
+                "不支持的导出格式：{other}（支持: markdown, txt, html）"
             )))
         }
     };
 
-    match output {
+    if let Some(path) = output {
+        std::fs::write(path, &result.content)?;
+    }
+
+    Ok(ExportDone {
+        format: format.to_string(),
+        filename: result.filename,
+        content: result.content,
+        output_path: output.map(String::from),
+    })
+}
+
+fn cmd_export(
+    dir: &str,
+    format: &str,
+    output: Option<&str>,
+    include_appendix: bool,
+    paragraph_indent: bool,
+) -> Result<(), StudioError> {
+    let done = run_export(dir, format, output, include_appendix, paragraph_indent)?;
+
+    match done.output_path.as_deref() {
         Some(path) => {
-            std::fs::write(path, &result.content)?;
-            let lines = result.content.lines().count();
-            let chars = result.content.chars().count();
+            let lines = done.content.lines().count();
+            let chars = done.content.chars().count();
             println!("✓ 已导出到 {path}");
-            println!("  格式：{format}");
+            println!("  格式：{}", done.format);
             println!("  行数：{lines}");
             println!("  字符：{chars}");
         }
         None => {
-            print!("{}", result.content);
+            print!("{}", done.content);
         }
     }
 
@@ -1235,4 +1273,207 @@ fn cmd_workflow_status(dir: &str) -> Result<(), StudioError> {
         println!("  {mark} 第 {} 章 {}", c.index, c.title);
     }
     Ok(())
+}
+
+// ============================================================================
+// tests — run_export 单元回归（不触终端输出）
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use story_studio_lib::mutations::{self, EntityKind};
+    use story_studio_lib::ProjectPaths;
+
+    /// 搭一个最小项目：书《测试之书》、一章一景两段正文、一名角色。
+    /// 返回（tempdir 守卫、项目根路径字符串）。
+    fn project() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = story_studio_lib::create_project(dir.path(), "测试之书").unwrap();
+        let p = ProjectPaths::new(&root);
+        let chapter = mutations::create_chapter(&p, "第一章 风起").unwrap();
+        let scene = mutations::create_scene(&p, &chapter, "雨夜", None).unwrap();
+        mutations::create_fragment(&p, &scene, "林风推开门，雨水顺着屋檐滴落。").unwrap();
+        mutations::create_entity(&p, EntityKind::Character, "林风").unwrap();
+        (dir, root.display().to_string())
+    }
+
+    /// 递归收集目录下所有常规文件：相对路径 → 内容字节（排序后可直接比对）
+    fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, &format!("{name}/"), out);
+                } else if path.is_file() {
+                    out.push((name, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, "", &mut out);
+        out.sort();
+        out
+    }
+
+    /// -f html 无 -o：返回 HTML 内容，不落任何文件
+    #[test]
+    fn html_without_output_returns_content_and_writes_nothing() {
+        let (dir, root) = project();
+        let before = snapshot(dir.path());
+        let done = run_export(&root, "html", None, false, false).unwrap();
+        assert_eq!(done.filename, "manuscript.html");
+        assert!(done.content.starts_with("<!DOCTYPE html>"));
+        assert!(done.content.contains("测试之书"));
+        assert!(done.content.contains("林风推开门"));
+        assert_eq!(done.output_path, None);
+        assert_eq!(snapshot(dir.path()), before, "无 -o 时不得写任何文件");
+    }
+
+    /// -f html -o：文件写入且字节与返回内容一致（中文内容 + 中文空格路径）
+    #[test]
+    fn html_with_output_writes_file_matching_content() {
+        let (_dir, root) = project();
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_path = out_dir.path().join("成品 小说.html");
+        let done = run_export(
+            &root,
+            "html",
+            Some(out_path.to_str().unwrap()),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            done.output_path.as_deref(),
+            Some(out_path.to_str().unwrap())
+        );
+        assert_eq!(
+            std::fs::read(&out_path).unwrap(),
+            done.content.as_bytes(),
+            "落盘字节与返回内容一致"
+        );
+        assert!(done.content.contains("林风推开门"));
+    }
+
+    /// --appendix 对 html 生效；--indent 对 html 无影响（带与不带逐字节相同）
+    #[test]
+    fn html_appendix_takes_effect_and_indent_is_ignored() {
+        let (_dir, root) = project();
+        let with_appendix = run_export(&root, "html", None, true, false).unwrap();
+        assert!(with_appendix.content.contains("附录：角色表"));
+
+        let plain = run_export(&root, "html", None, false, false).unwrap();
+        assert!(!plain.content.contains("附录：角色表"));
+
+        let indented = run_export(&root, "html", None, false, true).unwrap();
+        assert_eq!(
+            indented.content, plain.content,
+            "--indent 对 html 逐字节无效"
+        );
+    }
+
+    /// 不存在的项目 → Err（html 与 markdown 同为解析错误，先于任何导出）
+    #[test]
+    fn missing_project_is_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("不存在").display().to_string();
+        for format in ["markdown", "txt", "html"] {
+            let err = run_export(&missing, format, None, false, false).unwrap_err();
+            assert!(
+                matches!(err, StudioError::Parse { .. }),
+                "{format} 应报解析错误，实际：{err}"
+            );
+        }
+    }
+
+    /// -o 指向无法写入的路径 → Err(Io)，且不留半成品文件
+    #[test]
+    fn unwritable_output_is_io_error_and_leaves_no_file() {
+        let (_dir, root) = project();
+        // 父目录不存在
+        let out_dir = tempfile::tempdir().unwrap();
+        let orphan = out_dir.path().join("没有这个目录").join("out.md");
+        let err = run_export(
+            &root,
+            "markdown",
+            Some(orphan.to_str().unwrap()),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, StudioError::Io(_)), "实际：{err}");
+        assert!(!orphan.exists());
+        // 目标路径是一个已存在目录
+        let dir_out = tempfile::tempdir().unwrap();
+        let err = run_export(
+            &root,
+            "markdown",
+            Some(dir_out.path().to_str().unwrap()),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, StudioError::Io(_)), "实际：{err}");
+        // html 分支的写入失败同样落到 Io（此刻会先被核心占位挡住，合入后生效）
+        let err =
+            run_export(&root, "html", Some(orphan.to_str().unwrap()), false, false).unwrap_err();
+        assert!(matches!(err, StudioError::Io(_)), "实际：{err}");
+        assert!(!orphan.exists());
+    }
+
+    /// 不支持的格式 → Err(Config)，文案列出 html
+    #[test]
+    fn unsupported_format_mentions_html() {
+        let (_dir, root) = project();
+        let err = run_export(&root, "epub", None, false, false).unwrap_err();
+        assert!(matches!(err, StudioError::Config(_)), "实际：{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("html"), "错误文案应含 html，实际：{msg}");
+        assert!(msg.contains("markdown") && msg.contains("txt"));
+    }
+
+    /// 旧格式兼容：markdown / md / txt 仍返回正确文件名与内容；txt 的 --indent 仍生效
+    #[test]
+    fn legacy_formats_unchanged() {
+        let (_dir, root) = project();
+
+        for format in ["markdown", "md"] {
+            let done = run_export(&root, format, None, false, false).unwrap();
+            assert_eq!(done.filename, "manuscript.md", "格式 {format}");
+            assert!(done.content.contains("第一章 风起"));
+            assert!(done.content.contains("林风推开门"));
+        }
+
+        let txt_plain = run_export(&root, "txt", None, false, false).unwrap();
+        assert_eq!(txt_plain.filename, "manuscript.txt");
+        assert!(txt_plain.content.contains("林风推开门"));
+
+        let txt_indent = run_export(&root, "txt", None, false, true).unwrap();
+        assert_ne!(
+            txt_indent.content, txt_plain.content,
+            "--indent 必须改变 txt 输出"
+        );
+        assert!(
+            txt_indent.content.contains("\u{3000}\u{3000}林风推开门"),
+            "缩进版段首应有两个全角空格"
+        );
+    }
+
+    /// Unicode 输出路径（含中文 / 空格）可写入
+    #[test]
+    fn unicode_output_path_writes() {
+        let (_dir, root) = project();
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_path = out_dir.path().join("我的 小说 成品.txt");
+        let done = run_export(&root, "txt", Some(out_path.to_str().unwrap()), false, true).unwrap();
+        assert_eq!(
+            std::fs::read(&out_path).unwrap(),
+            done.content.as_bytes(),
+            "中文空格路径落盘与返回一致"
+        );
+    }
 }

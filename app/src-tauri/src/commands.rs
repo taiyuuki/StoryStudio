@@ -1111,6 +1111,27 @@ pub fn export_chapters_txt(
         .collect())
 }
 
+/// 导出为 HTML（单个可离线阅读的文件）；渲染委托给 story_exporter::HtmlExporter
+#[tauri::command]
+pub fn export_html(
+    root: String,
+    include_appendix: bool,
+    scene_titles: bool,
+    chapter_numbering: bool,
+) -> R<story_exporter_types::ExportOutputDto> {
+    let output = lib::export_html(
+        Path::new(&root),
+        include_appendix,
+        scene_titles,
+        chapter_numbering,
+    )
+    .map_err(e)?;
+    Ok(story_exporter_types::ExportOutputDto {
+        content: output.content,
+        filename: output.filename,
+    })
+}
+
 /// 把导出内容写入用户选择的路径
 #[tauri::command]
 pub fn write_text_file(path: String, content: String) -> R<()> {
@@ -2767,5 +2788,48 @@ mod thread_board {
             lib::thread_activity::BoardReferenceSource::None
         );
         assert_eq!(ov.reference.chapter_no, None);
+    }
+}
+
+// ── HTML 导出命令 ──────────────────────────────────────────
+
+#[cfg(test)]
+mod export_html {
+    use super::*;
+
+    fn project() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        story_project_format::init_project(dir.path(), "导出测试").unwrap();
+        let p = ProjectPaths::new(dir.path());
+        let chapter = mutations::create_chapter(&p, "第一章 风起").unwrap();
+        let scene = mutations::create_scene(&p, &chapter, "雨夜", None).unwrap();
+        mutations::create_fragment(&p, &scene, "林风推开门，雨水顺着屋檐滴落。").unwrap();
+        let root = dir.path().display().to_string();
+        (dir, root)
+    }
+
+    /// 正常导出：DTO 形状（content + filename = manuscript.html）
+    #[test]
+    fn export_html_returns_dto_with_html_filename() {
+        let (_dir, root) = project();
+        let dto = export_html(root, false, false, false).unwrap();
+        assert_eq!(dto.filename, "manuscript.html");
+        assert!(dto.content.starts_with("<!DOCTYPE html>"));
+        assert!(dto.content.contains("导出测试"), "应含书名");
+        assert!(dto.content.contains("第一章 风起"), "应含章节标题");
+        assert!(dto.content.contains("林风推开门"), "应含正文");
+    }
+
+    /// 项目不存在 → Err(String)
+    #[test]
+    fn export_html_missing_project_is_err_string() {
+        let err = export_html(
+            "/nonexistent/html-bridge-project".into(),
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
     }
 }
