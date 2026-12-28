@@ -6,11 +6,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
-    sceneOfFragment: vi.fn(),
-    selectScene:     vi.fn(),
+    sceneOfFragment:  vi.fn(),
+    selectScene:      vi.fn(),
     cancelNavigation: vi.fn(),
-    error:           vi.fn(),
-    warning:         vi.fn(),
+    error:            vi.fn(),
+    warning:          vi.fn(),
 }))
 
 vi.mock('element-plus', () => ({ ElMessage: { error: mocks.error, warning: mocks.warning } }))

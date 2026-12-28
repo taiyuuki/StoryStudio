@@ -3,7 +3,7 @@ import type { DeletedFragmentDto } from '@/api/backend'
 
 // 已删段落找回列表（纯展示，SSR 可测）：数据由 DeletedFragmentsDialog
 // 按当前场景从 store 提供，选中后进入该片段的版本历史。
-const props = defineProps<{ entries: DeletedFragmentDto[] }>()
+defineProps<{ entries: DeletedFragmentDto[] }>()
 const emit = defineEmits<{ browse: [fragmentId: string] }>()
 
 function formatTime(ts: number): string {

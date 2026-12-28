@@ -1,9 +1,11 @@
 <script setup lang="ts">
+
 // 诊断规则管理 — 独立管理组件（桌面诊断面板工具区挂载）
 //
 // 数据来自后端 compiler_rules / set_compiler_rule：config/compiler.toml 的
 // 真实合并语义（rules + severity_overrides + off），不另建规则引擎。
 // 关闭/恢复成功后由组合式函数立即重编译，诊断列表同步新结果。
+
 import { onMounted } from 'vue'
 import { useCompilerRules } from '@/composables/useCompilerRules'
 
@@ -72,7 +74,7 @@ function sevLabel(sev: string): string {
             :class="`cr-sev--${r.severity ?? 'off'}`"
             :title="r.severity === null
               ? '已关闭（全项目不报告）'
-              : (r.overridden ? `已覆盖（默认 ${sevLabel(r.defaultSeverity)}）` : `默认 ${sevLabel(r.defaultSeverity)}`)"
+              : r.overridden ? `已覆盖（默认 ${sevLabel(r.defaultSeverity)}）` : `默认 ${sevLabel(r.defaultSeverity)}`"
           >
             {{ r.severity === null ? '已关闭' : sevLabel(r.severity) }}
           </span>

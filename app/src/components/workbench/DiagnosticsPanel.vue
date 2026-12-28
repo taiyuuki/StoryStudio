@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import CompilerRulesPanel from './CompilerRulesPanel.vue'
 import { useDiagIgnore } from '@/composables/useDiagIgnore'
 import { useDiagReveal } from '@/composables/useDiagReveal'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { IgnoreEntryState, IgnoredDiagnosticDto } from '@/api/backend'
-import CompilerRulesPanel from './CompilerRulesPanel.vue'
 
 const store = useWorkspaceStore()
 
@@ -592,7 +592,6 @@ function fmtTime(ms: number): string {
   border-color: var(--state-warning);
   background: color-mix(in srgb, var(--state-warning) 8%, transparent);
 }
-
 
 .stat {
   display: flex;

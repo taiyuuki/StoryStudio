@@ -55,9 +55,9 @@ it('恢复失败如实报错；跨项目的迟到恢复回执不落进新项目'
     expect(store.deletedFragments.map(d => d.fragmentId)).toEqual(['f'])
 
     // 恢复失败：错误可见，列表原样保留（入口不消失）
-    restoreVer.mockRejectedValueOnce("片段 'f' 的版本 42 不存在")
+    restoreVer.mockRejectedValueOnce('片段 \'f\' 的版本 42 不存在')
     expect(await store.restoreVersion('f', 42)).toBe(false)
-    expect(ElMessage.error).toHaveBeenCalledWith("片段 'f' 的版本 42 不存在")
+    expect(ElMessage.error).toHaveBeenCalledWith('片段 \'f\' 的版本 42 不存在')
     expect(store.deletedFragments.map(d => d.fragmentId)).toEqual(['f'])
 
     // 甲书的恢复 IPC 挂起期间切到乙书：回执释放后不得改写乙书

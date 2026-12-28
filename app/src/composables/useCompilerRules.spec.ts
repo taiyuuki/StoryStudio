@@ -6,10 +6,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
 const mocks = vi.hoisted(() => ({
-    compilerRules:  vi.fn(),
+    compilerRules:   vi.fn(),
     setCompilerRule: vi.fn(),
-    runCompile:     vi.fn(),
-    rootValue:      '',
+    runCompile:      vi.fn(),
+    rootValue:       '',
 }))
 
 vi.mock('element-plus', () => ({ ElMessage: {} }))
@@ -80,7 +80,7 @@ describe('useCompilerRules', () => {
         mocks.compilerRules.mockReturnValue(new Promise(r => { resolveOld = r }))
         const c = useCompilerRules()
         const pending = c.load()
-        mocks.rootValue = '/tmp/novel2'      // 响应回来前切了项目
+        mocks.rootValue = '/tmp/novel2' // 响应回来前切了项目
         resolveOld(RULES)
         await pending
         expect(c.rules.value).toEqual([])

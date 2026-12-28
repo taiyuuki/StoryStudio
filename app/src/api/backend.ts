@@ -595,15 +595,15 @@ export interface TimeStepDto {
 
 /** timeline_overview 返回的整份时间线索引 */
 export interface TimelineOverviewDto {
-    bookTitle: string
-    eras:      string[]
-    volumes:   TimelineVolumeDto[]
-    chapters:  TimelineChapterDto[]
-    entities:  TimelineEntityDto[]
-    scenes:    TimelineSceneDto[]
-    story:     StoryGroupDto[]
-    reading:   TimeStepDto[]
-    stats:     TimelineStatsDto
+    bookTitle:     string
+    eras:          string[]
+    volumes:       TimelineVolumeDto[]
+    chapters:      TimelineChapterDto[]
+    entities:      TimelineEntityDto[]
+    scenes:        TimelineSceneDto[]
+    story:         StoryGroupDto[]
+    reading:       TimeStepDto[]
+    stats:         TimelineStatsDto
     largeJumpDays: number
 
     /** 不阻断的数据问题 */
@@ -632,8 +632,8 @@ export interface DiagDto {
     source: string
 
     /** 具体目标（稳定 ID；忽略键的一部分） */
-    structure:  string | null
-    assertion:  string | null
+    structure: string | null
+    assertion: string | null
 
     /** 是否可被单条忽略（非 Error、有具体目标、未修复）；由后端判定，前端不自行推断 */
     ignorable: boolean
@@ -670,18 +670,19 @@ export interface CompileDto {
 
 /** 一条被忽略的诊断（含当前是否仍在吞着该问题） */
 export interface IgnoredDiagnosticDto {
+
     /** 稳定键的内容哈希（restore 用） */
     id: string
 
     /** 稳定来源："parser" / "compiler:<rule_id>" / "validator:<name>" */
-    source:   string
-    code:     string
+    source: string
+    code:   string
 
     /** 具体目标（忽略时的键，至少一项非空） */
-    entity:     string | null
-    fragment:   string | null
-    structure:  string | null
-    assertion:  string | null
+    entity:    string | null
+    fragment:  string | null
+    structure: string | null
+    assertion: string | null
 
     /** 忽略时的诊断消息（键的一部分：消息变了视为新问题，不再吞） */
     evidence: string
@@ -706,7 +707,7 @@ export interface IgnoredDiagnosticDto {
 export type IgnoreEntryState = 'active' | 'escalated' | 'invalid' | 'missing'
 
 export interface IgnoreListDto {
-    entries:        IgnoredDiagnosticDto[]
+    entries: IgnoredDiagnosticDto[]
 
     /** 当前被吞掉的总条数 */
     suppressedCount: number
@@ -718,10 +719,10 @@ export interface IgnoreDiagnosticRequest {
     code:   string
 
     /** 具体目标（与忽略时一致，全部可选但须有非 undefined 项） */
-    entity?:     string | null
-    fragment?:   string | null
-    structure?:  string | null
-    assertion?:  string | null
+    entity?:    string | null
+    fragment?:  string | null
+    structure?: string | null
+    assertion?: string | null
 
     /** 忽略时的诊断消息 */
     evidence: string
@@ -736,6 +737,7 @@ export interface IgnoreDiagnosticRequest {
 // ── 诊断规则管理（config/compiler.toml） ───────────────────
 
 export interface CompilerRuleDto {
+
     /** 规则 ID（compiler.toml 的键） */
     id: string
 
@@ -926,13 +928,13 @@ export interface DeletedFragmentDto {
     fragmentId: string
 
     /** 删除时所在场景（恢复时挂回的目标） */
-    sceneId:    string
+    sceneId: string
 
     /** 恢复时插入的位置（0-based，已按当前场景长度收敛） */
-    position:   number
+    position: number
 
     /** 最新一版快照 */
-    latest:     FragmentVersionDto
+    latest: FragmentVersionDto
 }
 
 /** 版本差异行（kind: same | added | removed | skipped） */

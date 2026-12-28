@@ -16,8 +16,10 @@ export function useCompilerRules() {
     /** 全部可配规则（含当前无命中、已禁用的） */
     const rules = ref<CompilerRuleDto[]>([])
     const loading = ref(false)
+
     /** 正在切换的规则 ID（null = 空闲） */
     const toggling = ref<string | null>(null)
+
     /** 读/写失败信息（空 = 正常）；损坏文件时列表不可用 */
     const configError = ref('')
 
@@ -25,13 +27,14 @@ export function useCompilerRules() {
         const rootAtCall = store.root
         if (!rootAtCall) {
             rules.value = []
+
             return
         }
         loading.value = true
         configError.value = ''
         try {
             const list = await api.compilerRules(rootAtCall)
-            if (store.root !== rootAtCall) return          // 旧项目响应：丢弃
+            if (store.root !== rootAtCall) return // 旧项目响应：丢弃
             rules.value = list
         }
         catch(err) {
@@ -52,13 +55,14 @@ export function useCompilerRules() {
         configError.value = ''
         try {
             const list = await api.setCompilerRule(rootAtCall, id, enabled)
-            if (store.root !== rootAtCall) return          // 旧项目响应：丢弃
+            if (store.root !== rootAtCall) return // 旧项目响应：丢弃
             rules.value = list
-            await store.runCompile()                       // 切换后立即重编译
+            await store.runCompile() // 切换后立即重编译
         }
         catch(err) {
             if (store.root !== rootAtCall) return
             configError.value = (err as Error).message
+
             // 静默回读：让列表回到真实状态，但保留上面的写失败信息可见
             const list = await api.compilerRules(rootAtCall).catch(() => null)
             if (list !== null && store.root === rootAtCall) rules.value = list

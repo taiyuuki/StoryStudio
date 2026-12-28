@@ -20,9 +20,7 @@ vi.mock('element-plus', () => ({
 vi.mock('element-plus/es/components/popover/style/css', () => ({}))
 vi.mock('element-plus/es/components/tooltip/style/css', () => ({}))
 vi.mock('element-plus/es/components/base/style/css', () => ({}))
-vi.mock('@/stores/ui', () => ({
-    useUiStore: () => ({ lastScene: {}, activePanel: null, rememberProject: vi.fn(), rememberScene: vi.fn() }),
-}))
+vi.mock('@/stores/ui', () => ({ useUiStore: () => ({ lastScene: {}, activePanel: null, rememberProject: vi.fn(), rememberScene: vi.fn() }) }))
 
 import DiagnosticsPanel from './DiagnosticsPanel.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -30,16 +28,16 @@ import type { DiagDto, IgnoredDiagnosticDto } from '@/api/backend'
 
 function diag(over: Partial<DiagDto> = {}): DiagDto {
     return {
-        severity: 'warning',
-        code:     'thread_stalled',
-        message:  '线索「旧宅的钥匙」已埋下 3 卷仍未回收',
-        rule:     'thread_checks',
-        entity:   null,
-        fragment: 'f_0001',
-        source:   'compiler:thread_checks',
-        structure: null,
-        assertion: null,
-        ignorable:    true,
+        severity:      'warning',
+        code:          'thread_stalled',
+        message:       '线索「旧宅的钥匙」已埋下 3 卷仍未回收',
+        rule:          'thread_checks',
+        entity:        null,
+        fragment:      'f_0001',
+        source:        'compiler:thread_checks',
+        structure:     null,
+        assertion:     null,
+        ignorable:     true,
         ignoreBlocker: null,
         scenes:        [],
         timeRelated:   false,
@@ -49,18 +47,18 @@ function diag(over: Partial<DiagDto> = {}): DiagDto {
 
 function entry(over: Partial<IgnoredDiagnosticDto> = {}): IgnoredDiagnosticDto {
     return {
-        id: 'aa11',
-        source: 'compiler:thread_checks',
-        code: 'thread_stalled',
-        entity: null,
-        fragment: 'f_0001',
+        id:        'aa11',
+        source:    'compiler:thread_checks',
+        code:      'thread_stalled',
+        entity:    null,
+        fragment:  'f_0001',
         structure: null,
         assertion: null,
-        evidence: '线索「旧宅的钥匙」已埋下 3 卷仍未回收',
-        severity: 'warning',
-        reason: '长线伏笔，末卷统一回收',
+        evidence:  '线索「旧宅的钥匙」已埋下 3 卷仍未回收',
+        severity:  'warning',
+        reason:    '长线伏笔，末卷统一回收',
         ignoredAt: 1700000000000,
-        active: true,
+        active:    true,
         state:     'active',
         ...over,
     }
@@ -68,19 +66,19 @@ function entry(over: Partial<IgnoredDiagnosticDto> = {}): IgnoredDiagnosticDto {
 
 /** 直接置入 store 状态后 SSR 渲染（不经过后端） */
 async function html(opts: {
-    diagnostics?: DiagDto[]
+    diagnostics?:  DiagDto[]
     ignoredCount?: number
-    entries?: IgnoredDiagnosticDto[]
-    listError?: string
+    entries?:      IgnoredDiagnosticDto[]
+    listError?:    string
 }) {
     setActivePinia(createPinia())
     const store = useWorkspaceStore()
     store.compileResult = {
-        ok: true,
-        error: null,
-        diagnostics: opts.diagnostics ?? [],
+        ok:           true,
+        error:        null,
+        diagnostics:  opts.diagnostics ?? [],
         ignoredCount: opts.ignoredCount ?? 0,
-        stats: { fragmentCount: 2, entityCount: 1, edgeCount: 0, assertionCount: 0, evidenceCount: 0 },
+        stats:        { fragmentCount: 2, entityCount: 1, edgeCount: 0, assertionCount: 0, evidenceCount: 0 },
     }
     store.ignoredDiagnostics = opts.entries ?? []
     store.ignoredListError = opts.listError ?? ''
@@ -113,9 +111,9 @@ it('可忽略的非错误单项有独立忽略按钮；Error 与无目标项不�
 
 it('例外表展示证据、原因、生效状态与恢复入口，问题消失的条目标记', async() => {
     const out = await html({
-        diagnostics: [],
+        diagnostics:  [],
         ignoredCount: 2,
-        entries: [
+        entries:      [
             entry(),
             entry({ id: 'bb22', evidence: '另一条已修复的问题', active: false, state: 'missing', reason: '旧版本残留' }),
         ],

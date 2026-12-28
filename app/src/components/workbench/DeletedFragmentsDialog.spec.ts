@@ -1,5 +1,5 @@
 // @vitest-environment merge-test
-import { createRenderer, nextTick } from 'vue'
+import { createRenderer } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { deletedList, listVersions, open, readVersion, restoreVer } from '@/stores/workspace.fixture'
 
@@ -7,10 +7,10 @@ vi.mock('element-plus/es/components/dialog/style/css', () => ({}))
 vi.mock('element-plus/es/components/base/style/css', () => ({}))
 vi.mock('element-plus/es/components/loading/style/css', () => ({}))
 vi.doMock('element-plus/es', () => ({
-    ElDialog: { inheritAttrs: false, template: '<slot /><slot name="footer" />' },
+    ElDialog:           { inheritAttrs: false, template: '<slot /><slot name="footer" />' },
     ElLoadingDirective: {},
-    ElMessage: { error: vi.fn(), warning: vi.fn(), success: vi.fn() },
-    ElMessageBox: { confirm: vi.fn(() => Promise.resolve()) },
+    ElMessage:          { error: vi.fn(), warning: vi.fn(), success: vi.fn() },
+    ElMessageBox:       { confirm: vi.fn(() => Promise.resolve()) },
 }))
 const { default: DeletedFragmentsDialog } = await import('./DeletedFragmentsDialog.vue')
 
@@ -67,8 +67,10 @@ it('接受删除后场景页仍可找回：入口列出已删段落，从版本�
     expect((ElMessageBox as unknown as Record<string, unknown>).confirm).toBeTypeOf('function')
 
     deletedList.mockResolvedValue([{
-        fragmentId: 'f', sceneId: 's', position: 0,
-        latest: { timestamp: 42, words: 3, bytes: 20 },
+        fragmentId: 'f',
+        sceneId:    's',
+        position:   0,
+        latest:     { timestamp: 42, words: 3, bytes: 20 },
     }])
     const store = await open()
     const root = new ElementNode('root')
@@ -84,8 +86,8 @@ it('接受删除后场景页仍可找回：入口列出已删段落，从版本�
 
     async function click(label: string) {
         const button = root.find('button', label)!
-        expect(button.props.disabled).toBeFalsy()
-        ;(button.props.onClick as (e: { stopPropagation(): void }) => void)({ stopPropagation() {} })
+        expect(button.props.disabled).toBeFalsy();
+        (button.props.onClick as (e: { stopPropagation(): void }) => void)({ stopPropagation() {} })
         await vi.advanceTimersByTimeAsync(0)
     }
 
@@ -96,13 +98,13 @@ it('接受删除后场景页仍可找回：入口列出已删段落，从版本�
     expect(root.content).toContain('选择左侧版本查看内容')
 
     // 选中版本预览；已删模式没有「与当前内容对比」（磁盘上已无正文）
-    const rows: ElementNode[] = []
-    ;(function collect(n: ElementNode) {
+    const rows: ElementNode[] = [];
+    (function collect(n: ElementNode) {
         if (n.tag === 'li' && typeof n.props.onClick === 'function') rows.push(n)
         n.children.forEach(collect)
     })(root)
-    const row = rows[0]!
-    ;(row.props.onClick as () => void)()
+    const row = rows[0]!;
+    (row.props.onClick as () => void)()
     await vi.advanceTimersByTimeAsync(0)
     expect(readVersion).toHaveBeenCalledWith({ root: '/book', fragmentId: 'f', timestamp: 42 })
     expect(root.find('pre')?.content).toContain('历史稿')

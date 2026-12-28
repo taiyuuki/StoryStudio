@@ -360,8 +360,8 @@ async function saveSummary() {
 
       <AiWriteDialog v-model="aiDialogOpen" />
       <DeletedFragmentsDialog
-        v-model="deletedOpen"
         :key="store.root"
+        v-model="deletedOpen"
       />
       <!-- 审校报告（状态在 useAiCheck 单例，全应用单实例挂载） -->
       <AiCheckReportDialog />
