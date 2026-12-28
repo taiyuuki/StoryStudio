@@ -4248,6 +4248,7 @@ dependencies = [
  "story-compiler",
  "story-mcp",
  "story-studio-lib",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
