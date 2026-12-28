@@ -5,12 +5,14 @@
 //! - 渲染信息（章节编号、页码）在管道内计算，不写回 IR
 //! - 锚点注释在导出时剥离
 //!
-//! v0.1 实现 Markdown / TXT 导出。EPUB / PDF 留待后续。
+//! v0.1 实现 Markdown / TXT / HTML 导出。EPUB / PDF 留待后续。
 
+pub mod html;
 pub mod manuscript;
 pub mod markdown;
 pub mod txt;
 
+pub use html::HtmlExporter;
 pub use manuscript::{
     collect_manuscript, strip_anchor_comments, ChapterText, Manuscript, SceneText,
 };
