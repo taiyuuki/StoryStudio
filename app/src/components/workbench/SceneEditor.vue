@@ -100,95 +100,98 @@ async function saveSummary() {
 <template>
   <section class="editor-col">
     <template v-if="scene">
-      <div class="editor-toolbar">
-        <div class="crumb">
-          <span class="crumb-chapter">{{ scene.chapterTitle }}</span>
-          <i class="fa-solid fa-angle-right" />
-          <span class="crumb-scene">场景</span>
-        </div>
+      <div class="editor-toolbar-box">
+        <div class="editor-toolbar">
+          <div class="crumb">
+            <span class="crumb-chapter">{{ scene.chapterTitle }}</span>
+            <i class="fa-solid fa-angle-right" />
+            <span class="crumb-scene">场景</span>
+          </div>
 
-        <div class="tool-right">
-          <!-- 故事时间线：覆盖中央栏的全书视图，打开时呈激活态 -->
-          <button
-            class="ink-btn ink-btn--sm"
-            :class="{ 'is-on': ui.timelineOpen }"
-            title="故事时间线：在阅读顺序之外看清事件先后（Ctrl/Cmd+Shift+T）"
-            @click="ui.timelineOpen = !ui.timelineOpen"
-          >
-            <i class="fa-solid fa-timeline" />
-            时间线
-          </button>
+          <div class="tool-right">
+            <!-- 故事时间线：覆盖中央栏的全书视图，打开时呈激活态 -->
+            <!-- 按钮文字都包在 .tool-label 里：中央栏不够宽时按下方容器查询收起，只留图标 -->
+            <button
+              class="ink-btn ink-btn--sm"
+              :class="{ 'is-on': ui.timelineOpen }"
+              title="故事时间线：在阅读顺序之外看清事件先后（Ctrl/Cmd+Shift+T）"
+              @click="ui.timelineOpen = !ui.timelineOpen"
+            >
+              <i class="fa-solid fa-timeline" />
+              <span class="tool-label">时间线</span>
+            </button>
 
-          <button
-            class="ink-btn ink-btn--sm"
-            title="整章连读：连续阅读本章全部场景（Esc 回到编辑）"
-            @click="ui.chapterRead = scene.chapterId"
-          >
-            <i class="fa-solid fa-book-open" />
-            阅读
-          </button>
+            <button
+              class="ink-btn ink-btn--sm"
+              title="整章连读：连续阅读本章全部场景（Esc 回到编辑）"
+              @click="ui.chapterRead = scene.chapterId"
+            >
+              <i class="fa-solid fa-book-open" />
+              <span class="tool-label">阅读</span>
+            </button>
 
-          <button
-            class="ink-btn ink-btn--sm ai-ghost-toggle"
-            :class="{ 'is-on': ui.aiGhost }"
-            :title="
-              ui.aiGhost
-                ? 'AI 行内补全已开启：输入停顿时预测下文（灰色幽灵字），Tab 采纳 / Esc 关闭 / Alt+\\ 手动触发。点击关闭'
-                : 'AI 行内补全已关闭。点击开启：输入停顿时预测下文，Tab 采纳'
-            "
-            @click="ui.aiGhost = !ui.aiGhost"
-          >
-            <i class="fa-solid fa-ghost" />
-            {{ ui.aiGhost ? '补全开' : '补全关' }}
-          </button>
+            <button
+              class="ink-btn ink-btn--sm ai-ghost-toggle"
+              :class="{ 'is-on': ui.aiGhost }"
+              :title="
+                ui.aiGhost
+                  ? 'AI 行内补全已开启：输入停顿时预测下文（灰色幽灵字），Tab 采纳 / Esc 关闭 / Alt+\\ 手动触发。点击关闭'
+                  : 'AI 行内补全已关闭。点击开启：输入停顿时预测下文，Tab 采纳'
+              "
+              @click="ui.aiGhost = !ui.aiGhost"
+            >
+              <i class="fa-solid fa-ghost" />
+              <span class="tool-label">{{ ui.aiGhost ? '补全开' : '补全关' }}</span>
+            </button>
 
-          <button
-            class="ink-btn ink-btn--sm"
-            :disabled="checking"
-            title="AI 味检测本场景，结果自动填入妙笔由它逐条改进"
-            @click="checkScene"
-          >
-            <i :class="checking ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-magnifying-glass'" />
-            {{ checking ? '检测中…' : 'AI 审校' }}
-          </button>
+            <button
+              class="ink-btn ink-btn--sm"
+              :disabled="checking"
+              title="AI 味检测本场景，结果自动填入妙笔由它逐条改进"
+              @click="checkScene"
+            >
+              <i :class="checking ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-magnifying-glass'" />
+              <span class="tool-label">{{ checking ? '检测中…' : 'AI 审校' }}</span>
+            </button>
 
-          <button
-            v-if="checkReport"
-            class="ink-btn ink-btn--sm ai-report-btn"
-            title="查看最近一次 AI 审校报告（关闭对话框不会丢）"
-            @click="openReport"
-          >
-            <i class="fa-solid fa-clipboard-list" />
-            审校报告
-            <span class="ai-report-badge num">{{ checkReport.result.items.length }}</span>
-          </button>
+            <button
+              v-if="checkReport"
+              class="ink-btn ink-btn--sm ai-report-btn"
+              title="查看最近一次 AI 审校报告（关闭对话框不会丢）"
+              @click="openReport"
+            >
+              <i class="fa-solid fa-clipboard-list" />
+              <span class="tool-label">审校报告</span>
+              <span class="ai-report-badge num">{{ checkReport.result.items.length }}</span>
+            </button>
 
-          <ElPopover
-            v-model:visible="metaOpen"
-            placement="bottom-end"
-            :width="380"
-            trigger="click"
-          >
-            <template #reference>
-              <button
-                class="ink-btn ink-btn--sm"
-                title="场景设定"
-              >
-                <i class="fa-solid fa-sliders" />
-                场景设定
-              </button>
-            </template>
-            <SceneMetaPopover @close="metaOpen = false" />
-          </ElPopover>
+            <ElPopover
+              v-model:visible="metaOpen"
+              placement="bottom-end"
+              :width="380"
+              trigger="click"
+            >
+              <template #reference>
+                <button
+                  class="ink-btn ink-btn--sm"
+                  title="场景设定"
+                >
+                  <i class="fa-solid fa-sliders" />
+                  <span class="tool-label">场景设定</span>
+                </button>
+              </template>
+              <SceneMetaPopover @close="metaOpen = false" />
+            </ElPopover>
 
-          <button
-            class="ink-btn ink-btn--sm ink-btn--primary"
-            :disabled="store.aiWriting"
-            @click="aiDialogOpen = true"
-          >
-            <i :class="store.aiWriting ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-wand-magic-sparkles'" />
-            {{ store.aiWriting ? '落墨中…' : '续写' }}
-          </button>
+            <button
+              class="ink-btn ink-btn--sm ink-btn--primary"
+              :disabled="store.aiWriting"
+              @click="aiDialogOpen = true"
+            >
+              <i :class="store.aiWriting ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-wand-magic-sparkles'" />
+              <span class="tool-label">{{ store.aiWriting ? '落墨中…' : '续写' }}</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -388,31 +391,99 @@ async function saveSummary() {
 }
 
 // ── 工具条 ──────────────────────────────────────────────
+// 工具条的排布跟「中央栏有多宽」走（右栏展开后中央栏可能只剩三四百像素，窗口宽度
+// 在这里不算数）。容器查询只能作用于后代，所以专门包一层做容器（同时间线顶栏）
+.editor-toolbar-box {
+  flex-shrink: 0;
+  container: editor-toolbar / inline-size;
+}
+
 .editor-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 46px;
-  padding: 0 16px;
-  flex-shrink: 0;
+  gap: 12px;
+
+  // 单行、不换行：宽度不够时由面包屑让位（章名省略号），而不是按钮组整组掉到第二行。
+  // min-height 而非 height：只有按钮组自己放不下、在组内折行时才会长高
+  min-height: 46px;
+  padding: 5px 16px;
 }
 
 .crumb {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0; // 允许被按钮组挤压，章名走省略号，绝不折行
   font-size: 12.5px;
   color: var(--ink-muted);
 
   i {
+    flex-shrink: 0;
     font-size: 9px;
   }
+}
+
+.crumb-chapter {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.crumb-scene {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .tool-right {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+
+  // 兜底：按钮组比中央栏还宽时（只可能在极窄栏），在组内按整只按钮折行，绝不溢出
+  max-width: 100%;
+  flex-wrap: wrap;
+
+  // 按钮文字绝不折行：窄了由下面的容器查询收起文字，而不是把词拆成两行
+  .ink-btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+}
+
+// 中央栏放不下「章名 + 全部带字的按钮」（按钮组带字约 505px，带审校报告约 630px）：
+// 次要按钮只留图标（title 仍是完整说明，补全开关靠点亮态区分开关），把位置让给章名；
+// 主操作「续写」留字。面包屑按剩余宽度省略
+@container editor-toolbar (max-width: 759px) {
+  .tool-right .ink-btn:not(.ink-btn--primary) .tool-label {
+    display: none;
+  }
+}
+
+// 更窄：全部只留图标、间距收紧，按钮组靠右；面包屑让无可让（与纸头的章名 / 场景名
+// 重复），整条让位。阈值按最坏情况定——带审校报告、续写中（「落墨中…」比「续写」宽）
+// 时按钮组约 400px，520px 上面包屑至少还剩 70px；右栏展开 + 900px 窗口时中央栏约 344px
+@container editor-toolbar (max-width: 519px) {
+  .editor-toolbar {
+    justify-content: flex-end;
+  }
+
+  .crumb {
+    display: none;
+  }
+
+  .tool-label {
+    display: none;
+  }
+
+  .tool-right {
+    gap: 6px;
+
+    .ink-btn {
+      padding: 0 8px;
+    }
+  }
 }
 
 // AI 行内补全开关 / 时间线开关：开启时以强调色点亮
