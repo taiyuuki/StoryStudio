@@ -13,6 +13,10 @@ const bridge = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: bridge.listen }))
 
+// 翻开 ui.reviewOpen 会触发 review store 的打开编排（load）：这些用例不关心
+// 数据，统一拒绝以防 Tauri 边界被静默穿透
+bridge.invoke.mockImplementation((cmd: string) => Promise.reject(new Error(`unexpected: ${cmd}`)))
+
 // ElDialog / ElDropdown / ElPopover 按需引入的样式表在 Node 里解析不了（也不影响
 // 交互契约）；三个入口组件各自的样式链全部 mock 掉（写法同 ExportPanel.spec）
 vi.mock('element-plus/es/components/base/style/css', () => ({}))

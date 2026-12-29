@@ -257,13 +257,24 @@ it('上一条 / 下一条调 prev / next；端点禁用；显示「第 i / N 条
     await settle()
     expect(root.content).toContain('第 2 / 8 条')
 
+    // 中间条：上一条与下一条都必须可用（防端点判定过严把倒数第二条禁掉）
+    expect(byAction('prev')!.props.disabled).toBe(false)
+    expect(byAction('next')!.props.disabled).toBe(false)
+
     handler(byAction('prev')!, 'onClick')()
     expect(review.currentKey).toBe('k_err_1')
 
-    // 末条：next 禁用
+    // 倒数第二条（第 7 条 / k_info_1）：下一条仍必须可用——端点判定过严
+    // （把倒数第二条也禁掉）在这里露馅
+    await select('k_info_1')
+    expect(byAction('prev')!.props.disabled).toBe(false)
+    expect(byAction('next')!.props.disabled).toBe(false)
+
+    // 末条：next 禁用、prev 可用
     const lastKey = review.visible[review.visible.length - 1]!.key
     await select(lastKey)
     expect(byAction('next')!.props.disabled).toBe(true)
+    expect(byAction('prev')!.props.disabled).toBe(false)
     expect(root.content).toContain('第 8 / 8 条')
 })
 

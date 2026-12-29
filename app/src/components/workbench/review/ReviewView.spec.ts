@@ -58,6 +58,31 @@ class HostNode extends EventTarget {
         return this.text + this.children.map(n => n.content).join('')
     }
 
+    /** data-* 属性视图（清单滚动恢复读 row.dataset.key） */
+    get dataset(): Record<string, string | undefined> {
+        return new Proxy({}, {
+            get: (_t, key: string) => {
+                const v = this.props[`data-${key}`]
+
+                return v === undefined ? undefined : String(v)
+            },
+        })
+    }
+
+    /** 与真实 DOM 同名的子树查找（清单组件依赖 [attr] / [attr="value"] 两种形式） */
+    querySelectorAll(selector: string): HostNode[] {
+        const attr = /^\[([\w-]+)(?:="([^"]*)")?]$/.exec(selector)
+        if (!attr) return []
+
+        return descendants(this).filter(n => {
+            const v = n.props[attr[1]!]
+            if (v === undefined) return false
+            if (attr[2] === undefined) return true
+
+            return String(v) === attr[2]
+        })
+    }
+
     focus() {}
 }
 
@@ -108,7 +133,7 @@ async function settle(): Promise<void> {
     await nextTick()
 }
 
-/** root 传空串时不触发首开兜底加载（onMounted 只在有项目时 load） */
+/** root 缺省为空项目：store 的打开 watcher 需要非空 root 才发起加载 */
 async function mountView(opts: { root?: string } = {}) {
 
     // 真实 ui store 需要 document（applyTheme 改 classList）；workspace 建 store 时
@@ -258,7 +283,7 @@ it('Esc 在视图内关闭；焦点在输入控件里时不关；非 Esc 不触�
     expect(ui.reviewOpen).toBe(true)
 })
 
-it('首开兜底：overview 缺失、不在途、有项目时自动发起 review_overview', async() => {
+it('打开工作台（ui.reviewOpen 变 true）：store 编排立即发起 review_overview 并渲染', async() => {
     const calls: string[] = []
     bridge.invoke.mockImplementation((cmd: string) => {
         calls.push(cmd)
@@ -266,25 +291,108 @@ it('首开兜底：overview 缺失、不在途、有项目时自动发起 review
 
         return pending()
     })
-    const { review } = await mountView({ root: '/book' })
+    const { view, review, ui } = await mountView({ root: '/book' })
+    ui.reviewOpen = true
     await settle()
     await settle()
 
     expect(calls).toContain('review_overview')
     expect(review.overview?.bookTitle).toBe('山海遗事')
+    expect(view.props['data-state']).toBe('ready')
 })
 
-it('无项目（root 为空）不自动加载：保持 no-data 态', async() => {
+it('无项目（root 为空）时打开也不发请求：保持 no-data 态', async() => {
     const calls: string[] = []
     bridge.invoke.mockImplementation((cmd: string) => {
         calls.push(cmd)
 
         return pending()
     })
-    const { view, review } = await mountView()
+    const { view, review, ui } = await mountView()
+    ui.reviewOpen = true
+    await settle()
     await settle()
 
     expect(calls).not.toContain('review_overview')
     expect(view.props['data-state']).toBe('no-data')
     expect(review.overview).toBeNull()
+})
+
+it('工作台开着时 compileResult 变化：「正在更新…」出现，防抖重拉完成后消失', async() => {
+    bridge.invoke.mockImplementation((cmd: string) =>
+        cmd === 'review_overview' ? Promise.resolve(REVIEW_OVERVIEW) : pending())
+    const { view, review, ui, workspace } = await mountView({ root: '/book' })
+
+    // 首次打开：正常渲染，无过期标记
+    ui.reviewOpen = true
+    await settle()
+    await settle()
+    expect(review.overview).not.toBeNull()
+    expect(review.stale).toBe(false)
+    expect(view.content).not.toContain('正在更新…')
+
+    // 正文重检（compileResult 引用更新）：旧总览立即过期，开着排 300ms 防抖重拉
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
+    workspace.compileResult = { ok: true, error: null, diagnostics: [], ignoredCount: 0, stats: { fragmentCount: 1, entityCount: 0, edgeCount: 0, assertionCount: 0, evidenceCount: 0 } }
+    await settle()
+    expect(review.stale).toBe(true)
+    expect(view.content).toContain('正在更新…')
+
+    // 重拉落地（本轮请求读的是新编译）：过期标记清掉，横幅退场
+    await vi.advanceTimersByTimeAsync(300)
+    await settle()
+    expect(review.stale).toBe(false)
+    expect(view.content).not.toContain('正在更新…')
+    expect(view.props['data-state']).toBe('ready')
+})
+
+it('换书：筛选与游标清空、数据复位，新书重拉后渲染新书内容', async() => {
+    const calls: string[] = []
+    let releaseBook2: (value: unknown) => void = () => {}
+    bridge.invoke.mockImplementation((cmd: string, args: { root?: string } = {}) => {
+        calls.push(`${cmd}:${args.root ?? ''}`)
+        if (cmd === 'review_overview') {
+            if (args.root === '/book2') {
+                return new Promise(resolve => { releaseBook2 = resolve })
+            }
+
+            return Promise.resolve(REVIEW_OVERVIEW)
+        }
+
+        return pending()
+    })
+    const { view, review, ui, workspace } = await mountView({ root: '/book' })
+    ui.reviewOpen = true
+    await settle()
+    await settle()
+    expect(review.overview?.bookTitle).toBe('山海遗事')
+
+    // 用户带着筛选与游标
+    review.toggleSeverity('error')
+    review.select('k_err_1')
+    await settle()
+
+    // 换书（root 变化）：编排先同步重置（数据、筛选、游标、过期标记），开着立即
+    // 重拉新书——新书的回执未落地前是「正在检查全书…」中间态，章节树显示
+    // 「尚未完成检查」
+    workspace.root = '/book2'
+    await settle()
+    expect(review.overview).toBeNull()
+    expect(review.severities).toEqual([])
+    expect(review.currentKey).toBeNull()
+    expect(review.scrollAnchorKey).toBeNull()
+    expect(review.visible).toHaveLength(0)
+    expect(view.props['data-state']).toBe('loading')
+    expect(view.content).toContain('正在检查全书…')
+    expect(view.content).toContain('尚未完成检查')
+
+    // 新书回执落地：渲染的是新拉取的那份（不是旧书的缓存）
+    releaseBook2({ ...REVIEW_OVERVIEW, bookTitle: '另一本书', issues: [] })
+    await settle()
+    await settle()
+    expect(review.overview?.bookTitle).toBe('另一本书')
+    expect(view.props['data-state']).toBe('ready')
+    expect(calls.filter(c => c.startsWith('review_overview:')).map(c => c.split(':')[1]))
+        .toEqual(['/book', '/book2']) // 没有拿旧 root 复用旧数据
 })

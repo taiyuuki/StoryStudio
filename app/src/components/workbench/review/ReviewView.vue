@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import ReviewChapterTree from './ReviewChapterTree.vue'
 import ReviewExportButton from './ReviewExportButton.vue'
 import ReviewFilters from './ReviewFilters.vue'
@@ -9,15 +9,14 @@ import ReviewStats from './ReviewStats.vue'
 import HelpTip from '@/components/common/HelpTip.vue'
 import { useReviewStore } from '@/stores/review'
 import { useUiStore } from '@/stores/ui'
-import { useWorkspaceStore } from '@/stores/workspace'
 
 // 全书审稿工作台 — 盖在中央栏的检查 / 定位 / 修订视图。数据与筛选全在 review
 // store（与右栏诊断面板同口径：未解决且未被忽略的问题）；这里只做布局、状态
 // 分派与动作接线。打开 / 关闭由 ui.reviewOpen 控制（WorkbenchView 负责首开挂载
-// 与焦点），Esc 在视图内关闭。
+// 与焦点），Esc 在视图内关闭。加载编排（打开即拉、compileResult 过期防抖重拉、
+// 换书 / 同路径重开重置）全在 review store，视图不设第二个编排点。
 const review = useReviewStore()
 const ui = useUiStore()
-const workspace = useWorkspaceStore()
 
 // ── 整屏状态：loading / error / ready / no-data 四种互斥 ────
 const viewState = computed<'error' | 'loading' | 'no-data' | 'ready'>(() => {
@@ -37,12 +36,6 @@ const warningsOpen = ref(false)
 
 // ── 窄栏：章节树抽屉（≤560px 时收起，按钮展开） ─────────────
 const treeOpen = ref(false)
-
-// ── 打开兜底：桥接编排（过期重拉 / 换书重置）在 review store 的桥接层补齐；
-// 首开没数据又没在途时这里拉一次（TimelineView 同款兜底），避免白板等待 ──
-onMounted(() => {
-    if (!review.overview && !review.loading && workspace.root) void review.load()
-})
 
 /** Esc 关闭（焦点在输入控件里时先归控件的原生行为，不关工作台） */
 function onKeydown(e: KeyboardEvent): void {
