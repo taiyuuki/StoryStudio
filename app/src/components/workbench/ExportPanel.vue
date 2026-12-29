@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { ElMessage } from 'element-plus'
 import { revealItemInDir } from '@tauri-apps/plugin-opener'
 import { api } from '@/api/backend'
+import { useReviewStore } from '@/stores/review'
+import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 
 const store = useWorkspaceStore()
+const review = useReviewStore()
+const ui = useUiStore()
 
 type ExportFmt = 'html' | 'markdown' | 'txt'
 
@@ -29,6 +33,81 @@ const opts = reactive({
 
 const busy = ref(false)
 const lastExported = ref('')
+
+// ── 导出前检查（只提醒不拦截）───────────────────────────
+// 与诊断面板同一份 compileResult / errorCount / warningCount 口径；
+// 不自建数据，重查走工作台现有的 runCompile（诊断面板 / 时间线同步刷新）。
+
+/** 四态：未检查 / 检查失败 / 有问题 / 干净 */
+type CheckKind = 'clean' | 'failed' | 'issues' | 'unchecked'
+
+const check = computed<{ kind: CheckKind, errors: number, warnings: number }>(() => {
+    if (!store.compileResult) return { kind: 'unchecked', errors: 0, warnings: 0 }
+    if (!store.compileResult.ok) return { kind: 'failed', errors: 0, warnings: 0 }
+
+    return {
+        kind:     store.errorCount > 0 || store.warningCount > 0 ? 'issues' : 'clean',
+        errors:   store.errorCount,
+        warnings: store.warningCount,
+    }
+})
+
+const statusText = computed(() => {
+    const c = check.value
+    if (c.kind === 'unchecked') return '尚未检查'
+    if (c.kind === 'failed') return '检查失败'
+    if (c.kind === 'clean') return '未发现问题'
+
+    return `错误 ${c.errors} · 警告 ${c.warnings}`
+})
+
+/** 检查按钮：只有未检查 / 失败两态需要主动发起 */
+const checkButtonLabel = computed(() =>
+    check.value.kind === 'unchecked' ? '检查' : check.value.kind === 'failed' ? '重查' : '')
+
+const compiling = ref(false)
+
+async function runCheck(): Promise<void> {
+    if (compiling.value) return
+    compiling.value = true
+    try {
+        await store.runCompile()
+    }
+    finally {
+        compiling.value = false
+    }
+}
+
+/** 打开审稿工作台并设好「只看错误与警告」的筛选（工作台本体由审稿任务提供） */
+function openReview(): void {
+    review.focusErrorsAndWarnings()
+    ui.reviewOpen = true
+}
+
+/** 有检查通过的未解决 Error 时的导出拦截提示：只在点击导出的那一刻出现，
+ *  不常驻——切走格式再回来、错误数变化都收起，避免挂着过期文案 */
+const errorWarnVisible = ref(false)
+
+watch([fmt, () => store.errorCount], () => {
+    errorWarnVisible.value = false
+})
+
+/** true = 本次点击被提示拦下（不导出）；提示已显示时再次点击导出视作确认放行 */
+function gateExport(): boolean {
+    if (store.compileResult?.ok && store.errorCount > 0 && !errorWarnVisible.value) {
+        errorWarnVisible.value = true
+
+        return true
+    }
+    errorWarnVisible.value = false
+
+    return false
+}
+
+function dismissToReview(): void {
+    errorWarnVisible.value = false
+    openReview()
+}
 
 /** 各格式「导出整本」的保存对话框配置；按点击时的快照格式取用，与后端回执的 filename 搭配 */
 const WHOLE_DIALOGS: Record<ExportFmt, { title: string; filters: { name: string; extensions: string[] }[] }> = {
@@ -53,6 +132,7 @@ function snapshotOptions() {
 async function exportWhole() {
     if (busy.value) return // 进行中不重入（按钮禁用之外再兜一层，防任何途径的重复触发）
     if (!store.root) return
+    if (gateExport()) return // 有未解决 Error：先展示提醒，不导出
     const s = snapshotOptions()
     busy.value = true
     try {
@@ -99,6 +179,7 @@ async function exportWhole() {
 async function exportByChapter() {
     if (busy.value || isHtml.value) return // HTML 本轮为单文件整本导出，不支持按章（按钮已禁用，此处兜底防误触发）
     if (!store.root) return
+    if (gateExport()) return // 与整本导出同一提醒口径
     const s = snapshotOptions()
     busy.value = true
     try {
@@ -198,7 +279,76 @@ async function revealLast() {
       <ElSwitch v-model="opts.paragraphIndent" />
     </div>
 
+    <div
+      class="ep-check"
+      data-check="block"
+    >
+      <div class="ec-head">
+        <span class="ec-label">导出前检查</span>
+        <HelpTip label="关于导出前检查">
+          <p>导出前检查只提醒不拦截；Error 级问题不会被忽略。</p>
+          <p>「检查」跑的就是工作台当前的全文检查（诊断面板同一份结果）。</p>
+        </HelpTip>
+      </div>
+      <div
+        class="ec-row"
+        data-check="status"
+      >
+        <span
+          class="ec-status"
+          :data-status="check.kind"
+        >{{ statusText }}</span>
+        <span class="ec-actions">
+          <button
+            v-if="checkButtonLabel"
+            class="ink-btn ink-btn--sm"
+            data-action="run-check"
+            :disabled="compiling"
+            @click="runCheck"
+          >
+            <i :class="compiling ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-rotate'" />
+            {{ checkButtonLabel }}
+          </button>
+          <button
+            class="ink-btn ink-btn--sm"
+            data-action="open-review"
+            @click="openReview"
+          >
+            <i class="fa-solid fa-magnifying-glass-chart" />
+            审稿
+          </button>
+        </span>
+      </div>
+    </div>
+
     <div class="ep-actions">
+      <div
+        v-if="errorWarnVisible"
+        class="ep-error-warn"
+        data-action="error-warn"
+      >
+        <div class="ew-text">
+          <i class="fa-solid fa-triangle-exclamation" />
+          <span>当前有 {{ store.errorCount }} 个未解决的错误</span>
+        </div>
+        <div class="ew-actions">
+          <button
+            class="ink-btn ink-btn--sm"
+            data-action="export-anyway"
+            :disabled="busy"
+            @click="exportWhole"
+          >
+            仍要导出
+          </button>
+          <button
+            class="ink-btn ink-btn--sm"
+            data-action="goto-review"
+            @click="dismissToReview"
+          >
+            去审稿
+          </button>
+        </div>
+      </div>
       <div class="ep-row">
         <button
           class="ink-btn ink-btn--primary"
@@ -312,11 +462,95 @@ async function revealLast() {
   color: var(--ink-main);
 }
 
+.ep-check {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface-1);
+}
+
+.ec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ec-label {
+  font-size: 13px;
+  color: var(--ink-main);
+}
+
+.ec-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ec-status {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink-muted);
+
+  &[data-status='clean'] {
+    color: var(--ink-accent);
+  }
+
+  &[data-status='issues'] {
+    color: var(--state-danger);
+  }
+
+  &[data-status='failed'] {
+    color: var(--state-danger);
+  }
+}
+
+.ec-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .ep-actions {
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin-top: 4px;
+}
+
+.ep-error-warn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--state-danger);
+  background: var(--surface-2);
+  font-size: 12px;
+  color: var(--state-danger);
+}
+
+.ew-text {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.ew-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+
+  > button {
+    flex: 1;
+  }
 }
 
 .ep-row {
