@@ -74,6 +74,11 @@ vi.mock('@/components/common/UndoToast.vue', async() => {
 
     return { default: { name: 'undo-toast', render: () => h('div', { 'data-stub': 'undo-toast' }) } }
 })
+vi.mock('@/components/workbench/review/ReviewView.vue', async() => {
+    const { h } = await import('vue')
+
+    return { default: { name: 'review-view', inheritAttrs: false, setup: (_p: unknown, { attrs }: { attrs: Record<string, unknown> }) => () => h('section', { 'data-view': 'review', ...attrs }) } }
+})
 vi.mock('@/components/workbench/threadboard/ThreadBoard.vue', () => ({
     default: {
         name:         'ThreadBoardStub',
