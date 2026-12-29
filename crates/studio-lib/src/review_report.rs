@@ -46,16 +46,12 @@ pub fn review_report(
 ) -> Result<ReviewReport, StudioError> {
     let overview = crate::review::review_overview(dir)?;
 
-    // 文件名的条数口径与报告内容一致：全书用总条数，筛选用命中的条数
-    let scope_count = match selection {
-        None => None,
-        Some(_) => {
-            let (selected, _) = select_issues(&overview, selection);
-            Some(selected.len())
-        }
-    };
+    // 切一次范围，文件名与正文共用同一份 selected（条数口径一致，也不用
+    // 在两万条问题上白筛第二遍）
+    let (selected, missing) = select_issues(&overview, selection);
+    let scope_count = selection.is_some().then_some(selected.len());
     let filename = report_filename(&overview.book_title, scope_count);
-    let content = render_report_markdown(&overview, selection);
+    let content = render_report_from_selected(&overview, selection.is_some(), &selected, missing);
     Ok(ReviewReport { content, filename })
 }
 
@@ -65,7 +61,17 @@ pub fn render_report_markdown(
     selection: Option<&ReportSelection>,
 ) -> String {
     let (selected, missing) = select_issues(overview, selection);
-    let filtered = selection.is_some();
+    render_report_from_selected(overview, selection.is_some(), &selected, missing)
+}
+
+/// 渲染主体（`render_report_markdown` 与入口共用）：范围内问题已切好，
+/// `filtered` 与 `selection.is_some()` 同义，单传避免再持有筛选键。
+fn render_report_from_selected(
+    overview: &ReviewOverview,
+    filtered: bool,
+    selected: &[&ReviewIssue],
+    missing: usize,
+) -> String {
     let stats = &overview.stats;
 
     let mut md = String::new();
@@ -106,7 +112,7 @@ pub fn render_report_markdown(
     // 本范围统计：同一张表，只汇总所选问题；「已忽略」是全书口径的数字
     // （忽略按全书生效），沿用并注明，避免被误读成本范围内忽略了多少
     if filtered {
-        let scope_counts = sum_counts(&selected);
+        let scope_counts = sum_counts(selected);
         let scope_unattributed = selected.iter().filter(|i| i.chapter_ids.is_empty()).count();
         md.push_str("\n## 本范围统计\n\n");
         counts_table(&mut md, &scope_counts, stats.ignored, scope_unattributed);
@@ -121,7 +127,7 @@ pub fn render_report_markdown(
         // 章计数 = 本章「涉及」的范围内问题（跨章问题每章各计一次，
         // 与模型的卷 / 章计数同口径）；全书报告的范围内问题就是全部问题
         let mut chapter_counts: HashMap<&str, ReviewCounts> = HashMap::new();
-        for issue in &selected {
+        for issue in selected {
             for id in &issue.chapter_ids {
                 bump(
                     chapter_counts.entry(id.as_str()).or_default(),
@@ -131,12 +137,16 @@ pub fn render_report_markdown(
         }
 
         for volume in &overview.volumes {
-            let label = volume_label(volume.order);
-            md.push_str(&format!(
-                "\n### {} · {}\n\n",
-                esc(&label),
-                esc(&volume.name)
-            ));
+            // 未分卷只出「### 未分卷」：再拼卷名会得到「未分卷 · 未分卷」
+            if volume.order == 0 {
+                md.push_str(&format!("\n### {}\n\n", esc(&volume.name)));
+            } else {
+                md.push_str(&format!(
+                    "\n### {} · {}\n\n",
+                    esc(&volume_label(volume.order)),
+                    esc(&volume.name)
+                ));
+            }
             md.push_str("| 章节 | 错误 | 警告 | 提示 | 信息 | 合计 |\n");
             md.push_str("| --- | --- | --- | --- | --- | --- |\n");
 
@@ -410,12 +420,16 @@ fn select_issues<'a>(
     match selection {
         None => (overview.issues.iter().collect(), 0),
         Some(sel) => {
+            // 键数与问题数同阶时对 Vec 做 contains 是 O(n×m) 次字符串比较
+            // （2 万 × 2 万 = 4 亿次）；两侧各收进一个 HashSet，命中与缺失
+            // 都降为 O(1) 查找
+            let keys: HashSet<&str> = sel.issue_keys.iter().map(String::as_str).collect();
+            let present: HashSet<&str> = overview.issues.iter().map(|i| i.key.as_str()).collect();
             let hit: Vec<&ReviewIssue> = overview
                 .issues
                 .iter()
-                .filter(|i| sel.issue_keys.contains(&i.key))
+                .filter(|i| keys.contains(i.key.as_str()))
                 .collect();
-            let present: HashSet<&str> = overview.issues.iter().map(|i| i.key.as_str()).collect();
             let missing = sel
                 .issue_keys
                 .iter()
@@ -737,6 +751,9 @@ mod tests {
         let second = md.find("### 第二卷 · 南疆").unwrap();
         let last = md.find("### 未分卷").unwrap();
         assert!(first < second && second < last);
+        // 未分卷的卷名与标签同名，标题不能再拼一遍（「### 未分卷 · 未分卷」）
+        assert!(!md.contains("未分卷 · 未分卷"));
+        assert!(md.contains("\n### 未分卷\n"));
     }
 
     #[test]
@@ -1008,5 +1025,77 @@ mod tests {
     fn volume_label_handles_unassigned() {
         assert_eq!(volume_label(0), "未分卷");
         assert_eq!(volume_label(3), "第三卷");
+    }
+
+    // ── 规模 ────────────────────────────────────────────────
+
+    /// 大书 + 半量筛选在预算内完成：键收进 HashSet 后是 O(n + m)，
+    /// 若退回 Vec 线性 contains（2 万 × 1 万次字符串比较）此用例必然超时
+    #[test]
+    fn large_report_renders_within_budget() {
+        use std::time::{Duration, Instant};
+
+        let volumes: Vec<ReviewVolume> = (1..=100)
+            .map(|order| volume(order, &format!("第{order}卷")))
+            .collect();
+        let chapters: Vec<ReviewChapter> = (0..20_000usize)
+            .map(|i| {
+                chapter(
+                    &format!("ch_{i:05}"),
+                    &format!("第{}章", i + 1),
+                    (i / 200) as u32 + 1,
+                    i + 1,
+                )
+            })
+            .collect();
+        let issues: Vec<ReviewIssue> = (0..20_000usize)
+            .map(|i| {
+                issue(
+                    &format!("k{i:05}"),
+                    ["error", "warning", "hint", "info"][i % 4],
+                    "pov_missing",
+                    "POV 缺失",
+                    "场景缺少视角角色",
+                    &[&format!("ch_{i:05}")],
+                )
+            })
+            .collect();
+        let overview = ReviewOverview {
+            book_title: "大书".into(),
+            stats: ReviewStats {
+                counts: counts(5_000, 5_000, 5_000, 5_000),
+                chapter_count: 20_000,
+                ..Default::default()
+            },
+            volumes,
+            chapters,
+            issues,
+            ..Default::default()
+        };
+        // 筛选前一半（1 万键），全部命中
+        let selection = ReportSelection {
+            issue_keys: (0..10_000usize).map(|i| format!("k{i:05}")).collect(),
+        };
+
+        let start = Instant::now();
+        let md = render_report_markdown(&overview, Some(&selection));
+        let elapsed = start.elapsed();
+        println!("render_report_markdown：2 万条问题筛 1 万键，耗时 {elapsed:?}");
+
+        assert!(md.contains("> 范围：当前筛选结果（10000 条，全书共 20000 条）"));
+        // 清单条数 = 命中数（条目标题形如「### 1. [错误] …」）
+        let list = md.split("## 问题清单").nth(1).unwrap();
+        let entries = list
+            .lines()
+            .filter(|l| l.starts_with("### ") && l.contains(". ["))
+            .count();
+        assert_eq!(entries, 10_000);
+        // 本机实测：HashSet 版 ~60ms，退回 Vec 线性 contains ~900ms（变异抽检
+        // 实测会失败）。500ms 给正常版留 8 倍余量，又真能抓住 O(n×m) 退化
+        // ——主管建议的 2 秒宽松门槛在快机器上抓不住（0.91s 即可通过）
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "渲染耗时超出预算（debug 构建）：{elapsed:?}"
+        );
     }
 }
