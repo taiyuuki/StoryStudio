@@ -78,6 +78,9 @@ vi.mock('element-plus/es', () => ({
 
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import ExportPanel from './ExportPanel.vue'
+import type { CompileDto, DiagDto } from '@/api/backend'
+import { useReviewStore } from '@/stores/review'
+import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 
 // ── 宿主节点：只有树形结构与 props，没有任何布局 ──────────────
@@ -246,7 +249,7 @@ beforeEach(() => {
 
 it('选中 HTML：隐藏「段首缩进」，HTML 说明气泡出现，其余选项保留', async() => {
     const { root } = await mountPanel()
-    expect(helpTips(root)).toHaveLength(1) // 内容范围说明常驻
+    expect(helpTips(root)).toHaveLength(2) // 内容范围说明 + 导出前检查说明
     expect(optionRow(root, 'paragraphIndent')).toBeUndefined() // Markdown 下就没有
 
     clickFormat(root, 'html')
@@ -257,7 +260,7 @@ it('选中 HTML：隐藏「段首缩进」，HTML 说明气泡出现，其余选
     expect(optionRow(root, 'includeAppendix')).toBeDefined()
     expect(optionRow(root, 'sceneTitles')).toBeDefined()
     expect(optionRow(root, 'chapterNumbering')).toBeDefined()
-    expect(helpTips(root)).toHaveLength(2) // 追加 HTML 导出说明
+    expect(helpTips(root)).toHaveLength(3) // 追加 HTML 导出说明
 })
 
 it('HTML 下「按章导出」禁用（原因在悬停提示），绕过禁用直调也不发任何导出命令', async() => {
@@ -508,4 +511,227 @@ it('回归 TXT 按章导出：export_chapters_txt 携带 paragraphIndent', async
         paragraphIndent:  false,
     })
     expect(bridge.msg.success).toHaveBeenCalledWith('已导出 1 个章节文件')
+})
+
+// ══ 导出前检查（只提醒不拦截）════════════════════════════
+
+/** 一条最小诊断（只有 severity 影响面板口径，其余字段补齐形状） */
+function diag(severity: string): DiagDto {
+    return {
+        severity,
+        code:          `code_${severity}`,
+        message:       '问题',
+        rule:          null,
+        entity:        null,
+        fragment:      null,
+        source:        'compiler:rule',
+        structure:     null,
+        assertion:     null,
+        ignorable:     severity !== 'error',
+        ignoreBlocker: null,
+        scenes:        [],
+        timeRelated:   false,
+    }
+}
+
+function compileResult(opts: { ok: boolean, errors?: number, warnings?: number }): CompileDto {
+    const diagnostics: DiagDto[] = []
+    for (let i = 0; i < (opts.errors ?? 0); i++) diagnostics.push(diag('error'))
+    for (let i = 0; i < (opts.warnings ?? 0); i++) diagnostics.push(diag('warning'))
+
+    return {
+        ok:           opts.ok,
+        error:        opts.ok ? null : '编译失败',
+        diagnostics,
+        ignoredCount: 0,
+        stats:        { fragmentCount: 0, entityCount: 0, edgeCount: 0, assertionCount: 0, evidenceCount: 0 },
+    }
+}
+
+const statusNode = (root: HostNode) => descendants(root).find(n => hasClass(n, 'ec-status'))!
+const runCheckButton = (root: HostNode) => byData(root, 'data-action', 'run-check')
+const openReviewButton = (root: HostNode) => byData(root, 'data-action', 'open-review')
+const errorWarn = (root: HostNode) => byData(root, 'data-action', 'error-warn')
+const exportAnyway = (root: HostNode) => byData(root, 'data-action', 'export-anyway')
+const gotoReview = (root: HostNode) => byData(root, 'data-action', 'goto-review')
+
+async function mountPanelWithResult(result: CompileDto | null) {
+    const panel = await mountPanel()
+    panel.ws.compileResult = result
+
+    return panel
+}
+
+it('检查块四态：未检查 / 检查失败 / 未发现问题 / 错误与警告计数', async() => {
+
+    // 未检查：compileResult 为 null
+    const { root } = await mountPanel()
+    expect(statusNode(root).props['data-status']).toBe('unchecked')
+    expect(statusNode(root).content).toContain('尚未检查')
+    expect(runCheckButton(root), '未检查时应有「检查」按钮').toBeDefined()
+    expect(String(runCheckButton(root)!.content)).toContain('检查')
+    expect(openReviewButton(root)).toBeDefined()
+
+    // 检查失败：ok = false
+    const { root: root2 } = await mountPanelWithResult(compileResult({ ok: false }))
+    expect(statusNode(root2).props['data-status']).toBe('failed')
+    expect(statusNode(root2).content).toContain('检查失败')
+    expect(String(runCheckButton(root2)!.content)).toContain('重查')
+
+    // 干净：ok 且零错误零警告
+    const { root: root3 } = await mountPanelWithResult(compileResult({ ok: true }))
+    expect(statusNode(root3).props['data-status']).toBe('clean')
+    expect(statusNode(root3).content).toContain('未发现问题')
+    expect(runCheckButton(root3), '干净时不设检查按钮').toBeUndefined()
+
+    // 有问题：ok 且有错误警告（数字与诊断面板同口径）
+    const { root: root4 } = await mountPanelWithResult(compileResult({ ok: true, errors: 2, warnings: 1 }))
+    expect(statusNode(root4).props['data-status']).toBe('issues')
+    expect(statusNode(root4).content).toContain('错误 2 · 警告 1')
+    expect(runCheckButton(root4)).toBeUndefined()
+})
+
+it('「检查」按钮走工作台的 runCompile（诊断面板同源刷新）', async() => {
+    const { root, ws } = await mountPanel()
+    const spy = vi.fn(async() => {})
+    ws.runCompile = spy
+
+    handler(runCheckButton(root)!, 'onClick')()
+    await settle()
+
+    expect(spy).toHaveBeenCalledTimes(1)
+})
+
+it('「审稿」按钮：聚焦错误与警告并打开审稿工作台', async() => {
+    const { root } = await mountPanel()
+    const review = useReviewStore()
+    const ui = useUiStore()
+    expect(ui.reviewOpen).toBe(false)
+
+    handler(openReviewButton(root)!, 'onClick')()
+    await settle()
+
+    expect(review.severities).toEqual(['error', 'warning'])
+    expect(review.hasFilter).toBe(true)
+    expect(ui.reviewOpen).toBe(true)
+})
+
+it('有未解决错误：点「导出整本」先出提示不导出，「仍要导出」走原流程', async() => {
+    const { root } = await mountPanelWithResult(compileResult({ ok: true, errors: 2, warnings: 0 }))
+
+    clickWhole(root)
+    await settle()
+
+    // 第一次点击：只展示内联提示，不发任何导出命令
+    expect(errorWarn(root), '动作区应出现错误提醒').toBeDefined()
+    expect(errorWarn(root)!.content).toContain('当前有 2 个未解决的错误')
+    expect(invokeCount('export_markdown')).toBe(0)
+    expect(invokeCount('export_txt')).toBe(0)
+    expect(invokeCount('export_html')).toBe(0)
+
+    // 「仍要导出」：按原有流程继续（对话框 → 写盘 → 提示）
+    bridge.save.mockResolvedValue('/out/book.md')
+    handler(exportAnyway(root)!, 'onClick')()
+    await settle()
+
+    expect(firstInvoke('export_markdown')).toEqual({
+        root:             '/book',
+        includeAppendix:  false,
+        sceneTitles:      false,
+        chapterNumbering: false,
+    })
+    expect(firstInvoke('write_text_file')).toEqual({ path: '/out/book.md', content: '# 雨夜行' })
+    expect(bridge.msg.success).toHaveBeenCalledWith('整本导出完成')
+    expect(errorWarn(root), '导出完成后提示收起').toBeUndefined()
+})
+
+it('「去审稿」：收起提示并打开审稿工作台（只看错误与警告）', async() => {
+    const { root } = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+    clickWhole(root)
+    await settle()
+    expect(errorWarn(root)).toBeDefined()
+
+    const review = useReviewStore()
+    const ui = useUiStore()
+
+    handler(gotoReview(root)!, 'onClick')()
+    await settle()
+
+    expect(errorWarn(root), '去审稿后提示收起').toBeUndefined()
+    expect(review.severities).toEqual(['error', 'warning'])
+    expect(ui.reviewOpen).toBe(true)
+    expect(invokeCount('export_markdown')).toBe(0) // 不导出
+})
+
+it('按章导出同一口径：有错误先出提示不导出', async() => {
+    const { root } = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+
+    clickChapter(root)
+    await settle()
+
+    expect(errorWarn(root)).toBeDefined()
+    expect(invokeCount('export_chapters')).toBe(0)
+})
+
+it('只有警告 / 未检查 / 检查失败：导出不被拦截（回归）', async() => {
+
+    // 三段共用一份 invoke mock，各自断言相对段首的增量
+    // 只有警告：直接导出
+    const warn = await mountPanelWithResult(compileResult({ ok: true, warnings: 3 }))
+    bridge.save.mockResolvedValue('/out/book.md')
+    const base = invokeCount('export_markdown')
+    clickWhole(warn.root)
+    await settle()
+    expect(invokeCount('export_markdown')).toBe(base + 1)
+    expect(errorWarn(warn.root)).toBeUndefined()
+
+    // 未检查：直接导出
+    const un = await mountPanelWithResult(null)
+    const base2 = invokeCount('export_markdown')
+    clickWhole(un.root)
+    await settle()
+    expect(invokeCount('export_markdown')).toBe(base2 + 1)
+    expect(errorWarn(un.root)).toBeUndefined()
+
+    // 检查失败：直接导出
+    const fail = await mountPanelWithResult(compileResult({ ok: false }))
+    const base3 = invokeCount('export_markdown')
+    clickWhole(fail.root)
+    await settle()
+    expect(invokeCount('export_markdown')).toBe(base3 + 1)
+    expect(errorWarn(fail.root)).toBeUndefined()
+})
+
+it('提示不常驻：切换格式后收起；再次点导出且错误仍在时重新出现', async() => {
+    const { root } = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+
+    clickWhole(root)
+    await settle()
+    expect(errorWarn(root)).toBeDefined()
+
+    clickFormat(root, 'txt')
+    await settle()
+    expect(errorWarn(root), '切换格式后提示收起').toBeUndefined()
+
+    // 错误仍在：再点导出重新提示
+    clickWhole(root)
+    await settle()
+    expect(errorWarn(root)).toBeDefined()
+})
+
+it('错误清零后提示不再出现（重查修复后直接导出）', async() => {
+    const { root, ws } = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+    clickWhole(root)
+    await settle()
+    expect(errorWarn(root)).toBeDefined()
+
+    // 重查修复：错误消失
+    ws.compileResult = compileResult({ ok: true })
+    await settle()
+    expect(errorWarn(root), '错误清零后过期提示收起').toBeUndefined()
+
+    bridge.save.mockResolvedValue('/out/book.md')
+    clickWhole(root)
+    await settle()
+    expect(invokeCount('export_markdown')).toBe(1)
 })
