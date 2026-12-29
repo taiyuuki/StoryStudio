@@ -1,11 +1,12 @@
 // @vitest-environment merge-test
 // 审稿工作台根视图 — 状态分派 / 横幅 / 动作接线（真实 store + 真实子组件，
-// HelpTip 换桩避开 ElPopover 的样式入口）
+// HelpTip 与导出报告按钮换桩避开 element-plus 的样式入口）
 //
 // 钉住的契约：四种整屏状态（loading / error / ready / no-data）与「刷新失败保旧
 // 数据」横幅、stale 提示、全书干净空态；「重新检查」调 review.refresh 且在途
 // 置灰；「关闭」收起 ui.reviewOpen；Esc 在视图内关闭（焦点在输入控件里时例外）；
-// 首开兜底加载（overview 缺失、不在途、有项目）会发起 review_overview。
+// 打开工作台时由 review store 编排发起 review_overview（无项目时不发请求）；
+// 导出按钮收到当前可见问题的键与筛选态。
 import { createRenderer, nextTick } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
@@ -21,6 +22,23 @@ vi.mock('@/components/common/HelpTip.vue', async() => {
     const { h } = await import('vue')
 
     return { default: { name: 'help-tip', inheritAttrs: false, render: () => h('span', { 'data-stub': 'help-tip' }) } }
+})
+
+// 导出报告按钮（ElDropdown）同样换桩：它的样式入口与下拉的 DOM 依赖不进本模块图
+// （自身行为在 ReviewExportButton.spec 里钉住）；桩把收到的 visibleKeys 条数渲染
+// 出来，根视图是否把「当前可见问题」正确传下去仍在这里可断言
+vi.mock('@/components/workbench/review/ReviewExportButton.vue', async() => {
+    const { h } = await import('vue')
+
+    return {
+        default: {
+            name:         'review-export-button',
+            inheritAttrs: false,
+            props:        { visibleKeys: { type: Array, default: () => [] }, hasFilter: { type: Boolean, default: false } },
+            setup:        (props: { visibleKeys: unknown[], hasFilter: boolean }) => () =>
+                h('button', { 'data-stub': 'review-export-button', 'data-count': props.visibleKeys.length, 'data-filtered': String(props.hasFilter) }, '导出报告'),
+        },
+    }
 })
 
 vi.hoisted(() => {
@@ -232,7 +250,11 @@ it('ready：统计条与问题清单渲染；「重新检查」在途置灰、�
     expect(view.content).toContain('错误 2') // 统计条
     expect(view.content).toContain('山海遗事') // 书名
     expect(view.content).toContain('第二章的视角漂移到了配角身上') // 清单
-    expect(view.content).toContain('导出报告') // ReviewExportButton（任务 D 契约组件）
+    expect(view.content).toContain('导出报告') // ReviewExportButton（任务 D，桩）
+    // 根视图把当前可见问题的键传给导出按钮：未筛选 = 全部问题，非筛选态
+    const exportStub = descendants(view).find(n => n.props['data-stub'] === 'review-export-button')!
+    expect(exportStub.props['data-count']).toBe(review.visible.length)
+    expect(exportStub.props['data-filtered']).toBe('false')
 
     const refresh = vi.spyOn(review, 'refresh').mockResolvedValue()
     const refreshBtn = byAction('refresh')!
