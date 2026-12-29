@@ -11,6 +11,7 @@ import SearchDialog from '@/components/workbench/SearchDialog.vue'
 import ChapterReadView from '@/components/workbench/ChapterReadView.vue'
 import TimelineView from '@/components/workbench/timeline/TimelineView.vue'
 import ThreadBoard from '@/components/workbench/threadboard/ThreadBoard.vue'
+import ReviewView from '@/components/workbench/review/ReviewView.vue'
 import UndoToast from '@/components/common/UndoToast.vue'
 
 const store = useWorkspaceStore()
@@ -71,6 +72,34 @@ watch(() => ui.timelineOpen, open => {
     if (open && ui.boardOpen) ui.boardOpen = false
 })
 
+// ── 全书审稿工作台（盖在中央栏，与时间线 / 看板互斥） ────────
+// reviewMounted 首开即恒真：之后用 v-show 保留清单滚动 / 展开 / 选中；筛选与
+// 游标本来就在 review store 里，关掉再开原样保留。z-index 高于看板（6）、
+// 低于整章阅读（120）。打开即拉取与过期重拉的编排见 review store 桥接层；
+// 视图内只有首开兜底加载
+const reviewMounted = ref(false)
+
+const reviewView = ref<{ $el: HTMLElement | null } | null>(null)
+
+watch(() => ui.reviewOpen, open => {
+    if (!open) return
+    reviewMounted.value = true
+
+    // 打开即把焦点移进工作台（根节点 tabindex="-1"）：Esc 关得掉、Tab 进得去，
+    // 焦点也不留在被 inert 的编辑器上
+    void nextTick(() => reviewView.value?.$el?.focus())
+    if (ui.timelineOpen) ui.timelineOpen = false
+    if (ui.boardOpen) ui.boardOpen = false
+})
+
+// 打开时间线 / 看板关掉审稿（反向互斥，与看板 / 时间线的兜底同构）
+watch(() => ui.timelineOpen, open => {
+    if (open && ui.reviewOpen) ui.reviewOpen = false
+})
+watch(() => ui.boardOpen, open => {
+    if (open && ui.reviewOpen) ui.reviewOpen = false
+})
+
 function toggleTimeline() {
     ui.timelineOpen = !ui.timelineOpen
 }
@@ -101,7 +130,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       <div class="wb-center">
         <SceneEditor
           class="wb-editor"
-          :inert="ui.timelineOpen || ui.boardOpen"
+          :inert="ui.timelineOpen || ui.boardOpen || ui.reviewOpen"
         />
         <TimelineView
           v-if="timelineMounted"
@@ -125,6 +154,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           @refresh="board.refresh"
           @pick-chapter="id => board.pickChapter(id)"
           @close="ui.boardOpen = false"
+        />
+        <ReviewView
+          v-if="reviewMounted"
+          v-show="ui.reviewOpen"
+          ref="reviewView"
+          class="wb-review"
+          tabindex="-1"
         />
       </div>
       <RightDock class="wb-dock" />
@@ -190,6 +226,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   position: absolute;
   inset: 0;
   z-index: 6;
+}
+
+// 全书审稿工作台：高于看板（6）、低于整章阅读（120）
+.wb-review {
+  position: absolute;
+  inset: 0;
+  z-index: 7;
 }
 
 .wb-dock {
