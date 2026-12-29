@@ -302,6 +302,12 @@ it('筛选项可用性：禁用与 title 说明（无筛选 / 无可见问题）
     expect(filtered2.props.disabled).toBe(true)
     expect(String(filtered2.props.title)).toBe('没有可见问题')
 
+    // 筛选中且可见问题非空：可用且不挂 title（说明只给禁用原因，不给可用项添噪音）
+    const host3 = await mountWithProps(createPinia(), { visibleKeys: ['k1', 'k2'], hasFilter: true })
+    const filtered3 = byCommand(host3, 'filtered')!
+    expect(filtered3.props.disabled).toBe(false)
+    expect(filtered3.props.title).toBeUndefined()
+
     // 禁用的菜单项点击也不发命令
     handler(filtered2, 'onClick')()
     await settle()

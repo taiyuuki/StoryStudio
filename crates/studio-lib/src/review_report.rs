@@ -137,16 +137,13 @@ fn render_report_from_selected(
         }
 
         for volume in &overview.volumes {
-            // 未分卷只出「### 未分卷」：再拼卷名会得到「未分卷 · 未分卷」
-            if volume.order == 0 {
-                md.push_str(&format!("\n### {}\n\n", esc(&volume.name)));
-            } else {
-                md.push_str(&format!(
-                    "\n### {} · {}\n\n",
-                    esc(&volume_label(volume.order)),
-                    esc(&volume.name)
-                ));
-            }
+            // 未分卷只出「### 未分卷」：再拼卷名会得到「未分卷 · 未分卷」；
+            // 卷名自带「第…卷」（作者常直接命名为「第一卷·渡口」）时同样只
+            // 渲染卷名，否则重复出现两次卷号
+            md.push_str(&format!(
+                "\n### {}\n\n",
+                esc(&volume_display(volume.order, &volume.name))
+            ));
             md.push_str("| 章节 | 错误 | 警告 | 提示 | 信息 | 合计 |\n");
             md.push_str("| --- | --- | --- | --- | --- | --- |\n");
 
@@ -208,6 +205,12 @@ fn render_report_from_selected(
             .iter()
             .map(|c| (c.id.as_str(), c))
             .collect();
+        // 卷序号 → 卷显示名：与分布节标题同一规则（自带卷号 / 未分卷只出卷名）
+        let volume_names: HashMap<u32, String> = overview
+            .volumes
+            .iter()
+            .map(|v| (v.order, volume_display(v.order, &v.name)))
+            .collect();
         let advices: HashMap<&str, &str> = overview
             .rules
             .iter()
@@ -223,16 +226,17 @@ fn render_report_from_selected(
             ));
 
             // 位置：涉及的每章逐个列（跨章问题在一行里用「；」串起）；
-            // 章都找不到（含本来就无法归属）的按无法归属展示
+            // 章都找不到（含本来就无法归属）的按无法归属展示。
+            // 卷名段与分布节标题同一规则；章的卷不在目录里（畸形数据）退回标签
             let mut places = Vec::new();
             for id in &issue.chapter_ids {
                 if let Some(ch) = chapters.get(id.as_str()) {
-                    places.push(format!(
-                        "{} · 第{}章 {}",
-                        volume_label(ch.volume_order),
-                        ch.chapter_no,
-                        ch.title,
-                    ));
+                    let fallback = volume_label(ch.volume_order);
+                    let vol_name = volume_names
+                        .get(&ch.volume_order)
+                        .map(String::as_str)
+                        .unwrap_or(fallback.as_str());
+                    places.push(format!("{} · 第{}章 {}", vol_name, ch.chapter_no, ch.title,));
                 }
             }
             if places.is_empty() {
@@ -361,6 +365,23 @@ fn volume_label(order: u32) -> String {
         "未分卷".to_string()
     } else {
         format!("第{}卷", cn_number(order))
+    }
+}
+
+/// 卷名是否自带「第…卷」标签（如「第一卷·渡口」「第 2 卷 北境」）：
+/// 此时标题只渲染卷名本身，避免「第一卷 · 第一卷·渡口」的重复
+fn volume_name_has_label(name: &str) -> bool {
+    let trimmed = name.trim_start();
+    trimmed.starts_with('第') && trimmed.contains('卷')
+}
+
+/// 卷显示名：自带「第…卷」或未分卷时只出卷名，否则「标签 · 卷名」。
+/// 分布节标题与问题清单的「位置」行共用，保证报告内口径一致
+fn volume_display(order: u32, name: &str) -> String {
+    if order == 0 || volume_name_has_label(name) {
+        name.to_string()
+    } else {
+        format!("{} · {}", volume_label(order), name)
     }
 }
 
@@ -756,6 +777,37 @@ mod tests {
         assert!(md.contains("\n### 未分卷\n"));
     }
 
+    /// 卷名自带「第…卷」时标题只渲染卷名（作者命名常含卷号，如「第一卷·渡口」），
+    /// 普通卷名仍保持「标签 · 卷名」
+    #[test]
+    fn volume_title_skips_label_when_name_already_has_one() {
+        // 自带卷号（两种常见写法）：只出卷名，不重复拼标签
+        let mut overview = sample_overview();
+        overview.volumes[0].name = "第一卷·渡口".into();
+        overview.volumes[1].name = "第 2 卷 南疆".into();
+        let md = render_report_markdown(&overview, None);
+        assert!(md.contains("### 第一卷·渡口"));
+        assert!(md.contains("### 第 2 卷 南疆"));
+        assert!(!md.contains("第一卷 · 第一卷·渡口"));
+
+        // 普通卷名（不带卷号）：保持「标签 · 卷名」
+        let md = render_report_markdown(&sample_overview(), None);
+        assert!(md.contains("### 第一卷 · 北境"));
+        assert!(md.contains("### 第二卷 · 南疆"));
+        // 「位置」行与分节标题同一口径：普通卷名时卷名段也是「标签 · 卷名」
+        assert!(md.contains("- 位置：第一卷 · 北境 · 第1章 雨夜"));
+
+        // 自带卷号的卷在「位置」行同样只出卷名
+        let mut named = sample_overview();
+        named.volumes[0].name = "第一卷·渡口".into();
+        named.volumes[1].name = "第 2 卷 南疆".into();
+        let md = render_report_markdown(&named, None);
+        // k1 挂卷一的 ch_1；k2 跨卷（卷一 ch_1 + 卷二 ch_3），每章各一段
+        assert!(md.contains("- 位置：第一卷·渡口 · 第1章 雨夜"));
+        assert!(md.contains("- 位置：第一卷·渡口 · 第1章 雨夜；第 2 卷 南疆 · 第3章 渡口"));
+        assert!(!md.contains("- 位置：第一卷 · 第1章"));
+    }
+
     #[test]
     fn clean_chapters_listed_compactly() {
         let overview = sample_overview();
@@ -962,7 +1014,7 @@ mod tests {
         let md = render_report_markdown(&overview, Some(&selection));
 
         // 跨章位置逐个列
-        assert!(md.contains("- 位置：第一卷 · 第1章 雨夜；第二卷 · 第3章 渡口"));
+        assert!(md.contains("- 位置：第一卷 · 北境 · 第1章 雨夜；第二卷 · 南疆 · 第3章 渡口"));
         // 场景：有标题用标题，无标题回退「未命名场景」
         assert!(md.contains("- 场景：第1章 · 渡口（第1场）；第3章 · 未命名场景（第2场）"));
         assert!(md.contains("- 涉及实体：林风"));
