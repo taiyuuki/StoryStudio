@@ -181,6 +181,9 @@ pub fn run() {
             commands::export_chapters_txt,
             commands::export_html,
             commands::write_text_file,
+            // 全书审稿
+            commands::review_overview,
+            commands::review_report,
             // AI
             commands::get_ai_config,
             commands::set_ai_config,
