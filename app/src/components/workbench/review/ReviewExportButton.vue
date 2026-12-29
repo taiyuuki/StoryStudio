@@ -88,7 +88,7 @@ function onCommand(cmd: number | object | string) {
           command="filtered"
           divided
           :disabled="filteredDisabled"
-          :title="filteredTitle"
+          :title="filteredDisabled ? filteredTitle : undefined"
         >
           <i class="fa-solid fa-filter" /> 当前筛选结果（{{ visibleKeys.length }} 条）
         </ElDropdownItem>

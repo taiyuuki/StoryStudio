@@ -137,8 +137,10 @@ fn render_report_from_selected(
         }
 
         for volume in &overview.volumes {
-            // 未分卷只出「### 未分卷」：再拼卷名会得到「未分卷 · 未分卷」
-            if volume.order == 0 {
+            // 未分卷只出「### 未分卷」：再拼卷名会得到「未分卷 · 未分卷」；
+            // 卷名自带「第…卷」（作者常直接命名为「第一卷·渡口」）时同样只
+            // 渲染卷名，否则重复出现两次卷号
+            if volume.order == 0 || volume_name_has_label(&volume.name) {
                 md.push_str(&format!("\n### {}\n\n", esc(&volume.name)));
             } else {
                 md.push_str(&format!(
@@ -362,6 +364,13 @@ fn volume_label(order: u32) -> String {
     } else {
         format!("第{}卷", cn_number(order))
     }
+}
+
+/// 卷名是否自带「第…卷」标签（如「第一卷·渡口」「第 2 卷 北境」）：
+/// 此时标题只渲染卷名本身，避免「第一卷 · 第一卷·渡口」的重复
+fn volume_name_has_label(name: &str) -> bool {
+    let trimmed = name.trim_start();
+    trimmed.starts_with('第') && trimmed.contains('卷')
 }
 
 /// 严重度 → 中文标签；未知级别原样保留（模型只产四档，这里兜底不 panic）
@@ -754,6 +763,25 @@ mod tests {
         // 未分卷的卷名与标签同名，标题不能再拼一遍（「### 未分卷 · 未分卷」）
         assert!(!md.contains("未分卷 · 未分卷"));
         assert!(md.contains("\n### 未分卷\n"));
+    }
+
+    /// 卷名自带「第…卷」时标题只渲染卷名（作者命名常含卷号，如「第一卷·渡口」），
+    /// 普通卷名仍保持「标签 · 卷名」
+    #[test]
+    fn volume_title_skips_label_when_name_already_has_one() {
+        // 自带卷号（两种常见写法）：只出卷名，不重复拼标签
+        let mut overview = sample_overview();
+        overview.volumes[0].name = "第一卷·渡口".into();
+        overview.volumes[1].name = "第 2 卷 南疆".into();
+        let md = render_report_markdown(&overview, None);
+        assert!(md.contains("### 第一卷·渡口"));
+        assert!(md.contains("### 第 2 卷 南疆"));
+        assert!(!md.contains("第一卷 · 第一卷·渡口"));
+
+        // 普通卷名（不带卷号）：保持「标签 · 卷名」
+        let md = render_report_markdown(&sample_overview(), None);
+        assert!(md.contains("### 第一卷 · 北境"));
+        assert!(md.contains("### 第二卷 · 南疆"));
     }
 
     #[test]
