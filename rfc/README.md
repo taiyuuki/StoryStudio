@@ -7,7 +7,7 @@ Story Studio 的设计文档集。RFC-0001 ~ RFC-0018 写于 2026-07-10 ~ 07-12�
 状态于 2026-10-12 对照代码库逐篇核对；RFC-0009 / 0012 的时间线部分于 2026-12-24
 随「全书故事时间线」落地更新，RFC-0012 的 §3.3 / §3.4 于 2026-12-27 随时间线入口的
 「出场热度 / 叙事结构」视图更新，RFC-0013 于 2026-12-28 随「HTML 成品导出」落地更新
-（并补记此前已落地但漏记的 TXT 导出）。RFC-0019 起为代码期设计文档
+（并补记此前已落地但漏记的 TXT 导出），RFC-0005 于 2026-12-29 随「全书审稿工作台」更新。RFC-0019 起为代码期设计文档
 （为已落地功能补设计，或为新功能先立设计再实现）。
 
 ## 状态一览
@@ -18,7 +18,7 @@ Story Studio 的设计文档集。RFC-0001 ~ RFC-0018 写于 2026-07-10 ~ 07-12�
 | [0002](RFC-0002.md) | Story IR | ✅ Implemented | crates/ir，双图 + 三重 ID |
 | [0003](RFC-0003.md) | Project Format | ✅ Implemented | crates/project-format，被引用最多 |
 | [0004](RFC-0004.md) | Compiler | ✅ Implemented | Rule / RuleRegistry / DryRun |
-| [0005](RFC-0005.md) | Diagnostics | ⚠️ Partially | §6.2 规则禁用与项目级单条忽略已落地（桌面面板 + compiler.toml）；§6.1 内联抑制未做 |
+| [0005](RFC-0005.md) | Diagnostics | ⚠️ Partially | §6.2 规则禁用与项目级单条忽略已落地（桌面面板 + compiler.toml）；§7 修复建议以按规则的静态建议落地、§9 新增审稿工作台与导出前检查两个消费方（见文内落地注记）；§6.1 内联抑制与 QuickFix 自动修复未做 |
 | [0006](RFC-0006.md) | Parser | ✅ Implemented | 解析管线 + 确定性实体链接 |
 | [0007](RFC-0007.md) | Scene Model | ✅ Implemented | POV / Mood / 故事时间 |
 | [0008](RFC-0008.md) | Character Model | ✅ Implemented | 自定义属性随插件系统未做 |
