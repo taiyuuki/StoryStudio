@@ -1138,6 +1138,27 @@ pub fn write_text_file(path: String, content: String) -> R<()> {
     std::fs::write(&path, content).map_err(|err| format!("写入 {} 失败: {err}", path))
 }
 
+/// 全书审稿总览：编译项目 + 场景索引 → 统计 / 卷章分布 / 问题清单（只读，不加写闸）
+#[tauri::command]
+pub fn review_overview(root: String) -> R<lib::review::ReviewOverview> {
+    lib::review::review_overview(Path::new(&root)).map_err(e)
+}
+
+/// 审稿报告（Markdown）：issue_keys 为 None = 全书报告；Some = 只列这些稳定键的问题
+#[tauri::command]
+pub fn review_report(
+    root: String,
+    issue_keys: Option<Vec<String>>,
+) -> R<story_exporter_types::ExportOutputDto> {
+    let selection = issue_keys.map(|keys| lib::review_report::ReportSelection { issue_keys: keys });
+    let report =
+        lib::review_report::review_report(Path::new(&root), selection.as_ref()).map_err(e)?;
+    Ok(story_exporter_types::ExportOutputDto {
+        content: report.content,
+        filename: report.filename,
+    })
+}
+
 // ============================================================================
 // AI
 // ============================================================================
@@ -2830,6 +2851,56 @@ mod export_html {
             false,
         )
         .unwrap_err();
+        assert!(!err.is_empty());
+    }
+}
+
+// ── 全书审稿命令 ──────────────────────────────────────────
+
+#[cfg(test)]
+mod review {
+    use super::*;
+
+    fn project() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        story_project_format::init_project(dir.path(), "审稿测试").unwrap();
+        let p = ProjectPaths::new(dir.path());
+        let chapter = mutations::create_chapter(&p, "第一章 风起").unwrap();
+        let scene = mutations::create_scene(&p, &chapter, "雨夜", None).unwrap();
+        mutations::create_fragment(&p, &scene, "林风推开门，雨水顺着屋檐滴落。").unwrap();
+        let root = dir.path().display().to_string();
+        (dir, root)
+    }
+
+    /// 正常总览：一章一书 → 统计章数与章节清单各为 1
+    #[test]
+    fn review_overview_returns_stats_and_chapters() {
+        let (_dir, root) = project();
+        let ov = review_overview(root).unwrap();
+        assert_eq!(ov.stats.chapter_count, 1);
+        assert_eq!(ov.chapters.len(), 1);
+    }
+
+    /// 全书报告（issue_keys = None）：Markdown 文件名 + 非空内容
+    #[test]
+    fn review_report_full_book_returns_markdown() {
+        let (_dir, root) = project();
+        let dto = review_report(root, None).unwrap();
+        assert!(dto.filename.ends_with(".md"));
+        assert!(!dto.content.is_empty());
+    }
+
+    /// 项目不存在 → Err(String)
+    #[test]
+    fn review_overview_missing_project_is_err_string() {
+        let err = review_overview("/nonexistent/review-bridge-project".into()).unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    /// 项目不存在 → Err(String)
+    #[test]
+    fn review_report_missing_project_is_err_string() {
+        let err = review_report("/nonexistent/review-bridge-report".into(), None).unwrap_err();
         assert!(!err.is_empty());
     }
 }

@@ -1,11 +1,27 @@
 // 全书审稿工作台 — 数据与视图状态
 //
-// 契约版：筛选 / 排序 / 关键词 / 游标与基础加载已实现；加载编排（会话纪元、
-// 请求序号、过期标记、重拉后的游标保持、换书重置）由 feat/review-bridge 补齐。
 // 业务判断（统计、归属、规则名与建议）全部来自后端 ReviewOverview，这里只决定
-// 「看哪些、按什么顺序、选中哪一条」。
+// 「看哪些、按什么顺序、选中哪一条、什么时候拉」。加载编排与不变量沿用
+// stores/threadBoard.ts / stores/timeline.ts 的同一套成熟写法，三重守卫各防一类竞态：
+// - 请求序号 seq：防同一会话内的逆序回执（防抖补拉、手动重试、refresh 的编译
+//   兜底拉取并发时），只有最新一次请求的回执才作数；
+// - 会话纪元 epoch：防换书与同路径重开（openRoot 提交 / closeProject）——root
+//   字符串相同也拦不住，只有会话号知道这已是新会话；旧会话在途的回执一律作废；
+// - 发起时的 root：防御性冗余（root 直改不经 openRoot 的调用方）；
+// - 编译指纹（发起时的 compileResult 引用）：防「回执早于修改」——在途回执
+//   落地时编译结果已换成新的一代，这份数据是旧编译的产物，不得清掉过期标记。
+//
+// 触发面（与诊断面板 / 时间线共用同一份 workspace.compileResult，同一拍一起失效）：
+// - 打开工作台：由关变开且（没有数据或已过期）→ 立即拉；关着从不后台拉；
+// - compileResult 一变（正文保存重检、换书后首编）：旧总览立即标过期（sync），
+//   开着防抖 300ms 重拉，关着保持 stale 等下次打开；
+// - 会话切换：数据、错误、过期标记、筛选与游标全部重置（筛选跟书走，跨书
+//   残留会拿上一本的章节 ID 过滤新书），工作台开着就重新拉。
+// stale 的语义：编译结果已变化还没重拉完成，或最近一次重拉失败。失败保留旧
+// 总览但绝不静默——界面给出「更新失败」并可重试。
 import { defineStore } from 'pinia'
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
+import { useUiStore } from './ui'
 import { useWorkspaceStore } from './workspace'
 import type { ReviewIssueDto, ReviewOverviewDto, ReviewSeverity } from '@/api/backend'
 import { api } from '@/api/backend'
@@ -21,6 +37,7 @@ const SEVERITY_RANK: Record<ReviewSeverity, number> = {
 
 export const useReviewStore = defineStore('review', () => {
     const workspace = useWorkspaceStore()
+    const ui = useUiStore()
 
     // ── 数据 ────────────────────────────────────────────────
     const overview = shallowRef<ReviewOverviewDto | null>(null)
@@ -120,24 +137,43 @@ export const useReviewStore = defineStore('review', () => {
         || unattributed.value
         || keyword.value.trim() !== '')
 
-    // ── 加载（契约版：请求序号 + 项目绑定；纪元 / 过期标记见 feat/review-bridge） ──
+    // ── 加载编排（请求序号 + 会话纪元 + 发起时 root + 编译指纹，见文件头） ──
     let seq = 0
 
     async function load(): Promise<void> {
-        const root = workspace.root
-        if (!root) return
-        const mine = ++seq
+        const project = workspace.root
+        if (!project) return
+        const request = ++seq
+        const sessionAtCall = epoch
+        const compileAtCall = workspace.compileResult
+
+        // 回执仍然属于发起时的项目、会话，且没有被更新的请求取代，才作数
+        const current = () =>
+            workspace.root === project && sessionAtCall === epoch && request === seq
+
+        // 这次请求读的是哪一次编译的产物：回执到达时编译结果已换（正文保存重检），
+        // 说明数据是旧一代算的，不能拿它清掉过期标记——哪怕工作台关着
+        const freshCompile = () => workspace.compileResult === compileAtCall
+
+        // 真正发起加载，挂着的防抖重拉就没有存在意义了：这次读的就是当前一代
+        // （refresh 的场景：runCompile 成功 → watcher 已排一次防抖重拉，这里的
+        // 请求顶到最新序号并清掉防抖，回执只落地一次，不闪两次 loading）
+        if (reloadTimer) {
+            clearTimeout(reloadTimer)
+            reloadTimer = null
+        }
+
         const previous = overview.value?.issues ?? []
         const prevIndex = (key: string | null) => previous.findIndex(issue => issue.key === key)
         const currentIndexBefore = prevIndex(currentKey.value)
         const anchorIndexBefore = prevIndex(scrollAnchorKey.value)
         loading.value = true
         try {
-            const data = await api.reviewOverview(root)
-            if (mine !== seq || workspace.root !== root) return
+            const data = await api.reviewOverview(project)
+            if (!current()) return
             overview.value = data
             error.value = ''
-            stale.value = false
+            stale.value = !freshCompile()
 
             // 已解决的问题消失后保持连续审稿位置：key 还在就原样保留；不在了就
             // 落到同一位置的条目上（清单变短则落到末条；清空则置空）
@@ -151,15 +187,102 @@ export const useReviewStore = defineStore('review', () => {
             scrollAnchorKey.value = settle(scrollAnchorKey.value, anchorIndexBefore)
         }
         catch(err) {
-            if (mine !== seq || workspace.root !== root) return
+
+            // 失败保留旧数据，但绝不能静默：标过期 + 记原因，界面给出「更新失败」
+            // 与重试。不自动再发——重试只在用户点重试、编译再变、重开工作台时发生
+            if (!current()) return
             error.value = (err as Error).message
+            stale.value = true
         }
         finally {
-            if (mine === seq) loading.value = false
+            if (current()) loading.value = false
         }
     }
 
-    /** 手动重新检查：先走工作台现有编译（诊断面板 / 时间线同步刷新），再拉总览 */
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null
+
+    function scheduleReload(): void {
+        if (reloadTimer) clearTimeout(reloadTimer)
+        reloadTimer = setTimeout(() => {
+            reloadTimer = null
+            if (!ui.reviewOpen) return // 关着不自动重拉：重开时 open watcher 见过期立即拉
+            if (!stale.value) return // 已有请求把当前一代拉回来了：这次意图已达成
+
+            // 在途请求不重复发：等它落地（成功清过期 / 失败保留过期），
+            // 落地后仍过期就再等一个防抖窗口补拉
+            if (loading.value) {
+                scheduleReload()
+
+                return
+            }
+            void load()
+        }, 300)
+    }
+
+    // 会话纪元：项目一变或 workspace 的会话一变（openRoot 提交 / closeProject）都
+    // 同步 +1，上一会话的在途回执一律作废。起作用的是会话号：同路径重开时 root
+    // 不变（GitPanel 恢复存档、首页再次打开同一本书），只有会话号知道这已是新会话。
+    // root 一并盯上是防御性的冗余——store 里 root 每次变化都先走 nextSession，
+    // 但直接改 root 的调用方（测试、将来的新入口）不该因此漏掉作废
+    let epoch = 0
+    watch(
+        [() => workspace.root, () => workspace.sessionVersion],
+        () => { epoch++ },
+        { flush: 'sync' },
+    )
+
+    // 编译结果一变，旧总览立即失效（sync flush，不给「开着时从不标过期」留窗口）；
+    // 开着防抖重拉，关着保持 stale 等下次打开。compileResult 是 shallowRef，引用
+    // 变化即一次新编译回执（诊断面板 / 时间线同一份，三处同一拍一起失效）。
+    // 换书 / 关项目时它先被置 null 触发本 watcher，随后被下面的会话重置接住，
+    // 最终状态由新会话决定——这里不必区分
+    watch(() => workspace.compileResult, () => {
+        if (!workspace.root) return
+        stale.value = true
+        if (ui.reviewOpen) scheduleReload()
+    }, { flush: 'sync' })
+
+    // 打开工作台：没有数据或已过期 → 立即拉取（过期含刷新失败：重开必须重试）。
+    // immediate：store 创建时开关已开着（防御）也不漏首拉
+    watch(() => ui.reviewOpen, open => {
+        if (!open) return
+        if (!workspace.root) return
+
+        // 在途请求不重复发；但「开着 + 在途 + 过期」的回执可能早于更新的编译，
+        // 落地后仍然过期——排一次防抖补拉把不变量接住：到点时不再过期就什么都不
+        // 做，仍过期就补拉，仍在途就继续等
+        if (loading.value) {
+            scheduleReload()
+
+            return
+        }
+        if (!overview.value || stale.value) void load()
+    }, { immediate: true })
+
+    // 切换会话：换了项目，或同一项目重开（恢复存档后磁盘内容可能已不同）——数据、
+    // 错误、过期标记、筛选与游标全部重置（筛选跟书走；游标指向的 key 属于旧书），
+    // 工作台开着就重新加载；在途回执由纪元守卫作废——旧会话 / 旧书的结果不能
+    // 覆盖新书。loading 一并复位：旧会话在途回执落地时纪元守卫已不放行，
+    // 不复位会卡住新会话的「在途不重复发」判断
+    watch([() => workspace.root, () => workspace.sessionVersion], ([root]) => {
+        if (reloadTimer) {
+            clearTimeout(reloadTimer)
+            reloadTimer = null
+        }
+        overview.value = null
+        loading.value = false
+        error.value = ''
+        stale.value = false
+        resetFilters()
+        sort.value = 'reading'
+        currentKey.value = null
+        scrollAnchorKey.value = null
+        if (root && ui.reviewOpen) void load()
+    })
+
+    /** 手动重新检查：先走工作台现有编译（诊断面板 / 时间线同步刷新），再拉总览。
+     *  runCompile 成功本身会经上面的 watcher 排一次防抖重拉——load() 发起时清掉
+     *  挂着的防抖并顶到最新序号，回执只落地一次，界面不闪两次 loading */
     async function refresh(): Promise<void> {
         await workspace.runCompile()
         await load()
