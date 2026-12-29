@@ -867,6 +867,134 @@ export interface ChapterFileDto {
     content:  string
 }
 
+// ── 全书审稿工作台（studio-lib review：编译结果 + 场景索引的只读派生模型） ──
+
+/** error | warning | hint | info */
+export type ReviewSeverity = 'error' | 'hint' | 'info' | 'warning'
+
+/** 各级问题计数（卷 / 章 / 规则 / 全书共用）；total = 四者之和 */
+export interface ReviewCountsDto {
+    error:   number
+    warning: number
+    hint:    number
+    info:    number
+    total:   number
+}
+
+export interface ReviewStatsDto {
+
+    /** 当前未解决、未被忽略的问题（与桌面诊断面板同口径） */
+    counts: ReviewCountsDto
+
+    /** 生效中的单条忽略吞掉的非 Error 诊断数 */
+    ignored: number
+
+    /** 无法归属章节的问题数 */
+    unattributed:  number
+    chapterCount:  number
+    sceneCount:    number
+    fragmentCount: number
+}
+
+export interface ReviewVolumeDto {
+
+    /** 卷序号（1 起）；0 = 未分卷 */
+    order: number
+    name:  string
+
+    /** 涉及本卷的问题（按条去重） */
+    counts:       ReviewCountsDto
+    chapterCount: number
+}
+
+/** 编译成功即全部章节检查完毕；「尚未完成检查」是前端加载中 / 编译失败时的展示态 */
+export type ReviewChapterState = 'clean' | 'issues'
+
+export interface ReviewChapterDto {
+    id:    string
+    title: string
+
+    /** 所属卷序号（1 起）；0 = 未分卷 */
+    volumeOrder: number
+
+    /** 阅读序章号（1 起） */
+    chapterNo: number
+
+    /** 涉及本章的问题（按条去重） */
+    counts: ReviewCountsDto
+    state:  ReviewChapterState
+}
+
+export interface ReviewSceneRefDto {
+    id:        string
+    title:     string | null
+    chapterId: string
+    chapterNo: number
+    sceneNo:   number
+}
+
+/** 一条待审问题（= 一条未被忽略的诊断 + 归属信息） */
+export interface ReviewIssueDto {
+
+    /** 稳定键 source|code|entity|fragment|structure|assertion；报告按它回传筛选结果 */
+    key:      string
+    severity: ReviewSeverity
+    code:     string
+
+    /** 规则 ID（解析器 / 语义校验器产出时为 null） */
+    rule:     string | null
+    ruleName: string
+
+    /** 稳定来源串（单条忽略的键） */
+    source:        string
+    message:       string
+    entity:        string | null
+    entityName:    string | null
+    fragment:      string | null
+    structure:     string | null
+    assertion:     string | null
+    ignorable:     boolean
+    ignoreBlocker: string | null
+    timeRelated:   boolean
+
+    /** 相关场景（阅读序去重） */
+    scenes: ReviewSceneRefDto[]
+
+    /** 涉及的章节 ID（阅读序去重）；空 = 无法归属 */
+    chapterIds: string[]
+}
+
+export interface ReviewRuleDto {
+
+    /** 规则 ID；解析器诊断归为 "parser" */
+    id:   string
+    name: string
+
+    /** 修复建议（按规则静态给出） */
+    advice: string
+    counts: ReviewCountsDto
+}
+
+export interface ReviewOverviewDto {
+    bookTitle: string
+    stats:     ReviewStatsDto
+
+    /** 卷序号升序；有未分卷章节时末尾附 order = 0 的「未分卷」 */
+    volumes: ReviewVolumeDto[]
+
+    /** 全部章节，阅读序（含没有问题的） */
+    chapters: ReviewChapterDto[]
+
+    /** 问题清单，阅读序（无法归属的在最后） */
+    issues: ReviewIssueDto[]
+
+    /** 出现过问题的规则类型（规则 ID 升序） */
+    rules: ReviewRuleDto[]
+
+    /** 不阻断的数据问题 */
+    warnings: string[]
+}
+
 export interface AiWriteResultDto {
     fragmentIds: string[]
     tokensUsed:  number
@@ -2036,6 +2164,17 @@ export const api = {
     /** 导出为单个可离线阅读的 HTML（整本，含目录与内嵌样式；本轮不分章） */
     exportHtml(root: string, includeAppendix: boolean, sceneTitles: boolean, chapterNumbering: boolean) {
         return call<ExportOutputDto>('export_html', { root, includeAppendix, sceneTitles, chapterNumbering })
+    },
+
+    // ── 全书审稿 ──────────────────────────────────────────
+    /** 审稿总览：编译项目 + 场景索引 → 统计 / 卷章分布 / 问题清单（与诊断面板同一编译管线） */
+    reviewOverview(root: string) {
+        return call<ReviewOverviewDto>('review_overview', { root })
+    },
+
+    /** 审稿报告（Markdown）：issueKeys 为 null = 全书报告；否则只列这些稳定键的问题（当前筛选结果） */
+    reviewReport(root: string, issueKeys: string[] | null) {
+        return call<ExportOutputDto>('review_report', { root, issueKeys })
     },
     writeTextFile(path: string, content: string) {
         return call<void>('write_text_file', { path, content })

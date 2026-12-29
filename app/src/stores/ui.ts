@@ -61,6 +61,10 @@ export const useUiStore = defineStore(
         /** 伏笔追踪看板开关（盖在中央栏）。不入持久化，理由同 timelineOpen */
         const boardOpen = ref(false)
 
+        /** 全书审稿工作台开关（盖在中央栏，与时间线 / 看板互斥）。不入持久化；
+         *  筛选条件与浏览位置在 review store 里，关掉再开原样保留 */
+        const reviewOpen = ref(false)
+
         function applyTheme() {
             const el = document.documentElement
             el.classList.remove('theme-ink', 'theme-dark')
@@ -128,6 +132,7 @@ export const useUiStore = defineStore(
             chapterRead,
             timelineOpen,
             boardOpen,
+            reviewOpen,
             skippedVersion,
             toggleTheme,
             rememberProject,

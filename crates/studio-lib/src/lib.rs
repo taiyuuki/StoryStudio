@@ -28,6 +28,8 @@ pub mod project;
 pub mod project_lock;
 pub mod prompt_custom;
 mod prompts;
+pub mod review;
+pub mod review_report;
 pub mod scene_index;
 pub mod search;
 pub mod stats;
@@ -73,6 +75,12 @@ pub use project::{
     save_book_meta, FileCounts, PeekEntry, Project, ProjectInfo, ProjectPeek,
 };
 pub use prompt_custom::{PromptEntry, PromptSpec, PROMPT_SPECS};
+pub use review::{
+    build_review_overview, issue_key, review_overview, ReviewChapter, ReviewChapterState,
+    ReviewCounts, ReviewIssue, ReviewOverview, ReviewRule, ReviewSceneRef, ReviewStats,
+    ReviewVolume,
+};
+pub use review_report::{render_report_markdown, review_report, ReportSelection, ReviewReport};
 pub use scene_index::{
     build_scene_index, restrict_story_groups, story_groups, timeline_overview, ChapterBrief,
     EntityBrief, GroupKind, GroupTime, SceneEntry, SceneIndex, SceneTimeInfo, StoryGroup, TimeKind,
