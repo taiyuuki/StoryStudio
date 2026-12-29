@@ -133,6 +133,8 @@ pub struct ReviewIssue {
     pub code: String,
     /// 规则 ID（解析器 / 语义校验器产出时为 None）
     pub rule: Option<String>,
+    /// 规则类型键，与 [`ReviewRule::id`] 对应：编译规则 ID / "parser" / "validator:<name>"
+    pub rule_key: String,
     /// 规则展示名（解析器 → 「解析器」）
     pub rule_name: String,
     /// 稳定来源串（`diagnostic_ignore::source_key`，忽略请求用）

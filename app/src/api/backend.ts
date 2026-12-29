@@ -942,7 +942,10 @@ export interface ReviewIssueDto {
     code:     string
 
     /** 规则 ID（解析器 / 语义校验器产出时为 null） */
-    rule:     string | null
+    rule: string | null
+
+    /** 规则类型键，与 ReviewRuleDto.id 对应：编译规则 ID / "parser" / "validator:<name>" */
+    ruleKey:  string
     ruleName: string
 
     /** 稳定来源串（单条忽略的键） */
