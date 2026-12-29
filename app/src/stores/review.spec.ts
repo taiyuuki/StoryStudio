@@ -510,6 +510,27 @@ describe('会话重置', () => {
         expect(r.sort).toBe('reading')
         expect(r.overview).toBeNull()
     })
+
+    // 这个场景只有纪元拦得住：工作台关着，新会话不发新请求，序号不变——
+    // 旧会话在途的回执到达时 root 相同、request === seq 仍然成立，没有
+    // 会话纪元判定它就会落进新会话
+    it('工作台关着时同路径重开：旧会话迟到的回执不落地（只有纪元拦得住）', async() => {
+        const { ws, r, ui } = await bootViaApi()
+        ui.reviewOpen = true
+        await vi.advanceTimersByTimeAsync(0)
+        expect(requests()).toBe(1)
+        ui.reviewOpen = false
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await ws.openRoot('/book')).toBe(true)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(requests()).toBe(1) // 新会话没开工作台：不发新请求
+        expect(r.overview).toBeNull()
+
+        settle(0, ov([K1])) // 旧会话的在途回执此刻才到：root 相同、序号仍是最新
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.overview).toBeNull()
+        expect(r.loading).toBe(false)
+    })
 })
 
 // ── 失败与重试 ──────────────────────────────────────────
