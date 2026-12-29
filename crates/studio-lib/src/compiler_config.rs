@@ -55,13 +55,111 @@ const RULE_NAMES: &[(&str, &str)] = &[
     ("knowledge_regression", "认知倒退"),
 ];
 
-fn rule_name(id: &str) -> String {
+/// 规则 ID → 中文名（面板展示用；ID 仍是唯一键）。公开查找：审稿工作台、
+/// 审稿报告与规则面板共用同一口径，未知 ID 回退 ID 本身。
+pub fn rule_display_name(id: &str) -> String {
     RULE_NAMES
         .iter()
         .chain(ORCHESTRATION_RULES.iter())
         .find(|(rid, _)| *rid == id)
         .map(|(_, name)| (*name).to_string())
         .unwrap_or_else(|| id.to_string())
+}
+
+fn rule_name(id: &str) -> String {
+    rule_display_name(id)
+}
+
+/// 规则 ID → 一句静态修复建议。文案由内置规则实现（`story_compiler` 的
+/// `builtin_rules.rs`）与编排层后置检查（`compile.rs`）归纳而来：说明什么
+/// 情况会触发、改什么能消除，与规则行为同源，不含 AI。
+const RULE_ADVICE: &[(&str, &str)] = &[
+    (
+        "ir_invariants",
+        "语义边的端点或片段链表指向了不存在的对象（多为手工改坏的结构数据）：运行修复数据（repair_project）或重新录入相关实体与片段可消除",
+    ),
+    (
+        "orphan_reference",
+        "片段锚点或场景 POV 引用了不存在的实体：补建被引用的实体，或把引用改为已存在的实体 ID",
+    ),
+    (
+        "duplicate_symbol",
+        "同类型实体共享同一显示名，Entity Linking 无法区分、提及会被丢弃：修改其中之一的显示名，或改用别名（symbol / aliases）",
+    ),
+    (
+        "anchor_target_exists",
+        "预留检查，当前版本不产出诊断：如需核对锚点，检查片段 anchors 引用的实体是否存在",
+    ),
+    (
+        "fragment_text_residue",
+        "片段正文里混入了 frontmatter 形态的 id / anchors 残块：运行修复数据（repair_project）清理",
+    ),
+    (
+        "assertion_contradiction",
+        "同一实体的同一单值事实（年龄 / 生死等）在重叠时间段记录了不同取值：给旧断言补 valid_until 收窄区间，或废弃（retire / delete）其中一条",
+    ),
+    (
+        "orphan_assertion",
+        "断言引用的主体或对象实体已不存在：恢复该实体，或废弃 / 删除这条断言",
+    ),
+    (
+        "dead_character_revived",
+        "角色在死亡断言之后仍有确认出场（appears）锚点：删除该出场锚点、把出场改为提及（mentioned），或修正死亡时间",
+    ),
+    (
+        "age_inconsistency",
+        "同一角色相邻两条年龄断言的年龄差与间隔年数不符：修正年龄值或起始年份，使年龄差等于时间差",
+    ),
+    (
+        "validity_window_illegal",
+        "断言的有效区间倒置（valid_until 早于 valid_from）：修正这两个时间字段",
+    ),
+    (
+        "evidence_mismatch",
+        "断言引用的证据不存在、指向的片段被删，或片段正文已偏离登记摘录：事实仍成立时用 refresh_evidence 刷新基线，不成立则废弃该断言",
+    ),
+    (
+        "thread_checks",
+        "核对线索的埋设 / 揭示 / 回收设置：revealed_at 不得早于 planted_at、resolves 不成环且目标存在、引用的实体存在；长期不用的 Planned 线索补 planted_at，或设 due_volume 获得卷级提醒",
+    ),
+    (
+        "knowledge_regression",
+        "观察者对线索的认知沿阅读序出现倒退（unknown → suspected → known 之外的方向）：核对相关场景的认知录入，调整状态使其单调推进",
+    ),
+    (
+        "timeline_checks",
+        "核对场景的 story_time / story_time_anchor / story_time_gap：时间应沿阅读序推进、数值与标签锚一致、间隔标注与实际差值相符；确为闪回 / 倒叙时给场景加倒叙标记可豁免时序提示",
+    ),
+];
+
+/// 解析器诊断的静态建议
+const PARSER_ADVICE: &str =
+    "解析阶段的结构或 frontmatter 格式错误：按消息定位到对应文件修正写法后重新检查";
+
+/// 语义校验器诊断的静态建议
+const VALIDATOR_ADVICE: &str =
+    "语义校验器提示：按消息内容核对相应事实，确认属于刻意设计时可单条忽略";
+
+/// 未知规则的通用建议
+const GENERIC_ADVICE: &str = "在诊断面板的规则说明里查看该检查的含义";
+
+/// 规则 ID → 一句静态修复建议。
+///
+/// 覆盖内置规则（RULE_NAMES）与编排层检查（ORCHESTRATION_RULES）的全部 ID；
+/// 解析器（"parser"）与语义校验器（"validator:<name>"）诊断各给一句对应
+/// 建议；未知 ID 回退通用建议。
+pub fn rule_advice(id: &str) -> String {
+    if id == "parser" {
+        return PARSER_ADVICE.to_string();
+    }
+    if id.starts_with("validator:") {
+        return VALIDATOR_ADVICE.to_string();
+    }
+    RULE_ADVICE
+        .iter()
+        .find(|(rid, _)| *rid == id)
+        .map(|(_, advice)| (*advice).to_string())
+        .unwrap_or_else(|| GENERIC_ADVICE.to_string())
 }
 
 /// 全部可配规则 ID（内置注册表 + 编排层检查）

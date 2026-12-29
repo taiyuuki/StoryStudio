@@ -15,13 +15,19 @@
 //!
 //! 契约（接口冻结；实现见 feat/review-model）：类型字段不得增删改名，函数签名不变。
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use story_compiler::DiagnosticSource;
+use story_project_format::ProjectPaths;
 
-use crate::compile::CompileResult;
+use crate::compile::{compile_project, CompileResult};
+use crate::compiler_config::{rule_advice, rule_display_name};
+use crate::diagnostic_ignore;
 use crate::error::StudioError;
-use crate::scene_index::SceneIndex;
+use crate::scene_index::{build_scene_index, SceneEntry, SceneIndex};
+use crate::timeline;
 
 // ============================================================================
 // 数据模型
@@ -176,16 +182,296 @@ pub struct ReviewRule {
 /// 解析失败 / structure.toml 损坏等按 `StudioError` 原样上抛（调用方展示
 /// 「尚未完成检查」）。
 pub fn review_overview(dir: &Path) -> Result<ReviewOverview, StudioError> {
-    let _ = dir;
-    // 占位：由 feat/review-model 实现
-    Err(StudioError::Config("审稿数据模型尚未实现".into()))
+    let result = compile_project(dir)?;
+    let index = build_scene_index(&ProjectPaths::new(dir))?;
+    Ok(build_review_overview(&result, &index))
 }
 
 /// 纯函数：由一次编译结果与场景索引构建模型（确定性，不读盘）。
+///
+/// `diagnostics` 与 `diag_scenes` 逐条 zip（长度不一致按较短者，不 panic）：
+/// 每条诊断按 `diag_scenes` 给的场景归属到章节 / 卷（查不到索引的场景跳过），
+/// 并按级别、规则类型累计。清单顺序与全部计数口径见模块文档。
 pub fn build_review_overview(result: &CompileResult, index: &SceneIndex) -> ReviewOverview {
-    let _ = (result, index);
-    // 占位：由 feat/review-model 实现
-    ReviewOverview::default()
+    // —— 一次建好的查找索引：数千章、数万诊断时避免循环里线性查找（O(n²)）——
+    let scene_by_id: HashMap<&str, &SceneEntry> =
+        index.scenes.iter().map(|s| (s.id.as_str(), s)).collect();
+    // 章节 ID → (阅读序下标, 卷序号)
+    let chapter_lookup: HashMap<&str, (usize, u32)> = index
+        .chapters
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id.as_str(), (i, c.volume_order)))
+        .collect();
+    let entity_names: HashMap<&str, &str> = index
+        .entities
+        .iter()
+        .map(|e| (e.id.as_str(), e.display_name.as_str()))
+        .collect();
+
+    let mut book_counts = ReviewCounts::default();
+    let mut chapter_counts = vec![ReviewCounts::default(); index.chapters.len()];
+    let mut volume_counts: BTreeMap<u32, ReviewCounts> = BTreeMap::new();
+    let mut rule_counts: BTreeMap<String, ReviewCounts> = BTreeMap::new();
+    let mut unattributed = 0usize;
+    let mut rows: Vec<(IssueSortKey, ReviewIssue)> = Vec::with_capacity(result.diagnostics.0.len());
+
+    // diagnostics 与 diag_scenes 由编译结果保证逐条对齐；长度不一致按较短者，
+    // 绝不 panic（`iter().zip()` 天然取较短者）
+    for (d, scene_ids) in result.diagnostics.0.iter().zip(result.diag_scenes.iter()) {
+        let severity = d.severity.as_str();
+        let code = d.code.as_str();
+        let source = diagnostic_ignore::source_key(&d.source);
+        let (rule, rule_key, rule_name) = match &d.source {
+            DiagnosticSource::Compiler { rule_id } => (
+                Some(rule_id.clone()),
+                rule_id.clone(),
+                rule_display_name(rule_id),
+            ),
+            DiagnosticSource::Parser => (None, "parser".to_string(), "解析器".to_string()),
+            DiagnosticSource::SemanticValidator { name } => (
+                None,
+                format!("validator:{name}"),
+                if name.is_empty() {
+                    "语义校验".to_string()
+                } else {
+                    name.clone()
+                },
+            ),
+        };
+        let ignore_blocker = diagnostic_ignore::ignorable_reason(d);
+
+        // —— 归属：diag_scenes 的场景逐个查索引（保持给的阅读序），章节去重 ——
+        let mut scenes = Vec::with_capacity(scene_ids.len());
+        let mut chapter_ids: Vec<String> = Vec::new();
+        let mut first_reading = 0usize;
+        for scene_id in scene_ids {
+            let Some(entry) = scene_by_id.get(scene_id.as_str()) else {
+                continue; // 场景 ID 不在索引里：跳过
+            };
+            if scenes.is_empty() {
+                first_reading = entry.reading_index;
+            }
+            if !chapter_ids.iter().any(|c| c == &entry.chapter_id) {
+                chapter_ids.push(entry.chapter_id.clone());
+            }
+            scenes.push(ReviewSceneRef {
+                id: entry.id.clone(),
+                title: entry.title.clone(),
+                chapter_id: entry.chapter_id.clone(),
+                chapter_no: entry.chapter_no,
+                scene_no: entry.scene_no,
+            });
+        }
+
+        // —— 计数：全书按条；章按涉及（每章一次）；卷同一卷只计一次；规则按类型 ——
+        bump(&mut book_counts, severity);
+        let mut seen_volumes: BTreeSet<u32> = BTreeSet::new();
+        for chapter_id in &chapter_ids {
+            let Some(&(chapter_idx, volume_order)) = chapter_lookup.get(chapter_id.as_str()) else {
+                continue; // 不在章节索引里的章（畸形索引）无从计数
+            };
+            bump(&mut chapter_counts[chapter_idx], severity);
+            if seen_volumes.insert(volume_order) {
+                bump(volume_counts.entry(volume_order).or_default(), severity);
+            }
+        }
+        if chapter_ids.is_empty() {
+            unattributed += 1;
+        }
+        bump(rule_counts.entry(rule_key.clone()).or_default(), severity);
+
+        let issue = ReviewIssue {
+            key: issue_key(
+                &source,
+                code,
+                d.loc.entity.as_ref().map(|s| s.as_str()),
+                d.loc.fragment.as_ref().map(|s| s.as_str()),
+                d.loc.structure.as_ref().map(|s| s.as_str()),
+                d.loc.assertion.as_ref().map(|s| s.as_str()),
+            ),
+            severity: severity.to_string(),
+            code: code.to_string(),
+            rule,
+            rule_key: rule_key.clone(),
+            rule_name,
+            source,
+            message: d.message.clone(),
+            entity: d.loc.entity.as_ref().map(|s| s.as_str().to_string()),
+            entity_name: d
+                .loc
+                .entity
+                .as_ref()
+                .and_then(|s| entity_names.get(s.as_str()))
+                .map(|name| (*name).to_string()),
+            fragment: d.loc.fragment.as_ref().map(|s| s.as_str().to_string()),
+            structure: d.loc.structure.as_ref().map(|s| s.as_str().to_string()),
+            assertion: d.loc.assertion.as_ref().map(|s| s.as_str().to_string()),
+            ignorable: ignore_blocker.is_none(),
+            ignore_blocker,
+            time_related: timeline::is_time_diagnostic(code),
+            scenes,
+            chapter_ids,
+        };
+        let first_chapter = issue
+            .chapter_ids
+            .first()
+            .and_then(|id| chapter_lookup.get(id.as_str()))
+            .map(|&(chapter_idx, _)| chapter_idx)
+            .unwrap_or(0);
+        rows.push((
+            IssueSortKey {
+                unattributed: u8::from(issue.chapter_ids.is_empty()),
+                first_chapter,
+                first_reading,
+                severity: severity_rank(severity),
+                code: issue.code.clone(),
+                key: issue.key.clone(),
+            },
+            issue,
+        ));
+    }
+
+    // 清单排序（稳定排序：同键保持诊断产出序）：可归属在前，按（首个章节的
+    // 阅读序 → 首个场景阅读序 → 严重度 → code → key）；无法归属的排最后，
+    // 按（严重度 → code → key）
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let issues: Vec<ReviewIssue> = rows.into_iter().map(|(_, issue)| issue).collect();
+
+    // —— 章节：全部按阅读序（含没有问题的）——
+    let chapters: Vec<ReviewChapter> = index
+        .chapters
+        .iter()
+        .enumerate()
+        .map(|(i, chapter)| {
+            let counts = std::mem::take(&mut chapter_counts[i]);
+            ReviewChapter {
+                id: chapter.id.clone(),
+                title: chapter.title.clone(),
+                volume_order: chapter.volume_order,
+                chapter_no: i + 1,
+                state: if counts.total > 0 {
+                    ReviewChapterState::Issues
+                } else {
+                    ReviewChapterState::Clean
+                },
+                counts,
+            }
+        })
+        .collect();
+
+    // —— 卷：卷序号升序 + 章数；有未分卷章节且列表还没有 order 0 时末尾附「未分卷」——
+    let chapters_in_volume = |volume: u32| {
+        index
+            .chapters
+            .iter()
+            .filter(|c| c.volume_order == volume)
+            .count()
+    };
+    let mut volumes: Vec<ReviewVolume> = index
+        .volumes
+        .iter()
+        .map(|v| ReviewVolume {
+            order: v.order,
+            name: v.name.clone(),
+            counts: volume_counts.remove(&v.order).unwrap_or_default(),
+            chapter_count: chapters_in_volume(v.order),
+        })
+        .collect();
+    volumes.sort_by_key(|v| v.order);
+    if index.chapters.iter().any(|c| c.volume_order == 0) && !volumes.iter().any(|v| v.order == 0) {
+        volumes.push(ReviewVolume {
+            order: 0,
+            name: "未分卷".to_string(),
+            counts: volume_counts.remove(&0).unwrap_or_default(),
+            chapter_count: chapters_in_volume(0),
+        });
+    }
+
+    // —— 规则类型：rule_key 升序，含展示名与修复建议 ——
+    let rules: Vec<ReviewRule> = rule_counts
+        .into_iter()
+        .map(|(rule_key, counts)| ReviewRule {
+            id: rule_key.clone(),
+            name: rule_key_display_name(&rule_key),
+            advice: rule_advice(&rule_key),
+            counts,
+        })
+        .collect();
+
+    ReviewOverview {
+        book_title: index.book_title.clone(),
+        stats: ReviewStats {
+            counts: book_counts,
+            ignored: result.ignored_count,
+            unattributed,
+            chapter_count: index.chapters.len(),
+            scene_count: index.scenes.len(),
+            fragment_count: result.stats.fragment_count,
+        },
+        volumes,
+        chapters,
+        issues,
+        rules,
+        warnings: index.warnings.clone(),
+    }
+}
+
+// ============================================================================
+// 构建辅助
+// ============================================================================
+
+/// 四级计数的累加。非标准级别不计入（真实编译只产出四级）；`total` 恒等于
+/// 四级之和。
+fn bump(counts: &mut ReviewCounts, severity: &str) {
+    match severity {
+        "error" => counts.error += 1,
+        "warning" => counts.warning += 1,
+        "hint" => counts.hint += 1,
+        "info" => counts.info += 1,
+        _ => {}
+    }
+    counts.total = counts.error + counts.warning + counts.hint + counts.info;
+}
+
+/// 严重度的清单排序权重：Error < Warning < Hint < Info（非标准级别殿后）
+fn severity_rank(severity: &str) -> u8 {
+    match severity {
+        "error" => 0,
+        "warning" => 1,
+        "hint" => 2,
+        "info" => 3,
+        _ => 4,
+    }
+}
+
+/// 规则类型键 → 展示名（与单条问题的 `rule_name` 同一口径）：
+/// `validator:<name>` → name（空则「语义校验」）、`"parser"` → 「解析器」、
+/// 其余按规则 ID 查 [`rule_display_name`]（未知回退 ID 本身）。
+fn rule_key_display_name(rule_key: &str) -> String {
+    if let Some(name) = rule_key.strip_prefix("validator:") {
+        return if name.is_empty() {
+            "语义校验".to_string()
+        } else {
+            name.to_string()
+        };
+    }
+    if rule_key == "parser" {
+        return "解析器".to_string();
+    }
+    rule_display_name(rule_key)
+}
+
+/// 清单排序键（契约的阅读顺序）。`unattributed` 0 = 可归属（在前）、
+/// 1 = 无法归属（殿后，组内仅按 severity / code / key 比较）
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct IssueSortKey {
+    unattributed: u8,
+    first_chapter: usize,
+    first_reading: usize,
+    severity: u8,
+    code: String,
+    key: String,
 }
 
 /// 问题的稳定键（与 [`ReviewIssue::key`] 同一格式）
