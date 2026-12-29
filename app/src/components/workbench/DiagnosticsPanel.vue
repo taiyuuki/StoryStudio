@@ -3,10 +3,12 @@ import { computed, ref } from 'vue'
 import CompilerRulesPanel from './CompilerRulesPanel.vue'
 import { useDiagIgnore } from '@/composables/useDiagIgnore'
 import { useDiagReveal } from '@/composables/useDiagReveal'
+import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { IgnoreEntryState, IgnoredDiagnosticDto } from '@/api/backend'
 
 const store = useWorkspaceStore()
+const ui = useUiStore()
 
 // 条目定位：诊断只有 fragmentId/entityId（无引文），跳转编排见 useDiagReveal；
 // 单条忽略的交互流（原因弹窗、项目绑定）见 useDiagIgnore（时间线卡片共用）
@@ -99,6 +101,17 @@ function fmtTime(ms: number): string {
         </button>
       </div>
       <div class="dp-tools">
+        <!-- 全书审稿工作台：中央栏的逐条修订视图；筛选与游标保持用户已有状态 -->
+        <button
+          class="ink-btn ink-btn--sm"
+          :class="{ 'is-on': ui.reviewOpen }"
+          data-action="review-open"
+          title="打开全书审稿工作台（筛选与浏览位置保持现状）"
+          @click="ui.reviewOpen = true"
+        >
+          <i class="fa-solid fa-clipboard-check" />
+          审稿工作台
+        </button>
         <button
           class="ink-btn ink-btn--sm"
           :class="{ 'is-on': rulesOpen }"

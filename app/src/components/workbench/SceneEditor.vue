@@ -112,13 +112,29 @@ async function saveSummary() {
             <!-- 故事时间线：覆盖中央栏的全书视图，打开时呈激活态 -->
             <!-- 按钮文字都包在 .tool-label 里：中央栏不够宽时按下方容器查询收起，只留图标 -->
             <button
-              class="ink-btn ink-btn--sm"
+              class="ink-btn ink-btn--sm has-badge"
               :class="{ 'is-on': ui.timelineOpen }"
               title="故事时间线：在阅读顺序之外看清事件先后（Ctrl/Cmd+Shift+T）"
               @click="ui.timelineOpen = !ui.timelineOpen"
             >
               <i class="fa-solid fa-timeline" />
               <span class="tool-label">时间线</span>
+            </button>
+
+            <!-- 全书审稿工作台：集中检查、定位并逐条修订全书问题；有错误时带数字徽标 -->
+            <button
+              class="ink-btn ink-btn--sm has-badge"
+              :class="{ 'is-on': ui.reviewOpen }"
+              data-action="review-toggle"
+              title="全书审稿：集中检查全书问题，逐条定位正文修订"
+              @click="ui.reviewOpen = !ui.reviewOpen"
+            >
+              <i class="fa-solid fa-clipboard-check" />
+              <span class="tool-label">审稿</span>
+              <span
+                v-if="store.errorCount > 0"
+                class="entry-badge num"
+              >{{ store.errorCount > 99 ? '99+' : store.errorCount }}</span>
             </button>
 
             <button
@@ -506,6 +522,26 @@ async function saveSummary() {
     font-size: 10px;
     line-height: 14px;
   }
+}
+
+// 审稿入口的未解决错误数角标（写法同 RightDock 的 rail-badge，颜色用危险色）
+.tool-right .ink-btn.has-badge {
+  position: relative;
+}
+
+.entry-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 8px;
+  background: var(--state-danger);
+  color: #fff;
+  font-size: 10px;
+  line-height: 15px;
+  text-align: center;
 }
 
 // ── 纸面 ────────────────────────────────────────────────

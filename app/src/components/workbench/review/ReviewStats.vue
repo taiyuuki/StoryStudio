@@ -1,0 +1,146 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import type { ReviewSeverity } from '@/api/backend'
+import { useReviewStore } from '@/stores/review'
+
+// 审稿统计条 — 计数全部来自后端 ReviewOverview.stats（未解决且未被忽略的问题，
+// 与右栏诊断面板同口径）。前四片点击即切换对应严重度筛选（与筛选行的严重度
+// 多选共用同一个 store 动作），「已忽略」只展示被单条例外吞掉的问题数，不参与筛选。
+const review = useReviewStore()
+
+const stats = computed(() => review.overview?.stats ?? null)
+
+/** 四个可点击的严重度片；顺序即展示顺序（错误在前） */
+const SEV_CHIPS: readonly { sev: ReviewSeverity; label: string; title: string }[] = [
+    { sev: 'error', label: '错误', title: '只看错误级问题（再点一次恢复全部）' },
+    { sev: 'warning', label: '警告', title: '只看警告级问题（再点一次恢复全部）' },
+    { sev: 'hint', label: '提示', title: '只看提示级问题（再点一次恢复全部）' },
+    { sev: 'info', label: '信息', title: '只看信息级问题（再点一次恢复全部）' },
+]
+
+function isActive(sev: ReviewSeverity): boolean {
+    return review.severities.includes(sev)
+}
+</script>
+
+<template>
+  <div
+    v-if="stats"
+    class="rv-stats"
+    role="group"
+    aria-label="问题统计"
+  >
+    <button
+      v-for="chip in SEV_CHIPS"
+      :key="chip.sev"
+      type="button"
+      class="rv-chip"
+      :class="[`is-${chip.sev}`, { 'is-active': isActive(chip.sev) }]"
+      :data-sev="chip.sev"
+      :aria-pressed="isActive(chip.sev)"
+      :title="chip.title"
+      @click="review.toggleSeverity(chip.sev)"
+    >
+      {{ chip.label }} <span class="num">{{ stats.counts[chip.sev] }}</span>
+    </button>
+    <span
+      class="rv-chip rv-chip--static"
+      data-sev="ignored"
+      title="被单条忽略例外吞掉的非错误问题数（详情区可展开查看与恢复）"
+    >已忽略 <span class="num">{{ stats.ignored }}</span></span>
+    <span class="rv-total">共 <span class="num">{{ stats.counts.total }}</span> 条</span>
+  </div>
+</template>
+
+<style scoped lang="scss">
+// 严重度着色统一走 ReviewView 根上的 CSS 变量（继承穿透组件边界），两级主题换色不用改这里
+.rv-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.rv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--divider);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-sec);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all 0.15s;
+  white-space: nowrap;
+
+  .num {
+    color: var(--ink-muted);
+  }
+
+  &:hover {
+    background: var(--surface-2);
+    color: var(--ink-main);
+  }
+
+  // 激活态着本严重度的色：一眼看出在看哪一级
+  &.is-active {
+    border-color: color-mix(in srgb, var(--rv-sev-current) 55%, var(--divider));
+    background: color-mix(in srgb, var(--rv-sev-current) 10%, transparent);
+    color: var(--rv-sev-current);
+
+    .num {
+      color: var(--rv-sev-current);
+    }
+  }
+
+  // 各片自己的严重度变量：激活态按片取色
+  &.is-error.is-active {
+    --rv-sev-current: var(--rv-sev-error);
+  }
+
+  &.is-warning.is-active {
+    --rv-sev-current: var(--rv-sev-warning);
+  }
+
+  &.is-hint.is-active {
+    --rv-sev-current: var(--rv-sev-hint);
+  }
+
+  &.is-info.is-active {
+    --rv-sev-current: var(--rv-sev-info);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ink-accent);
+    outline-offset: 1px;
+  }
+}
+
+// 「已忽略」不是筛选，只是计数展示：虚线框弱化
+.rv-chip--static {
+  border-style: dashed;
+  color: var(--ink-muted);
+  cursor: default;
+
+  &:hover {
+    background: transparent;
+    color: var(--ink-muted);
+  }
+}
+
+.rv-total {
+  margin-left: auto;
+  color: var(--ink-muted);
+  white-space: nowrap;
+
+  .num {
+    color: var(--ink-sec);
+  }
+}
+</style>

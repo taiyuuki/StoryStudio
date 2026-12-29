@@ -172,12 +172,26 @@ function sceneTitle(s: SceneDto): string {
         >
       </div>
       <button
-        class="ink-icon-btn"
+        class="ink-icon-btn has-badge"
         :class="{ 'is-active': ui.timelineOpen }"
         title="故事时间线：阅读顺序之外看事件先后（Ctrl/Cmd+Shift+T）"
         @click="ui.timelineOpen = !ui.timelineOpen"
       >
         <i class="fa-solid fa-timeline" />
+      </button>
+      <!-- 全书审稿工作台：盖在中央栏的检查 / 定位 / 修订视图，有错误时带数字徽标 -->
+      <button
+        class="ink-icon-btn has-badge"
+        :class="{ 'is-active': ui.reviewOpen }"
+        title="全书审稿：集中检查、定位并逐条修订全书问题"
+        data-action="review-toggle"
+        @click="ui.reviewOpen = !ui.reviewOpen"
+      >
+        <i class="fa-solid fa-clipboard-check" />
+        <span
+          v-if="store.errorCount > 0"
+          class="entry-badge num"
+        >{{ store.errorCount > 99 ? '99+' : store.errorCount }}</span>
       </button>
       <button
         class="ink-icon-btn"
@@ -445,6 +459,26 @@ function sceneTitle(s: SceneDto): string {
   .ink-icon-btn {
     flex-shrink: 0;
   }
+
+  // 带角标的按钮（审稿入口的未解决错误数；写法同 RightDock 的 rail-badge）
+  .ink-icon-btn.has-badge {
+    position: relative;
+  }
+}
+
+.entry-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 8px;
+  background: var(--state-danger);
+  color: #fff;
+  font-size: 10px;
+  line-height: 15px;
+  text-align: center;
 }
 
 .search-row {
