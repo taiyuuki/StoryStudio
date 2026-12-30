@@ -84,28 +84,30 @@ function openReview(): void {
     ui.reviewOpen = true
 }
 
-/** 有检查通过的未解决 Error 时的导出拦截提示：只在点击导出的那一刻出现，
- *  不常驻——切走格式再回来、错误数变化都收起，避免挂着过期文案 */
-const errorWarnVisible = ref(false)
+/** 有检查通过的未解决 Error 时的导出拦截：只在点击导出的那一刻记下被拦的方式
+ *  （内联提示可见 ⇔ pending 非空），不常驻——切格式 / 切项目 / 错误数变化都收起，
+ *  避免挂着过期文案。记下方式而不是只记布尔：确认时执行的是被拦下的那一种导出 */
+const pending = ref<'chapter' | 'whole' | null>(null)
 
-watch([fmt, () => store.errorCount], () => {
-    errorWarnVisible.value = false
+watch([fmt, () => store.errorCount, () => store.root], () => {
+    pending.value = null
 })
 
-/** true = 本次点击被提示拦下（不导出）；提示已显示时再次点击导出视作确认放行 */
-function gateExport(): boolean {
-    if (store.compileResult?.ok && store.errorCount > 0 && !errorWarnVisible.value) {
-        errorWarnVisible.value = true
+/** true = 本次点击被提示拦下（不导出，且记住是哪种方式）；提示已显示时再点任一
+ *  导出按钮视作确认放行——放行的是本次所点按钮的方式（由调用方各自发起） */
+function gateExport(mode: 'chapter' | 'whole'): boolean {
+    if (store.compileResult?.ok && store.errorCount > 0 && pending.value === null) {
+        pending.value = mode
 
         return true
     }
-    errorWarnVisible.value = false
+    pending.value = null
 
     return false
 }
 
 function dismissToReview(): void {
-    errorWarnVisible.value = false
+    pending.value = null
     openReview()
 }
 
@@ -129,10 +131,18 @@ function snapshotOptions() {
     }
 }
 
-async function exportWhole() {
+/** 点「导出整本」：先过错误提醒闸，被拦下则只展示提示，未拦下才真正开始导出 */
+function exportWhole(): void {
     if (busy.value) return // 进行中不重入（按钮禁用之外再兜一层，防任何途径的重复触发）
     if (!store.root) return
-    if (gateExport()) return // 有未解决 Error：先展示提醒，不导出
+    if (gateExport('whole')) return // 有未解决 Error：先展示提醒，不导出
+    void startWholeExport()
+}
+
+/** 实际的整本导出流程：不过闸（「仍要导出」也走这里，确认后不再二次确认） */
+async function startWholeExport(): Promise<void> {
+    if (busy.value) return
+    if (!store.root) return
     const s = snapshotOptions()
     busy.value = true
     try {
@@ -176,10 +186,18 @@ async function exportWhole() {
     }
 }
 
-async function exportByChapter() {
-    if (busy.value || isHtml.value) return // HTML 本轮为单文件整本导出，不支持按章（按钮已禁用，此处兜底防误触发）
+/** 点「按章导出」：与整本同一提醒闸；HTML 不支持按章（按钮已禁用，此处兜底防误触发） */
+function exportByChapter(): void {
+    if (busy.value || isHtml.value) return
     if (!store.root) return
-    if (gateExport()) return // 与整本导出同一提醒口径
+    if (gateExport('chapter')) return // 与整本导出同一提醒口径
+    void startChapterExport()
+}
+
+/** 实际的按章导出流程：不过闸（「仍要导出」也走这里，确认后不再二次确认） */
+async function startChapterExport(): Promise<void> {
+    if (busy.value) return
+    if (!store.root) return
     const s = snapshotOptions()
     busy.value = true
     try {
@@ -219,6 +237,15 @@ async function exportByChapter() {
     finally {
         busy.value = false
     }
+}
+
+/** 「仍要导出」：执行被拦下时记录的方式（直接走不过闸的导出流程）；发起前同步
+ *  清空 pending——提示立即消失，确认后也不会出现第二次确认 */
+function confirmExport(): void {
+    const mode = pending.value
+    pending.value = null
+    if (mode === 'whole') void startWholeExport()
+    else if (mode === 'chapter') void startChapterExport()
 }
 
 async function revealLast() {
@@ -323,7 +350,7 @@ async function revealLast() {
 
     <div class="ep-actions">
       <div
-        v-if="errorWarnVisible"
+        v-if="pending"
         class="ep-error-warn"
         data-action="error-warn"
       >
@@ -336,7 +363,7 @@ async function revealLast() {
             class="ink-btn ink-btn--sm"
             data-action="export-anyway"
             :disabled="busy"
-            @click="exportWhole"
+            @click="confirmExport"
           >
             仍要导出
           </button>
