@@ -11,6 +11,11 @@
 // - 编译指纹（发起时的 compileResult 引用）：防「回执早于修改」——在途回执
 //   落地时编译结果已换成新的一代，这份数据是旧编译的产物，不得清掉过期标记。
 //
+// 游标保持（已解决条目消失后接着审下一条）的位置记录与守卫同拍：回执通过守卫、
+// 替换总览之前才记下当前条与锚点在当时可见清单里的下标——发起时就记，回执延迟
+// 期间的选中 / 筛选 / 排序 / 滚动会被旧位置覆盖（等待期间选中的新条被解决后
+// 跳回旧条、详情空白）。
+//
 // 触发面（与诊断面板 / 时间线共用同一份 workspace.compileResult，同一拍一起失效）：
 // - 打开工作台：由关变开且（没有数据或已过期）→ 立即拉；关着从不后台拉；
 // - compileResult 一变（正文保存重检、换书后首编）：旧总览立即标过期（sync），
@@ -163,23 +168,30 @@ export const useReviewStore = defineStore('review', () => {
             reloadTimer = null
         }
 
-        // 游标恢复按「可见清单」（已应用筛选与排序）的下标走：发起时同步记下
-        // 当时可见清单里的位置，回执落地后在「新数据的可见清单」里恢复——按
-        // 全量清单下标恢复会在筛选后错位（全量下标可能对应被筛掉的条目）
-        const currentIndexBefore = visible.value.findIndex(issue => issue.key === currentKey.value)
-        const anchorIndexBefore = visible.value.findIndex(issue => issue.key === scrollAnchorKey.value)
         loading.value = true
         try {
             const data = await api.reviewOverview(project)
             if (!current()) return
+
+            // 游标恢复按「可见清单」（已应用筛选与排序）的下标走：在守卫放行后、
+            // 替换总览前记录——此刻 visible 还是旧总览 + 最新的筛选与排序，
+            // currentKey / scrollAnchorKey 是用户等待期间的最新值，按这一拍记下
+            // 两者的下标，替换总览后在「新数据的可见清单」里恢复。发起时就记下
+            // 会用回执延迟期间的旧位置恢复（等待期间改选的条目被解决后跳回旧条、
+            // 等待期间才选中的落到 -1 详情空白）；按全量清单下标恢复则在筛选后
+            // 错位（全量下标可能对应被筛掉的条目）
+            const currentIndexBefore = visible.value.findIndex(issue => issue.key === currentKey.value)
+            const anchorIndexBefore = visible.value.findIndex(issue => issue.key === scrollAnchorKey.value)
+
             overview.value = data
             error.value = ''
             stale.value = !freshCompile()
 
             // 已解决的问题消失后保持连续审稿位置（按可见清单恢复）：key 仍在
-            // 可见清单就原样保留；不在且发起时可见（下标 ≥ 0）就落到新可见清单
-            // 的同一位置（变短落末条、清空置 null）；发起时就不可见（被筛掉 /
-            // 不是可见行）且新可见清单里也没有，保持原值不乱跳
+            // 可见清单就原样保留（用户等待期间的最新意图优先）；不在且记录时
+            // 可见（下标 ≥ 0）就落到新可见清单的同一位置（变短落末条、清空置
+            // null）；记录时就不可见（被筛掉 / 不是可见行）且新可见清单里也没
+            // 有，保持原值不乱跳
             const settled = (key: string | null, indexBefore: number): string | null => {
                 if (!key) return key
                 const list = visible.value
