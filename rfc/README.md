@@ -18,7 +18,7 @@ Story Studio 的设计文档集。RFC-0001 ~ RFC-0018 写于 2026-07-10 ~ 07-12�
 | [0002](RFC-0002.md) | Story IR | ✅ Implemented | crates/ir，双图 + 三重 ID |
 | [0003](RFC-0003.md) | Project Format | ✅ Implemented | crates/project-format，被引用最多 |
 | [0004](RFC-0004.md) | Compiler | ✅ Implemented | Rule / RuleRegistry / DryRun |
-| [0005](RFC-0005.md) | Diagnostics | ⚠️ Partially | §6.2 规则禁用与项目级单条忽略已落地（桌面面板 + compiler.toml）；§7 修复建议以按规则的静态建议落地、§9 新增审稿工作台与导出前检查两个消费方（见文内落地注记）；§6.1 内联抑制与 QuickFix 自动修复未做 |
+| [0005](RFC-0005.md) | Diagnostics | ⚠️ Partially | §6.2 规则禁用与项目级单条忽略已落地（桌面面板 + compiler.toml）；§7 修复建议以按规则的静态建议落地、§9 新增审稿工作台与导出前检查两个消费方（见文内落地注记；2026-12-30 审稿返修：问题稳定键含证据摘要）；§6.1 内联抑制与 QuickFix 自动修复未做 |
 | [0006](RFC-0006.md) | Parser | ✅ Implemented | 解析管线 + 确定性实体链接 |
 | [0007](RFC-0007.md) | Scene Model | ✅ Implemented | POV / Mood / 故事时间 |
 | [0008](RFC-0008.md) | Character Model | ✅ Implemented | 自定义属性随插件系统未做 |
