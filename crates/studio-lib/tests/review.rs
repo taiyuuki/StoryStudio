@@ -1219,3 +1219,63 @@ fn apply_ignores_matches_evidence_exactly() {
     assert_eq!(swallowed, 0, "evidence 不吻合的条目不得吞任何诊断");
     assert_eq!(diagnostics.0.len(), 2);
 }
+
+/// 「完全重复」= 六段前缀 + 证据摘要全同（集成补充用例）：同一条消息挂在
+/// 不同定位上（如同一条规则对不同场景报出同样的文字）不是重复 —— 两条都不带
+/// 重复序号且 key 互异；重复序号只给前缀与摘要全同的诊断
+#[test]
+fn same_message_on_different_targets_is_not_duplicate() {
+    let index = base_index();
+    let diagnostics = vec![
+        compiler_msg_diag(
+            "thread_checks",
+            Severity::Hint,
+            "unused_thread",
+            Some("sc_a1"),
+            MSG_LETTER,
+        ),
+        compiler_msg_diag(
+            "thread_checks",
+            Severity::Hint,
+            "unused_thread",
+            Some("sc_b1"),
+            MSG_LETTER,
+        ),
+        compiler_msg_diag(
+            "thread_checks",
+            Severity::Hint,
+            "unused_thread",
+            None,
+            MSG_LETTER,
+        ),
+    ];
+    let scenes = vec![ids_of(&["sc_a1"]), ids_of(&["sc_b1"]), vec![]];
+    let o = build_review_overview(&compile_result_of(diagnostics, scenes, 0), &index);
+
+    let keys: Vec<&str> = o.issues.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(keys.len(), 3);
+    for k in &keys {
+        assert!(
+            !k.contains('#'),
+            "不同定位的相同消息不是重复，不得编号：{k}"
+        );
+    }
+    let digest = issue_key(
+        "compiler:thread_checks",
+        "unused_thread",
+        None,
+        None,
+        Some("sc_a1"),
+        None,
+        MSG_LETTER,
+        0,
+    );
+    assert!(
+        keys.contains(&digest.as_str()),
+        "带定位那条的 key 可由 issue_key 重算：{keys:?}"
+    );
+    let mut distinct: Vec<&str> = keys.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 3, "三条 key 互异：{keys:?}");
+}
