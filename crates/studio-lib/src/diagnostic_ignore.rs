@@ -36,8 +36,9 @@ pub fn has_target(entry: &IgnoredDiagnostic) -> bool {
         || entry.assertion.is_some()
 }
 
-/// 内容派生的条目 ID（两个不同种子的 FNV-1a 128 位；不是数组下标）
-fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+/// FNV-1a 64 位。两处共用：`entry_id` 的条目 ID 与 `review::issue_key` 的
+/// 证据摘要都用「两个不同种子的结果拼接」得到 128 位
+pub(crate) fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
     let mut h = seed;
     for b in bytes {
         h ^= *b as u64;
