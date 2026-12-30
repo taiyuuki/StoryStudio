@@ -4,7 +4,8 @@
 // 钉住的契约：首批 60 条 + 「显示更多」每次 +60、清单一变重置分页；点击行 →
 // select(key)、当前条高亮；↑ / ↓ 调 prev / next（端点不动）；空态两种文案
 // （有筛选给清除按钮）；滚动把首个可见条写回 setScrollAnchor（无布局环境退化为
-// 首行）且节流。宿主节点写法同既有先例（独立实现）。
+// 首行）且节流；可视区尺寸变化（布局切换）只补「变化前完整可见、变化后越出」
+// 的当前条一次最小滚动。宿主节点写法同既有先例（独立实现）。
 import { createRenderer, nextTick } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
@@ -40,6 +41,9 @@ class HostNode extends EventTarget {
 
     /** 定位间谍：用例按需给行挂 vi.fn()，revealKey 走真实分支调用它 */
     scrollIntoView?: () => void
+
+    /** 布局矩形（用例按需赋值）：undefined = 无布局环境，与真实宿主一致 */
+    getBoundingClientRect?: () => { top: number; bottom: number }
 
     constructor(public tag: string, public _text = '') {
         super()
@@ -485,4 +489,171 @@ it('长列表连续导航：从第 55 条连续 next() 20 次，每一步当前�
         expect(String(rowOf(key).props.class).split(/\s+/)).toContain('is-current')
     }
     expect(review.currentKey).toBe('k_bulk_74')
+})
+
+// ── 可视区尺寸变化补滚：布局动态变化（窄窗口双栏 ↔ 上下两段）会把已完整可见
+//    的当前条挤出视野。RO 桩捕获回调与 observe 的目标，用例给容器与各行挂可控
+//    矩形、手动 fire 一次尺寸变化来驱动；断言只看宿主节点层面的调用语义 ──
+
+/** ResizeObserver 桩：记录 observe / unobserve / disconnect，用例用 fire 手动投放回调 */
+class StubResizeObserver {
+    static all: StubResizeObserver[] = []
+
+    disconnected = false
+    observed: unknown[] = []
+
+    constructor(private callback: (entries: { target: unknown; contentRect: { width: number; height: number } }[]) => void) {
+        StubResizeObserver.all.push(this)
+    }
+
+    observe(target: unknown): void {
+
+        // 与真实 ResizeObserver 同语义：重复 observe 同一目标是空操作
+        if (this.observed.includes(target)) return
+        this.observed.push(target)
+    }
+
+    unobserve(target: unknown): void {
+        this.observed = this.observed.filter(t => t !== target)
+    }
+
+    disconnect(): void {
+        this.disconnected = true
+    }
+
+    /** 手动投放一次回调：每个观察目标各带一份该尺寸的 contentRect */
+    fire(width: number, height: number): void {
+        this.callback(this.observed.map(target => ({ target, contentRect: { width, height } })))
+    }
+}
+
+/** 给全局挂 RO 桩，测试结束后恢复原状（原来没有就删掉，不给后续用例留泄漏） */
+function stubResizeObserver(): void {
+    const saved = (globalThis as Record<string, unknown>).ResizeObserver
+    StubResizeObserver.all = []
+    vi.stubGlobal('ResizeObserver', StubResizeObserver)
+    onTestFinished(() => {
+        if (saved === undefined) delete (globalThis as Record<string, unknown>).ResizeObserver
+        else (globalThis as Record<string, unknown>).ResizeObserver = saved
+    })
+}
+
+const lastRO = (): StubResizeObserver => StubResizeObserver.all.at(-1)!
+
+/** 最小可控布局：容器高 / 滚动位置可变，第 i 行的矩形由它推出（行高 40、行距 45） */
+function attachGeometry(listEl: HostNode, rows: HostNode[], layout: { containerH: number; scrollTop: number }): void {
+    listEl.getBoundingClientRect = () => ({ top: 0, bottom: layout.containerH, height: layout.containerH })
+    rows.forEach((row, i) => {
+        row.getBoundingClientRect = () => {
+            const top = i * 45 - layout.scrollTop
+
+            return { top, bottom: top + 40, height: 40 }
+        }
+    })
+}
+
+/** 尺寸变化用例的公共前置：RO 桩 + 140 条清单 + 选中第 121 条 + 可控几何与定位间谍 */
+async function mountForResize() {
+    stubResizeObserver()
+    const mounted = await mountList(overviewWithIssues(140))
+    const { review, listEl, rows, rowOf } = mounted
+
+    // 同压力测试场景：选中第 121 条，定位把渲染范围扩到它所在页
+    review.select('k_bulk_120')
+    await settle()
+
+    // 真实浏览器里定位到当前条会伴随滚动事件：用它把「此刻完整可见」测出来。
+    // 行底贴着容器底边（行顶 560、底 600，容器高 600）——同真实 bug 场景：
+    // 当前条完整可见但贴着底缘，收缩后首当其冲被挤出
+    const layout = { containerH: 600, scrollTop: 120 * 45 + 40 - 600 }
+    attachGeometry(listEl, rows(), layout)
+    handler(listEl, 'onScroll')()
+    const currentRow = rowOf('k_bulk_120')
+    currentRow.scrollIntoView = vi.fn()
+
+    const ro = lastRO()
+    expect(ro, '应已创建 ResizeObserver 并观察清单容器（补滚入口存在的前提）').toBeDefined()
+    expect(ro.observed, '观察的应是清单滚动容器 ul.rv-list-rows').toContain(listEl)
+
+    // 首拍只是基线：observe 本身就会回调一次，不算「尺寸变化」
+    ro.fire(760, 600)
+    expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
+
+    return { ...mounted, layout, currentRow, ro }
+}
+
+it('收缩后当前条越出底边：对当前条补一次 nearest 滚动；同尺寸重复回调不再滚', async() => {
+    const { currentRow, layout, ro } = await mountForResize()
+
+    // 中央工作区 760 → 650：审稿视图从双栏切上下两段，清单可视区 600 → 500，
+    // 当前条（顶 560、底 600）被挤出 500 的底边 → 补一次最小滚动
+    layout.containerH = 500
+    ro.fire(650, 500)
+    expect(currentRow.scrollIntoView).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(currentRow.scrollIntoView!).mock.calls[0]).toEqual([{ block: 'nearest' }])
+
+    // 补滚只改 scrollTop 不改容器尺寸：同尺寸的重复回调（防循环）不再滚
+    ro.fire(650, 500)
+    expect(currentRow.scrollIntoView).toHaveBeenCalledTimes(1)
+})
+
+it('尺寸变化后当前条仍完整可见（清单变高）：不滚动', async() => {
+    const { currentRow, ro } = await mountForResize()
+
+    ro.fire(760, 700) // 变高：当前条离底边更远，仍在视野内
+    expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
+})
+
+it('尺寸变化前当前条已被用户滚出视野：不滚动（不打扰主动滚动）', async() => {
+    const { listEl, currentRow, layout, ro } = await mountForResize()
+
+    // 用户把当前条完全滚出容器顶缘（滚去更下面）：滚动事件把可见性测成 false
+    layout.scrollTop = 120 * 45 + 41
+    handler(listEl, 'onScroll')()
+    expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
+
+    layout.containerH = 500
+    ro.fire(650, 500)
+    expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
+})
+
+it('高度 0 往返（关 / 重开工作台）不在本入口处理；同尺寸重复回调直接返回', async() => {
+    const { currentRow, ro } = await mountForResize()
+
+    // 关闭：v-show 使清单高度归 0 —— 重开已有锚点优先恢复入口，这里不抢
+    ro.fire(760, 0)
+    expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
+
+    // 从 0 恢复有高度（重开）：同样跳过
+    ro.fire(760, 600)
+    expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
+
+    // 同尺寸的重复回调（宽高都没变）：直接返回
+    ro.fire(760, 600)
+    expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
+})
+
+it('卸载时 disconnect 清掉观察，不泄漏', async() => {
+    stubResizeObserver()
+
+    // 这条清理回调先于 mountList 注册：LIFO 下它在 app.unmount 之后执行，
+    // 正好能断言卸载后的观察器状态
+    onTestFinished(() => {
+        expect(StubResizeObserver.all.length, '应已创建 ResizeObserver').toBeGreaterThan(0)
+        expect(lastRO().disconnected, '卸载时应 disconnect 观察器').toBe(true)
+    })
+
+    await mountList(REVIEW_OVERVIEW)
+    expect(StubResizeObserver.all.length, '挂载后应已创建 ResizeObserver').toBeGreaterThan(0)
+    expect(lastRO().observed.length, '挂载后应已观察清单容器').toBeGreaterThan(0)
+})
+
+it('没有 ResizeObserver 的环境：挂载与定位流程安静跳过，不抛错', async() => {
+
+    // 本文件所在的 node 宿主本就没有 ResizeObserver；防上游用例泄漏桩，先确保没有
+    delete (globalThis as Record<string, unknown>).ResizeObserver
+    const { review, rowOf } = await mountList(REVIEW_OVERVIEW)
+    review.select('k_hint_2')
+    await settle()
+    expect(rowOf('k_hint_2')).toBeDefined()
 })
