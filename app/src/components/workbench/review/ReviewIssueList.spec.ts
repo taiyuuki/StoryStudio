@@ -633,6 +633,63 @@ it('高度 0 往返（关 / 重开工作台）不在本入口处理；同尺寸�
     expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
 })
 
+it('高度 0 往返在几何同步下也不滚：关闭不滚；重开瞬间（锚点恢复未跑）仍不滚', async() => {
+    const { currentRow, layout, ro } = await mountForResize()
+
+    // 关闭（v-show）：几何与回调尺寸同步——容器矩形高度真的归 0，守卫才
+    // 会被观察到（几何不动的话测出来恒是「可见」，守卫在不在都一样）
+    layout.containerH = 0
+    ro.fire(760, 0)
+    expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
+
+    // 重开瞬间：容器恢复有高度，但锚点优先恢复还没跑——scrollTop 已回 0，
+    // 当前条此刻不在视野内。补滚是重开入口的事，这里仍不滚
+    layout.containerH = 600
+    layout.scrollTop = 0
+    ro.fire(760, 600)
+    expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
+})
+
+it('清单容器节点更换（空态 ↔ 列表）：重新观察新节点，尺寸变化补滚仍工作', async() => {
+    stubResizeObserver()
+    const { review, root, listEl, rows, rowOf } = await mountList(REVIEW_OVERVIEW)
+    const ro = lastRO()
+
+    // 筛选到空态：ul 被 v-if 卸掉，旧节点应解除观察
+    review.setKeyword('绝不出现的关键词xyz')
+    await settle()
+    expect(descendants(root).some(n => n.props.role === 'listbox')).toBe(false)
+    expect(ro.observed).not.toContain(listEl)
+
+    // 清除筛选：ul 重新创建，必须重新观察新节点——漏了的话此后尺寸变化
+    // 处理静默失效
+    review.resetFilters()
+    await settle()
+    const freshList = descendants(root).find(n => n.props.role === 'listbox')!
+    expect(freshList, '重新创建的应是新容器节点').not.toBe(listEl)
+    expect(ro.observed, '新容器节点应重新被观察').toContain(freshList)
+    expect(ro.observed).not.toContain(listEl)
+
+    // 新节点上的补滚仍工作：选中当前条、挂几何滚到贴底缘，收缩把它挤出。
+    // 8 条清单内容高 8×45=360，容器 200 裟得下「贴底缘 → 收缩被挤出」
+    review.select('k_hint_2')
+    await settle()
+    const idx = review.visible.findIndex(i => i.key === 'k_hint_2')
+    const layout = { containerH: 200, scrollTop: idx * 45 + 40 - 200 }
+    attachGeometry(freshList, rows(), layout)
+    handler(freshList, 'onScroll')() // 用滚动事件把「此刻完整可见」测出来
+    const currentRow = rowOf('k_hint_2')
+    currentRow.scrollIntoView = vi.fn()
+
+    ro.fire(760, 200) // 首拍只是基线
+    expect(currentRow.scrollIntoView).not.toHaveBeenCalled()
+
+    layout.containerH = 120
+    ro.fire(650, 120)
+    expect(currentRow.scrollIntoView).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(currentRow.scrollIntoView!).mock.calls[0]).toEqual([{ block: 'nearest' }])
+})
+
 it('卸载时 disconnect 清掉观察，不泄漏', async() => {
     stubResizeObserver()
 
