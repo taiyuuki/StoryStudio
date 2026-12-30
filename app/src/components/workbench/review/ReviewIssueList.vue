@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ReviewIssueDto, ReviewSeverity } from '@/api/backend'
 import { useReviewStore } from '@/stores/review'
 import { useUiStore } from '@/stores/ui'
@@ -9,8 +9,11 @@ import { useUiStore } from '@/stores/ui'
 // 重置分页并把滚动放回锚点。所有定位入口（重拉恢复 / 回到工作台 / 游标移动）
 // 都先把渲染范围扩到目标所在页再滚动，游标走出已渲染区间不再跳回顶部；锚点
 // 优先的两个入口（重拉恢复 / 回到工作台）恢复浏览位置后，再把当前条最小滚动
-// 补进视野（nearest 对齐锚点行时它可能被挤出可视区底边）。滚动时把首个可见条
-// 的 key 写回 store（回到工作台时恢复浏览位置）；↑ / ↓ 在条目间移动游标。
+// 补进视野（nearest 对齐锚点行时它可能被挤出可视区底边）。可视区尺寸变化不属
+// 于这些入口（窄窗口下双栏 ↔ 上下两段的布局切换会把已完整可见的当前条挤出
+// 视野）：用 ResizeObserver 盯清单容器，只在「变化前当前条完整可见、变化后
+// 越出视野」时补一次最小滚动。滚动时把首个可见条的 key 写回 store（回到工作
+// 台时恢复浏览位置）；↑ / ↓ 在条目间移动游标。
 const review = useReviewStore()
 const ui = useUiStore()
 
@@ -51,6 +54,9 @@ async function revealKey(key: string | null): Promise<void> {
     // （行没有 scrollIntoView 时安静跳过——真实 DOM 的元素都有这个方法）
     if (!row) el.scrollTop = 0
     else if (typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' })
+
+    // 滚完刷新「当前条此刻是否完整可见」：可视区尺寸变化补滚以它为判断前提
+    measureCurrentVisible()
 }
 
 // ── 锚点优先恢复：先按锚点恢复浏览位置，再保证当前条在视野内 ──
@@ -85,6 +91,10 @@ watch(() => review.currentKey, key => {
 let lastAnchorAt = 0
 
 function onScroll(): void {
+
+    // 滚动改变当前条与视野的关系：先刷新可见性（节流只约束锚点写入，可见性要
+    // 跟上每一次滚动，否则尺寸变化补滚会拿旧状态误判「用户已滚走」）
+    measureCurrentVisible()
     const now = Date.now()
     if (now - lastAnchorAt < 150) return
     lastAnchorAt = now
@@ -103,6 +113,106 @@ function onScroll(): void {
     const first = rows.find(r => r.getBoundingClientRect().bottom > boxTop) ?? rows[0]!
     review.setScrollAnchor(first.dataset.key ?? null)
 }
+
+// ── 可视区尺寸变化补滚：布局动态变化（窄窗口下三栏 → 上下两段等）会把已完整
+//    可见的当前条挤出视野，而定位入口只覆盖清单一变 / 重开 / 游标变化。只在
+//    「变化前当前条完整可见、变化后越出视野」时补一次最小滚动；变化前已被用户
+//    滚走的不打扰。防循环：补滚只改 scrollTop 不改容器尺寸，尺寸没实际变化的
+//    回调直接返回；高度归 0（关工作台）与从 0 恢复（重开）的往返不在本入口
+//    处理——重开已有「锚点优先恢复」入口，别和它抢 ──
+let resizeObserver: ResizeObserver | null = null
+
+/** 上一次回调记下的容器尺寸（首拍只记基线；null = 还没量过） */
+let lastBoxW: number | null = null
+let lastBoxH: number | null = null
+
+/** 当前条此刻是否完整可见（含 1px 容差）；量不了（无布局环境 / 行不在）视为 false */
+let currentVisible = false
+
+function measureCurrentVisible(): void {
+    currentVisible = false
+    const el = listEl.value
+    const key = review.currentKey
+    if (!el || !key) return
+    if (typeof el.getBoundingClientRect !== 'function') return
+    const row = [...el.querySelectorAll<HTMLElement>('[data-key]')].find(n => n.dataset.key === key)
+    if (!row || typeof row.getBoundingClientRect !== 'function') return
+    const box = el.getBoundingClientRect()
+    const r = row.getBoundingClientRect()
+
+    // 隐藏态（v-show 关闭）矩形全 0：视作不可见，不给后续补滚留错误前提
+    currentVisible = box.height > 0
+        && r.top >= box.top - 1
+        && r.bottom <= box.bottom + 1
+}
+
+function onListResized(entries: ResizeObserverEntry[]): void {
+    const el = listEl.value
+    for (const entry of entries) {
+        if (!el || entry.target !== el) continue
+        const width = entry.contentRect.width
+        const height = entry.contentRect.height
+
+        // 首拍只记基线：observe 本身就会回调一次，那不是「尺寸变化」
+        if (lastBoxW === null || lastBoxH === null) {
+            lastBoxW = width
+            lastBoxH = height
+
+            continue
+        }
+
+        // 补滚只改 scrollTop 不改布局，补滚引发的同类回调宽高不变：直接返回
+        if (lastBoxW === width && lastBoxH === height) continue
+
+        const prevH = lastBoxH
+        lastBoxW = width
+        lastBoxH = height
+
+        // 高度归 0（关）与从 0 恢复（重开）之间的切换不在本入口处理；只处理
+        // 「有高度 → 另一个有高度」
+        if (prevH === 0 || height === 0) continue
+
+        // 变化前当前条已不在视野（用户滚去了别处）：什么都不做；顺手把状态
+        // 刷新到变化后
+        if (!currentVisible) {
+            measureCurrentVisible()
+
+            continue
+        }
+
+        // 变化后仍完整可见就不用补；被挤出才补一次最小滚动（行没有
+        // scrollIntoView 时安静跳过，同 revealKey 的防御）
+        measureCurrentVisible()
+        if (currentVisible) continue
+        const key = review.currentKey
+        const row = key
+            ? [...el.querySelectorAll<HTMLElement>('[data-key]')].find(n => n.dataset.key === key)
+            : null
+        if (row && typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' })
+        measureCurrentVisible()
+    }
+}
+
+onMounted(() => {
+
+    // 环境没有 ResizeObserver（如 Node 测试宿主）时安静跳过，不抛错
+    if (typeof ResizeObserver === 'undefined') return
+    resizeObserver = new ResizeObserver(onListResized)
+    if (listEl.value) resizeObserver.observe(listEl.value)
+})
+
+// 空态与列表之间切换会换掉容器节点：观察跟着 ref 走（重复 observe 同一目标
+// 在 RO 规范里是空操作，挂载时 onMounted 已观察过也无妨）
+watch(listEl, (el, prev) => {
+    if (!resizeObserver) return
+    if (prev) resizeObserver.unobserve(prev)
+    if (el) resizeObserver.observe(el)
+})
+
+onBeforeUnmount(() => {
+    resizeObserver?.disconnect()
+    resizeObserver = null
+})
 
 // ── 键盘：↑ / ↓ 移动游标（到端点不动，也不抢容器的原生滚动） ──
 function onKeydown(e: KeyboardEvent): void {
