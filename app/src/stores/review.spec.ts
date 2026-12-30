@@ -646,6 +646,106 @@ describe('游标保持', () => {
     })
 })
 
+// ── 游标保持（筛选与排序下按可见下标恢复） ────────────────
+
+describe('筛选与排序下的游标保持', () => {
+    it('筛选警告后重拉：游标与滚动锚点按可见清单同下标恢复（邻条），不落回全量下标', async() => {
+        const { r } = await boot()
+        const p1 = r.load()
+        settle(0, ov([
+            issue('e1', 'error'),
+            issue('w1', 'warning'),
+            issue('w2', 'warning'),
+            issue('w3', 'warning'),
+            issue('h1', 'hint'),
+        ]))
+        await p1
+        r.toggleSeverity('warning')
+        expect(r.visible.map(i => i.key)).toEqual(['w1', 'w2', 'w3'])
+        r.select('w2') // 可见第 2 条（全量清单里是第 3 条）
+        r.setScrollAnchor('w2')
+
+        // 修复 w2 重拉，新数据里多出一条 error：w2 的全量下标（2）指向 w1，
+        // 可见下标（1）才指向邻条 w3——恢复必须按可见下标走
+        const p2 = r.load()
+        settle(1, ov([
+            issue('e1', 'error'),
+            issue('e_new', 'error'),
+            issue('w1', 'warning'),
+            issue('w3', 'warning'),
+            issue('h1', 'hint'),
+        ]))
+        await p2
+        expect(r.currentKey).toBe('w3')
+        expect(r.currentIndex).toBeGreaterThanOrEqual(0)
+        expect(r.scrollAnchorKey).toBe('w3')
+    })
+
+    it('sort = \'severity\' 下按排序后的可见下标恢复', async() => {
+        const { r } = await boot()
+
+        // 阅读序 [h1, w2, e1]，severity 排序 [e1, w2, h1]：w2 的排序可见下标是 1、阅读下标是 0
+        const p1 = r.load()
+        settle(0, ov([issue('h1', 'hint'), issue('w2', 'warning'), issue('e1', 'error')]))
+        await p1
+        r.setSort('severity')
+        expect(r.visible.map(i => i.key)).toEqual(['e1', 'w2', 'h1'])
+        r.select('w2')
+        r.setScrollAnchor('w2')
+
+        // 修复 w2 重拉：排序后的新可见清单 [e1, h1]，同下标 1 → h1；
+        // 按阅读序恢复会错落到 e1
+        const p2 = r.load()
+        settle(1, ov([issue('h1', 'hint'), issue('e1', 'error')]))
+        await p2
+        expect(r.currentKey).toBe('h1')
+        expect(r.scrollAnchorKey).toBe('h1')
+        expect(r.currentIndex).toBe(1)
+    })
+
+    it('当前条本来就被筛掉（可见下标 < 0）：重拉不乱跳，保持原值', async() => {
+        const { r } = await boot()
+        const p1 = r.load()
+        settle(0, ov([issue('e2', 'error'), issue('w1', 'warning')]))
+        await p1
+        r.toggleSeverity('warning')
+        r.select('e2') // error 不在警告可见清单里：可见下标 -1
+        expect(r.currentIndex).toBe(-1)
+
+        // e2 已修复、新清单里也没有：发起时就不可见 → 保持原值
+        const p2 = r.load()
+        settle(1, ov([issue('w1', 'warning'), issue('w2', 'warning')]))
+        await p2
+        expect(r.currentKey).toBe('e2')
+        expect(r.currentIndex).toBe(-1)
+    })
+
+    it('末条被修复落到新末条；可见清单变空置 null', async() => {
+        const { r } = await boot()
+        const p1 = r.load()
+        settle(0, ov([issue('w1', 'warning'), issue('w2', 'warning'), issue('w3', 'warning')]))
+        await p1
+        r.toggleSeverity('warning')
+        r.select('w3') // 可见末条
+        r.setScrollAnchor('w3')
+
+        // w3 修复：同下标 2 超出新可见清单 [w1, w2] → 落到新末条
+        const p2 = r.load()
+        settle(1, ov([issue('w1', 'warning'), issue('w2', 'warning')]))
+        await p2
+        expect(r.currentKey).toBe('w2')
+        expect(r.scrollAnchorKey).toBe('w2')
+
+        // 剩余警告全部修完（只剩 error）：可见清单变空 → 置 null
+        const p3 = r.load()
+        settle(2, ov([issue('e1', 'error')]))
+        await p3
+        expect(r.visible).toHaveLength(0)
+        expect(r.currentKey).toBeNull()
+        expect(r.scrollAnchorKey).toBeNull()
+    })
+})
+
 // ── 游标动作 ────────────────────────────────────────────
 
 describe('游标动作', () => {
