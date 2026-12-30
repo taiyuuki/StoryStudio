@@ -735,3 +735,222 @@ it('错误清零后提示不再出现（重查修复后直接导出）', async()
     await settle()
     expect(invokeCount('export_markdown')).toBe(1)
 })
+
+// ══ 按章导出的确认口径：确认执行的是「被拦下时记录的方式」════════════
+
+it('有未解决错误：点「按章导出」被拦，「仍要导出」执行按章流程（不再误走整本）', async() => {
+    const { root } = await mountPanelWithResult(compileResult({ ok: true, errors: 2, warnings: 0 }))
+
+    clickChapter(root)
+    await settle()
+
+    // 第一次点击：只展示内联提示，不发任何导出命令
+    expect(errorWarn(root), '动作区应出现错误提醒').toBeDefined()
+    expect(invokeCount('export_chapters')).toBe(0)
+    expect(invokeCount('export_markdown')).toBe(0)
+
+    // 「仍要导出」：执行被拦下时记录的方式——按章，而不是写死的整本
+    handler(exportAnyway(root)!, 'onClick')()
+    await settle()
+
+    expect(invokeCount('export_chapters')).toBe(1)
+    expect(bridge.open).toHaveBeenCalledWith(expect.objectContaining({ directory: true }))
+    expect(bridge.invoke.mock.calls.filter(([c]) => c === 'write_text_file')).toEqual([
+        ['write_text_file', { path: '/out/dir/ch-1.md', content: '一' }],
+        ['write_text_file', { path: '/out/dir/ch-2.md', content: '二' }],
+    ])
+    expect(bridge.msg.success).toHaveBeenCalledWith('已导出 2 个章节文件')
+    expect(errorWarn(root), '确认后提示收起').toBeUndefined()
+
+    // 整本路径完全没走：不发 export_markdown，也不弹保存对话框
+    expect(invokeCount('export_markdown')).toBe(0)
+    expect(bridge.save).not.toHaveBeenCalled()
+})
+
+it('TXT 按章被拦：「仍要导出」走 export_chapters_txt 并携带 paragraphIndent', async() => {
+    const { root } = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+    clickFormat(root, 'txt')
+    await settle()
+    await toggleOption(root, 'paragraphIndent') // 关掉缩进，验证参数透传
+
+    clickChapter(root)
+    await settle()
+    expect(errorWarn(root)).toBeDefined()
+
+    handler(exportAnyway(root)!, 'onClick')()
+    await settle()
+
+    expect(firstInvoke('export_chapters_txt')).toEqual({
+        root:             '/book',
+        includeAppendix:  false,
+        sceneTitles:      false,
+        chapterNumbering: false,
+        paragraphIndent:  false,
+    })
+    expect(bridge.open).toHaveBeenCalledWith(expect.objectContaining({ directory: true }))
+    expect(bridge.msg.success).toHaveBeenCalledWith('已导出 1 个章节文件')
+    expect(errorWarn(root), '确认后提示收起').toBeUndefined()
+    expect(invokeCount('export_txt')).toBe(0) // 不误走整本
+    expect(bridge.save).not.toHaveBeenCalled()
+})
+
+it('HTML 整本被拦：「仍要导出」仍走 export_html + save（整本路径不回退）', async() => {
+    const { root } = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+    clickFormat(root, 'html')
+    await settle()
+    expect(chapterButton(root)!.props.disabled, 'HTML 下按章仍禁用').toBe(true)
+
+    clickWhole(root)
+    await settle()
+    expect(errorWarn(root)).toBeDefined()
+
+    bridge.save.mockResolvedValue('/out/小说.html')
+    handler(exportAnyway(root)!, 'onClick')()
+    await settle()
+
+    expect(invokeCount('export_html')).toBe(1)
+    expect(bridge.save).toHaveBeenCalledWith(expect.objectContaining({ title: '导出整本 HTML' }))
+    expect(bridge.msg.success).toHaveBeenCalledWith('整本导出完成')
+    expect(invokeCount('export_chapters')).toBe(0)
+    expect(errorWarn(root), '确认后提示收起').toBeUndefined()
+})
+
+it('提示显示时再点「按章导出」：视作确认，执行按章并收起提示', async() => {
+    const { root } = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+
+    clickChapter(root)
+    await settle()
+    expect(errorWarn(root)).toBeDefined()
+
+    clickChapter(root) // 提示挂着时再点同一按钮 = 确认
+    await settle()
+
+    expect(invokeCount('export_chapters')).toBe(1)
+    expect(bridge.msg.success).toHaveBeenCalledWith('已导出 2 个章节文件')
+    expect(errorWarn(root), '确认后提示收起').toBeUndefined()
+    expect(invokeCount('export_markdown')).toBe(0)
+    expect(bridge.save).not.toHaveBeenCalled()
+})
+
+it('提示显示时点另一导出按钮：执行所点按钮的方式并收起提示', async() => {
+
+    // 按章先被拦 → 改点「导出整本」：执行整本
+    const a = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+    clickChapter(a.root)
+    await settle()
+    expect(errorWarn(a.root)).toBeDefined()
+    bridge.save.mockResolvedValue('/out/book.md')
+    clickWhole(a.root)
+    await settle()
+    expect(invokeCount('export_markdown')).toBe(1)
+    expect(invokeCount('export_chapters')).toBe(0)
+    expect(errorWarn(a.root), '改点整本后提示收起').toBeUndefined()
+
+    // 整本先被拦 → 改点「按章导出」：执行按章
+    const b = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+    clickWhole(b.root)
+    await settle()
+    expect(errorWarn(b.root)).toBeDefined()
+    clickChapter(b.root)
+    await settle()
+    expect(invokeCount('export_chapters')).toBe(1)
+    expect(errorWarn(b.root), '改点按章后提示收起').toBeUndefined()
+})
+
+it('切换项目：收起提示且不发任何导出命令', async() => {
+    const { root, ws } = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+
+    clickChapter(root)
+    await settle()
+    expect(errorWarn(root)).toBeDefined()
+
+    ws.root = '/other-book' // 切换 / 关闭项目（root 变化）即收起过期提示
+    await settle()
+
+    expect(errorWarn(root), '切项目后提示收起').toBeUndefined()
+    expect(invokeCount('export_chapters')).toBe(0)
+    expect(invokeCount('export_markdown')).toBe(0)
+})
+
+it('确认后导出进行中：绕过禁用连点只发起一次（函数入口兜底）', async() => {
+    const { root } = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+
+    let release!: (v: { filename: string, content: string }[]) => void
+    const gate = new Promise<{ filename: string, content: string }[]>(resolve => { release = resolve })
+    bridge.invoke.mockImplementation((cmd: string) => {
+        if (cmd === 'export_chapters') return gate
+        if (cmd === 'write_text_file') return Promise.resolve(undefined)
+
+        return Promise.reject(new Error(`unexpected: ${cmd}`))
+    })
+
+    clickChapter(root)
+    await settle()
+    handler(exportAnyway(root)!, 'onClick')() // 确认 → 按章导出开始并挂起
+    await settle()
+
+    expect(invokeCount('export_chapters')).toBe(1)
+    expect(errorWarn(root), '确认发起后提示收起').toBeUndefined()
+
+    clickChapter(root) // 进行中：绕过禁用直调两个导出按钮，都不得发起第二次
+    clickWhole(root)
+    await settle()
+
+    expect(invokeCount('export_chapters')).toBe(1)
+    expect(invokeCount('export_markdown')).toBe(0)
+
+    release([{ filename: 'ch-1.md', content: '一' }, { filename: 'ch-2.md', content: '二' }])
+    await settle()
+    expect(bridge.msg.success).toHaveBeenCalledWith('已导出 2 个章节文件')
+    expect(chapterButton(root)!.props.disabled).toBe(false) // busy 复位
+})
+
+it('按章确认后取消目录对话框：不写文件、不报错、busy 复位', async() => {
+    const { root } = await mountPanelWithResult(compileResult({ ok: true, errors: 1, warnings: 0 }))
+    bridge.open.mockResolvedValue(null) // 用户在目录对话框点了取消
+
+    clickChapter(root)
+    await settle()
+    handler(exportAnyway(root)!, 'onClick')()
+    await settle()
+
+    expect(bridge.open).toHaveBeenCalledTimes(1)
+    expect(invokeCount('write_text_file')).toBe(0)
+    expect(bridge.msg.error).not.toHaveBeenCalled()
+    expect(bridge.msg.success).not.toHaveBeenCalled()
+    expect(chapterButton(root)!.props.disabled).toBe(false) // busy 复位
+    expect(errorWarn(root), '确认后提示收起').toBeUndefined()
+})
+
+it('按章导出进行中切换格式：目录对话框与写入仍按发起时的快照', async() => {
+    const { root } = await mountPanel()
+
+    let release!: (v: { filename: string, content: string }[]) => void
+    const gate = new Promise<{ filename: string, content: string }[]>(resolve => { release = resolve })
+    bridge.invoke.mockImplementation((cmd: string) => {
+        if (cmd === 'export_chapters') return gate
+        if (cmd === 'write_text_file') return Promise.resolve(undefined)
+
+        return Promise.reject(new Error(`unexpected: ${cmd}`))
+    })
+
+    clickChapter(root) // Markdown 按章发起，挂起
+    await settle()
+    clickFormat(root, 'txt') // 进行中切走格式
+    await settle()
+    expect(hasClass(fmtButton(root, 'txt')!, 'is-active')).toBe(true) // 界面确实切走了
+
+    release([{ filename: 'ch-1.md', content: '一' }, { filename: 'ch-2.md', content: '二' }])
+    await settle()
+
+    expect(invokeCount('export_chapters_txt')).toBe(0) // 不因切格式改发 TXT 命令
+    expect(bridge.open.mock.calls[0][0]).toMatchObject({
+        directory: true,
+        title:     '选择保存位置（将导出 2 个章节文件）',
+    })
+    expect(bridge.invoke.mock.calls.filter(([c]) => c === 'write_text_file')).toEqual([
+        ['write_text_file', { path: '/out/dir/ch-1.md', content: '一' }],
+        ['write_text_file', { path: '/out/dir/ch-2.md', content: '二' }],
+    ])
+    expect(bridge.msg.success).toHaveBeenCalledWith('已导出 2 个章节文件')
+})
