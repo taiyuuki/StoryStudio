@@ -455,6 +455,7 @@ function onKeydown(e: KeyboardEvent): void {
   display: none;
   min-width: 0;
   min-height: 0;
+  overflow: hidden; // 树根已被约束到列宽，这里兜底：内容再超也裁在列内，不外溢
 }
 
 .rv-body.is-tree-open .rv-tree-col {
@@ -554,6 +555,7 @@ function onKeydown(e: KeyboardEvent): void {
     display: flex;
     box-shadow: none;
     border-right: 1px solid var(--divider);
+    overflow: hidden; // 与抽屉模式同款兜底：树内容裁在 240px 列内
   }
 
   .rv-list-col {

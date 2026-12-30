@@ -217,7 +217,12 @@ function onChapterClick(c: ReviewChapterDto, e: MouseEvent): void {
 </template>
 
 <style scoped lang="scss">
+// 树根是树列（flex 行向容器）的 flex item：必须显式约束到列宽，否则
+// min-width: auto 会取内容的 max-content（过滤输入框固有宽度 + 内衬），
+// 整棵树横向溢出列外、盖住右侧内容（三栏档与抽屉模式都靠这两行成立）
 .rv-tree {
+  flex: 1 1 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -233,8 +238,9 @@ function onChapterClick(c: ReviewChapterDto, e: MouseEvent): void {
   color: var(--ink-muted);
 
   input {
-    flex: 1;
+    flex: 1 1 0%;
     min-width: 0;
+    width: 100%;
     height: 24px;
     padding: 0 8px;
     border: 1px solid var(--divider);
