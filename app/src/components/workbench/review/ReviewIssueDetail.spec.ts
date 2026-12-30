@@ -37,7 +37,7 @@ import { REVIEW_OVERVIEW } from './review.fixture'
 import { useReviewStore } from '@/stores/review'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
-import type { IgnoredDiagnosticDto } from '@/api/backend'
+import type { IgnoredDiagnosticDto, ReviewIssueDto } from '@/api/backend'
 
 // ── 宿主节点 ──────────────────────────────────────────────
 class HostNode extends EventTarget {
@@ -298,4 +298,61 @@ it('已忽略例外：默认折叠、可展开、恢复调 restoreIgnoredDiagnos
     const restore = vi.spyOn(workspace, 'restoreIgnoredDiagnostic').mockResolvedValue(true)
     handler(byAction('restore')!, 'onClick')()
     expect(restore).toHaveBeenCalledWith('ig_1')
+})
+
+// 两条只有消息不同的同码问题（证据摘要互异键）——key 字面量与 Rust 用例
+// tests/review.rs::unused_thread_keys_are_distinct_and_pinned_by_literals 同源，
+// 清单按消息文本排序（古盒在前）。后端回传重复 key 时这里会串显第一条
+const THREAD_MSG_BOX = '线索 \'古盒\' 仍为 Planned（全书长线暂缓；设 due_volume 可获得卷级提醒）'
+const THREAD_MSG_LETTER = '线索 \'神秘信\' 仍为 Planned（全书长线暂缓；设 due_volume 可获得卷级提醒）'
+const THREAD_KEY_BOX = 'compiler:thread_checks|unused_thread|||||b346995d0687e347d263689a754eb7f7'
+const THREAD_KEY_LETTER = 'compiler:thread_checks|unused_thread|||||84892346625f7b414b6693b6cd2f74f1'
+
+function threadIssue(key: string, message: string) {
+    return {
+        key,
+        severity:      'hint',
+        code:          'unused_thread',
+        rule:          'thread_checks',
+        ruleKey:       'thread_checks',
+        ruleName:      '线索检查',
+        source:        'compiler:thread_checks',
+        message,
+        entity:        null,
+        entityName:    null,
+        fragment:      null,
+        structure:     null,
+        assertion:     null,
+        ignorable:     false,
+        ignoreBlocker: '该诊断没有具体目标，无法唯一辨别，不能忽略',
+        timeRelated:   false,
+        scenes:        [],
+        chapterIds:    [],
+    } as ReviewIssueDto
+}
+
+it('两条只有消息不同的同码问题：当前是第二条时渲染第二条的消息与翻动状态', async() => {
+    const { root, review, byAction, select } = await mountDetail()
+    review.overview = {
+        ...REVIEW_OVERVIEW,
+        stats:  { ...REVIEW_OVERVIEW.stats, counts: { error: 0, warning: 0, hint: 2, info: 0, total: 2 } },
+        issues: [threadIssue(THREAD_KEY_BOX, THREAD_MSG_BOX), threadIssue(THREAD_KEY_LETTER, THREAD_MSG_LETTER)],
+    }
+    await settle()
+    await select(THREAD_KEY_LETTER) // 第二条（神秘信）
+
+    const text = root.content
+    expect(text).toContain(THREAD_MSG_LETTER)
+    expect(text).not.toContain(THREAD_MSG_BOX) // 不串显第一条
+    expect(text).toContain('第 2 / 2 条')
+    const sev = descendants(root).find(n => n.props['data-sev'] === 'hint')
+    expect(sev).toBeDefined() // 头部级别徽标随当前条高亮为「提示」
+    expect(byAction('prev')!.props.disabled).toBe(false)
+    expect(byAction('next')!.props.disabled).toBe(true)
+
+    // 已在末条：点下一条不动，详情仍是第二条
+    handler(byAction('next')!, 'onClick')()
+    await settle()
+    expect(review.currentKey).toBe(THREAD_KEY_LETTER)
+    expect(root.content).toContain(THREAD_MSG_LETTER)
 })

@@ -5,7 +5,10 @@
 //!    计数不变量、卷 / 规则形状、可忽略性与实体名、key 与确定性
 //! 4. 规模 — 500 章 20000 条诊断在预算内完成
 //! 5. `rule_display_name` / `rule_advice` 表驱动
+//! 6. 稳定键证据摘要 — 同码同定位不同证据的 key 互异、完全重复按序号区分、
+//!    已知向量钉死摘要算法、跨编辑稳定、单条忽略不受影响
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use story_compiler::{Diagnostic, DiagnosticSource, Diagnostics, Severity, SourceLocation};
@@ -14,8 +17,8 @@ use story_project_format::init::init_project;
 use story_studio_lib::compiler_config::{rule_advice, rule_display_name};
 use story_studio_lib::{
     build_review_overview, compile_project, issue_key, review_overview, ChapterBrief,
-    CompileResult, CompileStats, EntityBrief, ReviewChapterState, ReviewCounts, SceneEntry,
-    SceneIndex, VolumeBrief,
+    CompileResult, CompileStats, EntityBrief, ProjectPaths, ReviewChapterState, ReviewCounts,
+    ReviewIssue, SceneEntry, SceneIndex, VolumeBrief,
 };
 
 // ============================================================================
@@ -63,6 +66,11 @@ fn review_overview_matches_compile_and_attributes_chapters() {
     let overview = review_overview(tmp.path()).unwrap();
 
     assert_eq!(overview.issues.len(), compiled.diagnostics.len());
+    // 全局不变量：一份总览里问题 key 两两不同
+    let mut keys: HashSet<&str> = HashSet::with_capacity(overview.issues.len());
+    for issue in &overview.issues {
+        assert!(keys.insert(issue.key.as_str()), "key 重复：{}", issue.key);
+    }
     let mut exp = ReviewCounts::default();
     for d in &compiled.diagnostics.0 {
         match d.severity.as_str() {
@@ -254,6 +262,28 @@ fn compiler_diag(rule: &str, sev: Severity, code: &str, structure: Option<&str>)
         sev,
         code,
         format!("m:{rule}:{code}:{structure:?}"),
+        loc,
+    )
+}
+
+/// 指定证据消息的诊断：同定位不同证据 / 完全重复 / 已知向量用
+fn compiler_msg_diag(
+    rule: &str,
+    sev: Severity,
+    code: &str,
+    structure: Option<&str>,
+    message: &str,
+) -> Diagnostic {
+    let loc = structure
+        .map(|s| SourceLocation::structure(StableId::new_unchecked(s)))
+        .unwrap_or_default();
+    Diagnostic::new(
+        DiagnosticSource::Compiler {
+            rule_id: rule.into(),
+        },
+        sev,
+        code,
+        message,
         loc,
     )
 }
@@ -701,7 +731,16 @@ fn keys_are_stable_and_build_is_deterministic() {
     assert_ne!(k1, k2, "目标不同 key 必不同");
     assert_eq!(
         k1,
-        &issue_key("compiler:r", "c", None, None, Some("sc_a1"), None),
+        &issue_key(
+            "compiler:r",
+            "c",
+            None,
+            None,
+            Some("sc_a1"),
+            None,
+            "m:r:c:Some(\"sc_a1\")",
+            0
+        ),
         "key 与 issue_key 的格式一致"
     );
 
@@ -781,6 +820,11 @@ fn large_project_builds_within_budget() {
     assert_eq!(o.issues.len(), 20_000);
     assert_eq!(o.stats.counts.total, 20_000);
     assert_eq!(o.stats.unattributed, 0);
+    // 全局不变量在大输入下同样成立：两万条 key 两两不同
+    let mut keys: HashSet<&str> = HashSet::with_capacity(o.issues.len());
+    for issue in &o.issues {
+        assert!(keys.insert(issue.key.as_str()), "key 重复：{}", issue.key);
+    }
     // 四条不变量在大输入下同样成立
     assert_eq!(o.stats.counts.total, o.issues.len());
     let rule_sum: usize = o.rules.iter().map(|r| r.counts.total).sum();
@@ -845,4 +889,333 @@ fn rule_display_name_and_advice_cover_known_rules() {
         "definitely_not_a_rule"
     );
     assert_eq!(rule_advice("definitely_not_a_rule"), generic);
+}
+
+// ============================================================================
+// 稳定键证据摘要：同码同定位不同证据互异、完全重复按序号区分（返修 review-fix/key）
+// ============================================================================
+
+/// 两条未埋设 main 线索：同码 unused_thread、定位全空（`SourceLocation::none()`）、
+/// 只有消息（线索标题）不同 —— 稳定键冲突的真实复现场景
+fn two_threads_fixture(dir: &std::path::Path) {
+    init_project(dir, "t").unwrap();
+    let paths = ProjectPaths::new(dir);
+    story_studio_lib::mutations::create_thread(&paths, "神秘信", "", "main", None, None, None)
+        .unwrap();
+    story_studio_lib::mutations::create_thread(&paths, "古盒", "", "main", None, None, None)
+        .unwrap();
+}
+
+/// 已知向量：固定 message 的完整 key 字面量（含 32 位摘要）。摘要 = 对 message
+/// 的 UTF-8 字节做两个种子的 FNV-1a 64（种子 `0xcbf29ce484222325` 与
+/// `0x9e3779b97f4a7c15`，与 `diagnostic_ignore::entry_id` 同一算法），
+/// 格式 `{:016x}{:016x}`
+const MSG_LETTER: &str = "线索 '神秘信' 仍为 Planned（全书长线暂缓；设 due_volume 可获得卷级提醒）";
+const MSG_BOX: &str = "线索 '古盒' 仍为 Planned（全书长线暂缓；设 due_volume 可获得卷级提醒）";
+const KEY_LETTER: &str =
+    "compiler:thread_checks|unused_thread|||||84892346625f7b414b6693b6cd2f74f1";
+const KEY_BOX: &str = "compiler:thread_checks|unused_thread|||||b346995d0687e347d263689a754eb7f7";
+const KEY_DUP: &str = "compiler:thread_checks|unused_thread|||||4a0c97bb1d02fbb7e6ee77cda76d47c7";
+
+/// 两条未埋设线索的 key 必须不同，且逐条钉在已知向量上；同一项目两次构建
+/// 结果完全一致（确定性）
+#[test]
+fn unused_thread_keys_are_distinct_and_pinned_by_literals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    two_threads_fixture(dir);
+
+    let o1 = review_overview(dir).unwrap();
+    let o2 = review_overview(dir).unwrap();
+    assert_eq!(o1, o2, "同一项目两次构建结果完全一致（确定性）");
+
+    let unused: Vec<&ReviewIssue> = o1
+        .issues
+        .iter()
+        .filter(|i| i.code == "unused_thread")
+        .collect();
+    assert_eq!(unused.len(), 2, "夹具应报出两条未埋设 main 线索");
+    assert_ne!(
+        unused[0].key, unused[1].key,
+        "两条未埋设线索的 key 必须不同"
+    );
+
+    // 清单同前缀组按消息文本排序：古(U+53E4) < 神(U+795E)，古盒在前。两条
+    // 的消息不同 → 摘要不同 → 基键就互异，都是第 1 次出现，不带重复序号
+    // （序号只给前缀与摘要全同的完全重复诊断，见 fully_duplicate 用例）
+    assert_eq!(unused[0].key, KEY_BOX);
+    assert_eq!(unused[1].key, KEY_LETTER);
+
+    // 可重复计算：每条 key 等于用同一组参数重算 issue_key 的结果
+    let recompute = |issue: &ReviewIssue, occurrence: usize| {
+        issue_key(
+            &issue.source,
+            &issue.code,
+            issue.entity.as_deref(),
+            issue.fragment.as_deref(),
+            issue.structure.as_deref(),
+            issue.assertion.as_deref(),
+            &issue.message,
+            occurrence,
+        )
+    };
+    let letter = unused
+        .iter()
+        .find(|i| i.message.contains("神秘信"))
+        .expect("神秘信应在清单里");
+    assert_eq!(letter.key, recompute(letter, 0));
+    let boxed = unused
+        .iter()
+        .find(|i| i.message.contains("古盒"))
+        .expect("古盒应在清单里");
+    assert_eq!(boxed.key, recompute(boxed, 0));
+}
+
+/// 已知向量钉死摘要算法：手工构造单条无定位诊断，完整 key 字面量断言
+#[test]
+fn issue_key_pins_evidence_digest_vector() {
+    let index = base_index();
+    let diagnostics = vec![compiler_msg_diag(
+        "thread_checks",
+        Severity::Hint,
+        "unused_thread",
+        None,
+        MSG_LETTER,
+    )];
+    let o = build_review_overview(&compile_result_of(diagnostics, vec![vec![]], 0), &index);
+    assert_eq!(o.issues.len(), 1);
+    assert_eq!(o.issues[0].key, KEY_LETTER);
+
+    // 直接调 issue_key 与模型产物一致；occurrence n ≥ 1 → 追加 #(n+1)
+    assert_eq!(
+        issue_key(
+            "compiler:thread_checks",
+            "unused_thread",
+            None,
+            None,
+            None,
+            None,
+            MSG_LETTER,
+            0
+        ),
+        KEY_LETTER
+    );
+    assert_eq!(
+        issue_key(
+            "compiler:thread_checks",
+            "unused_thread",
+            None,
+            None,
+            None,
+            None,
+            MSG_LETTER,
+            2
+        ),
+        format!("{KEY_LETTER}#3")
+    );
+}
+
+/// 同规则同定位不同证据：key 不同（摘要不同），且都不带重复序号
+#[test]
+fn same_prefix_different_evidence_gets_distinct_keys() {
+    let index = base_index();
+    let diagnostics = vec![
+        compiler_msg_diag(
+            "thread_checks",
+            Severity::Hint,
+            "unused_thread",
+            None,
+            MSG_LETTER,
+        ),
+        compiler_msg_diag(
+            "thread_checks",
+            Severity::Hint,
+            "unused_thread",
+            None,
+            MSG_BOX,
+        ),
+    ];
+    let scenes = vec![vec![], vec![]];
+    let o = build_review_overview(&compile_result_of(diagnostics, scenes, 0), &index);
+
+    let keys: Vec<&str> = o.issues.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(keys, vec![KEY_BOX, KEY_LETTER], "互异且都不带序号后缀");
+}
+
+/// 完全重复的诊断（来源、code、定位、消息全同）：按产出序编号 —— 第 1 条不带
+/// 后缀，第 2 条 `#2`，第 3 条 `#3`；组内清单按完整 key 排序即 1、2、3 依次
+#[test]
+fn fully_duplicate_diagnostics_get_occurrence_suffixes() {
+    let index = base_index();
+    let diagnostics = (0..3)
+        .map(|_| {
+            compiler_msg_diag(
+                "thread_checks",
+                Severity::Hint,
+                "unused_thread",
+                None,
+                "同一条重复消息",
+            )
+        })
+        .collect::<Vec<_>>();
+    let scenes = vec![vec![], vec![], vec![]];
+    let o = build_review_overview(&compile_result_of(diagnostics, scenes, 0), &index);
+
+    let keys: Vec<&str> = o.issues.iter().map(|i| i.key.as_str()).collect();
+    let k2 = format!("{KEY_DUP}#2");
+    let k3 = format!("{KEY_DUP}#3");
+    assert_eq!(keys, vec![KEY_DUP, k2.as_str(), k3.as_str()]);
+}
+
+/// severity 不参与判重：同消息不同级别的两条也算完全重复，第 2 条带 `#2`
+/// （severity 只参与清单排序：Warning 排在 Hint 前）
+#[test]
+fn severity_is_not_part_of_key_identity() {
+    let index = base_index();
+    let diagnostics = vec![
+        compiler_msg_diag(
+            "thread_checks",
+            Severity::Hint,
+            "unused_thread",
+            None,
+            "同一条重复消息",
+        ),
+        compiler_msg_diag(
+            "thread_checks",
+            Severity::Warning,
+            "unused_thread",
+            None,
+            "同一条重复消息",
+        ),
+    ];
+    let scenes = vec![vec![], vec![]];
+    let o = build_review_overview(&compile_result_of(diagnostics, scenes, 0), &index);
+
+    assert_eq!(o.issues[0].key, format!("{KEY_DUP}#2"));
+    assert_eq!(o.issues[1].key, KEY_DUP);
+}
+
+/// 选择恢复：改掉其中一条线索的标题再构建，未被改动那条的 key 不变
+/// （key 只由问题自身的稳定字段 + 自身证据消息派生，与别的线索无关）
+#[test]
+fn unchanged_thread_keeps_key_across_project_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    two_threads_fixture(dir);
+
+    let before = review_overview(dir).unwrap();
+    let key_of = |needle: &str, o: &story_studio_lib::ReviewOverview| {
+        o.issues
+            .iter()
+            .find(|i| i.message.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} 应在清单里"))
+            .key
+            .clone()
+    };
+    let k_letter = key_of("神秘信", &before);
+    assert_ne!(k_letter, key_of("古盒", &before), "改动前两条 key 互异");
+
+    // 改另一条（古盒）的标题：只影响它自己的证据消息
+    let paths = ProjectPaths::new(dir);
+    story_studio_lib::mutations::update_thread(
+        &paths,
+        "t_002",
+        Some("青铜古盒"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let after = review_overview(dir).unwrap();
+    assert_eq!(
+        key_of("神秘信", &after),
+        k_letter,
+        "未被改动线索的 key 保持不变"
+    );
+    assert_eq!(k_letter, KEY_LETTER, "且与已知向量一致");
+}
+
+/// 「稳定键改版不影响忽略机制」护栏（主管裁决：钉现状语义，不是待修缺陷）：
+/// 无定位诊断（如分级后的 unused_thread）不可被任何手写条目吞掉 —— 条目必须
+/// 带具体目标且与诊断逐项相等，诊断定位全空时 Some(目标) ≠ None 永不匹配
+/// （与 ignored_diagnostics_config.rs 的 F15「无目标不生效」同口径）。这里按
+/// 派单原样写条目（entity + evidence），断言两条都还在清单里、ignored = 0
+#[test]
+fn handwritten_ignore_never_swallows_targetless_diagnostics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    two_threads_fixture(dir);
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(
+        dir.join("config/compiler.toml"),
+        format!(
+            "[[ignored_diagnostics]]\nsource = \"compiler:thread_checks\"\ncode = \"unused_thread\"\nentity = \"t_001\"\nevidence = \"{MSG_LETTER}\"\nseverity = \"hint\"\nreason = \"长线暂缓\"\nignoredAt = 1\n"
+        ),
+    )
+    .unwrap();
+
+    let o = review_overview(dir).unwrap();
+    let unused: Vec<&ReviewIssue> = o
+        .issues
+        .iter()
+        .filter(|i| i.code == "unused_thread")
+        .collect();
+    assert_eq!(
+        unused.len(),
+        2,
+        "无定位诊断不可被手写条目吞掉，两条都应在清单里"
+    );
+    assert_eq!(o.stats.ignored, 0, "ignored_count 应为 0");
+    assert_ne!(unused[0].key, unused[1].key, "两条的 key 仍互异");
+}
+
+/// 单条忽略的消息精确性（主管裁决的 B 条；不经真实管线，直调
+/// `apply_ignores`）：带 entity 定位、同来源同 code 同目标、只有 message 不同
+/// 的两条诊断，只有 evidence 完全吻合的条目生效；evidence 差一个字的条目
+/// 一条都不吞
+#[test]
+fn apply_ignores_matches_evidence_exactly() {
+    use story_studio_lib::diagnostic_ignore::apply_ignores;
+
+    let diag = |message: &str| {
+        Diagnostic::new(
+            DiagnosticSource::Compiler {
+                rule_id: "thread_checks".into(),
+            },
+            Severity::Hint,
+            "unused_thread",
+            message,
+            SourceLocation::entity(StableId::new_unchecked("t_001")),
+        )
+    };
+    let entry = |evidence: &str| story_project_format::IgnoredDiagnostic {
+        source: "compiler:thread_checks".into(),
+        code: "unused_thread".into(),
+        entity: Some("t_001".into()),
+        fragment: None,
+        structure: None,
+        assertion: None,
+        evidence: evidence.into(),
+        severity: "hint".into(),
+        reason: "长线暂缓".into(),
+        ignored_at: 1,
+    };
+
+    // 只吞消息完全吻合的那条，另一条保留
+    let mut diagnostics = Diagnostics(vec![diag(MSG_LETTER), diag(MSG_BOX)]);
+    let swallowed = apply_ignores(&mut diagnostics, &[entry(MSG_LETTER)]);
+    assert_eq!(swallowed, 1);
+    assert_eq!(diagnostics.0.len(), 1);
+    assert_eq!(diagnostics.0[0].message, MSG_BOX);
+
+    // evidence 差一个字（多一个字符）：一条都不吞
+    let mut diagnostics = Diagnostics(vec![diag(MSG_LETTER), diag(MSG_BOX)]);
+    let near_miss = MSG_LETTER.replace("神秘信", "神秘信！");
+    let swallowed = apply_ignores(&mut diagnostics, &[entry(&near_miss)]);
+    assert_eq!(swallowed, 0, "evidence 不吻合的条目不得吞任何诊断");
+    assert_eq!(diagnostics.0.len(), 2);
 }

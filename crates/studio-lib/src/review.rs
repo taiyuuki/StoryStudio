@@ -11,7 +11,8 @@
 //! - 一条问题涉及多章时计入**每一章**（章 / 卷计数是「涉及」口径，全书合计按条数计）
 //! - 定位不到任何场景的问题 `chapter_ids` 为空，归入「无法归属」：排在清单末尾、
 //!   单独计数，绝不遗漏
-//! - 清单顺序即阅读顺序：首个涉及章节的阅读序 → 首个场景阅读序 → 严重度 → code → key
+//! - 清单顺序即阅读顺序：首个涉及章节的阅读序 → 首个场景阅读序 → 严重度 →
+//!   code → 六段前缀 → 消息文本 → key（同前缀组按消息排，确定性且可读）
 //!
 //! 契约（接口冻结；实现见 feat/review-model）：类型字段不得增删改名，函数签名不变。
 
@@ -131,8 +132,10 @@ pub struct ReviewSceneRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewIssue {
-    /// 稳定键：`source|code|entity|fragment|structure|assertion`（缺项为空串）。
-    /// 同一次编译结果内唯一；报告按它回传筛选结果
+    /// 稳定键：`source|code|entity|fragment|structure|assertion|<证据摘要>`
+    /// （缺项为空串；摘要 = message 的双种子 FNV-1a 128 位，见 [`issue_key`]）。
+    /// 完全重复的问题按产出序追加 `#2` / `#3`，一份总览内两两不同；
+    /// 报告按它回传筛选结果
     pub key: String,
     /// "error" | "warning" | "hint" | "info"
     pub severity: String,
@@ -215,6 +218,8 @@ pub fn build_review_overview(result: &CompileResult, index: &SceneIndex) -> Revi
     let mut rule_counts: BTreeMap<String, ReviewCounts> = BTreeMap::new();
     let mut unattributed = 0usize;
     let mut rows: Vec<(IssueSortKey, ReviewIssue)> = Vec::with_capacity(result.diagnostics.0.len());
+    // 「六段前缀 + 证据摘要」→ 已出现次数：完全重复的问题按产出序编号（#2 / #3…）
+    let mut key_occurrences: HashMap<String, usize> = HashMap::new();
 
     // diagnostics 与 diag_scenes 由编译结果保证逐条对齐；长度不一致按较短者，
     // 绝不 panic（`iter().zip()` 天然取较短者）
@@ -281,15 +286,28 @@ pub fn build_review_overview(result: &CompileResult, index: &SceneIndex) -> Revi
         }
         bump(rule_counts.entry(rule_key.clone()).or_default(), severity);
 
+        // —— 稳定键：六段前缀 + 证据摘要（message 双种子 FNV-1a，见 [`issue_key`]）。
+        // 来源、code、定位、消息全同的完全重复诊断按产出序编号（第 1 条不带后缀），
+        // 保证一份总览内 key 两两不同；severity 不参与判重 ——
+        let base = issue_key(
+            &source,
+            code,
+            d.loc.entity.as_ref().map(|s| s.as_str()),
+            d.loc.fragment.as_ref().map(|s| s.as_str()),
+            d.loc.structure.as_ref().map(|s| s.as_str()),
+            d.loc.assertion.as_ref().map(|s| s.as_str()),
+            &d.message,
+            0,
+        );
+        let occurrence = {
+            let seen = key_occurrences.entry(base.clone()).or_insert(0);
+            let n = *seen;
+            *seen += 1;
+            n
+        };
+
         let issue = ReviewIssue {
-            key: issue_key(
-                &source,
-                code,
-                d.loc.entity.as_ref().map(|s| s.as_str()),
-                d.loc.fragment.as_ref().map(|s| s.as_str()),
-                d.loc.structure.as_ref().map(|s| s.as_str()),
-                d.loc.assertion.as_ref().map(|s| s.as_str()),
-            ),
+            key: with_occurrence(base, occurrence),
             severity: severity.to_string(),
             code: code.to_string(),
             rule,
@@ -326,6 +344,15 @@ pub fn build_review_overview(result: &CompileResult, index: &SceneIndex) -> Revi
                 first_reading,
                 severity: severity_rank(severity),
                 code: issue.code.clone(),
+                prefix: issue_prefix(
+                    &issue.source,
+                    &issue.code,
+                    issue.entity.as_deref(),
+                    issue.fragment.as_deref(),
+                    issue.structure.as_deref(),
+                    issue.assertion.as_deref(),
+                ),
+                message: issue.message.clone(),
                 key: issue.key.clone(),
             },
             issue,
@@ -333,8 +360,10 @@ pub fn build_review_overview(result: &CompileResult, index: &SceneIndex) -> Revi
     }
 
     // 清单排序（稳定排序：同键保持诊断产出序）：可归属在前，按（首个章节的
-    // 阅读序 → 首个场景阅读序 → 严重度 → code → key）；无法归属的排最后，
-    // 按（严重度 → code → key）
+    // 阅读序 → 首个场景阅读序 → 严重度 → code → 六段前缀 → 消息文本 → key）；
+    // 无法归属的排最后，组内同样只按（严重度 → code → 前缀 → 消息 → key）。
+    // 不同定位的同 code 问题由前缀分出先后，与无摘要时代顺序一致；同前缀组
+    // （如同码同定位的多条 unused_thread）按消息文本排，确定性且可读
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     let issues: Vec<ReviewIssue> = rows.into_iter().map(|(_, issue)| issue).collect();
 
@@ -463,7 +492,7 @@ fn rule_key_display_name(rule_key: &str) -> String {
 }
 
 /// 清单排序键（契约的阅读顺序）。`unattributed` 0 = 可归属（在前）、
-/// 1 = 无法归属（殿后，组内仅按 severity / code / key 比较）
+/// 1 = 无法归属（殿后，组内仅按 severity / code / 前缀 / 消息 / key 比较）
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct IssueSortKey {
     unattributed: u8,
@@ -471,11 +500,17 @@ struct IssueSortKey {
     first_reading: usize,
     severity: u8,
     code: String,
+    /// 六段前缀（`source|code|entity|fragment|structure|assertion`）：不同
+    /// 定位的同 code 问题在这里分出先后，消息文本不掺和
+    prefix: String,
+    /// 证据消息文本：同前缀组（如同码同定位的多条线索）按它排
+    message: String,
     key: String,
 }
 
-/// 问题的稳定键（与 [`ReviewIssue::key`] 同一格式）
-pub fn issue_key(
+/// 六段前缀（`source|code|entity|fragment|structure|assertion`，缺项为空串）。
+/// 稳定键的明文部分：排序用，也被 [`issue_key`] 拼上证据摘要
+fn issue_prefix(
     source: &str,
     code: &str,
     entity: Option<&str>,
@@ -490,4 +525,50 @@ pub fn issue_key(
         structure.unwrap_or(""),
         assertion.unwrap_or("")
     )
+}
+
+/// 证据摘要：message 的 UTF-8 字节做两个不同种子的 FNV-1a 64 位
+/// （算法与 [`crate::diagnostic_ignore::entry_id`] 相同），32 个小写十六进制
+/// 字符。只对 message 摘要，其余键段保持明文
+fn evidence_digest(message: &str) -> String {
+    let bytes = message.as_bytes();
+    format!(
+        "{:016x}{:016x}",
+        diagnostic_ignore::fnv1a(0xcbf29ce484222325, bytes),
+        diagnostic_ignore::fnv1a(0x9e3779b97f4a7c15, bytes),
+    )
+}
+
+/// 重复序号：0 = 不带后缀（第 1 条），n ≥ 1 = 追加 `#{n+1}`（第 2、3 条…）
+fn with_occurrence(mut key: String, occurrence: usize) -> String {
+    if occurrence > 0 {
+        key.push_str(&format!("#{}", occurrence + 1));
+    }
+    key
+}
+
+/// 问题的稳定键（与 [`ReviewIssue::key`] 同一格式）：
+/// `{source}|{code}|{entity}|{fragment}|{structure}|{assertion}|{证据摘要}`。
+///
+/// 证据摘要让「同码同定位、只有消息不同」的问题（如两条未埋设线索的
+/// `unused_thread`）key 互异；同一次构建里来源、code、定位、message 全同的
+/// 完全重复问题由调用方按产出序传 `occurrence`（0 = 不带后缀，n ≥ 1 →
+/// 追加 `#{n+1}`），保证一份总览内 key 两两不同。severity 不参与键
+#[allow(clippy::too_many_arguments)] // 稳定键七段 + 重复序号逐段直通（契约冻结的签名）
+pub fn issue_key(
+    source: &str,
+    code: &str,
+    entity: Option<&str>,
+    fragment: Option<&str>,
+    structure: Option<&str>,
+    assertion: Option<&str>,
+    message: &str,
+    occurrence: usize,
+) -> String {
+    let base = format!(
+        "{}|{}",
+        issue_prefix(source, code, entity, fragment, structure, assertion),
+        evidence_digest(message),
+    );
+    with_occurrence(base, occurrence)
 }
