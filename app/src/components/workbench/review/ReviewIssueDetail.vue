@@ -353,6 +353,8 @@ function fmtTime(ms: number): string {
 
   p {
     margin: 0;
+    max-width: 220px; // 窄详情列里引导文案不折成碎行
+    overflow-wrap: anywhere;
   }
 }
 

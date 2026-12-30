@@ -4,8 +4,10 @@ import type { ReviewSeverity } from '@/api/backend'
 import { useReviewStore } from '@/stores/review'
 import type { ReviewSort } from '@/stores/review'
 
-// 审稿筛选行 — 严重度 / 卷 / 规则类型 / 关键词 / 排序全部落在 review store；
-// 这里只做选项与控件的搬运。关键词防抖在组件内做（store.setKeyword 即时生效），
+// 审稿筛选工具条 — 严重度 / 卷 / 规则类型 / 关键词 / 排序全部落在 review store；
+// 这里只做选项与控件的搬运。布局是固定槽位的两行 grid（窄容器折三行，行内对齐、
+// 不出现孤立 chip）：第一行 严重度分段｜卷｜规则｜右端排序+计数，第二行 关键词
+// （占满）｜清除筛选｜已选章节。关键词防抖在组件内做（store.setKeyword 即时生效），
 // 清除筛选等外部改动会取消在途防抖并同步回输入框。
 const review = useReviewStore()
 
@@ -24,9 +26,19 @@ const SORTS: readonly { value: ReviewSort; label: string; title: string }[] = [
 const volumeOptions = computed(() => review.overview?.volumes ?? [])
 const ruleOptions = computed(() => review.overview?.rules ?? [])
 
+/** 卷数少时用连体分段（每段即点即切）；多于三卷收进带「卷」标签的多选下拉 */
+const volumeSelectMode = computed(() => volumeOptions.value.length > 3)
+
 /** 卷显示名：0 = 未分卷 */
 function volumeLabel(order: number): string {
     return order === 0 ? '未分卷' : volumeOptions.value.find(v => v.order === order)?.name ?? `第${order}卷`
+}
+
+/** 多选下拉的选中集合 → store.volumes：与 toggleVolume 等价（集合内 = 只看这些卷） */
+function onVolumeChange(e: Event): void {
+    const select = e.target as HTMLSelectElement
+    const picked = new Set([...select.selectedOptions].map(o => Number(o.value)))
+    review.volumes = volumeOptions.value.filter(v => picked.has(v.order)).map(v => v.order)
 }
 
 // ── 规则类型：选项可能很多，收进可展开的 chip 行 ─────────────
@@ -76,8 +88,9 @@ function removeChapter(id: string): void {
     role="search"
     aria-label="审稿筛选"
   >
+    <!-- 第一行：严重度分段（四段连体） -->
     <div
-      class="rvf-group"
+      class="rvf-seg rvf-sev"
       role="group"
       aria-label="严重度"
     >
@@ -85,7 +98,7 @@ function removeChapter(id: string): void {
         v-for="s in SEVERITIES"
         :key="s.sev"
         type="button"
-        class="rvf-chip"
+        class="rvf-seg-item"
         :class="[`is-${s.sev}`, { 'is-active': review.severities.includes(s.sev) }]"
         :data-filter="`sev:${s.sev}`"
         :aria-pressed="review.severities.includes(s.sev)"
@@ -95,31 +108,57 @@ function removeChapter(id: string): void {
       </button>
     </div>
 
+    <!-- 卷：≤3 卷连体分段；>3 卷收进带「卷」标签的多选下拉（行为等价 toggleVolume） -->
     <div
       v-if="volumeOptions.length"
-      class="rvf-group"
+      class="rvf-volume"
       role="group"
       aria-label="卷"
     >
-      <button
-        v-for="v in volumeOptions"
-        :key="v.order"
-        type="button"
-        class="rvf-chip"
-        :class="{ 'is-active': review.volumes.includes(v.order) }"
-        :data-filter="`volume:${v.order}`"
-        :aria-pressed="review.volumes.includes(v.order)"
-        :title="`只看这一卷的问题（再点一次恢复全部）`"
-        @click="review.toggleVolume(v.order)"
+      <template v-if="!volumeSelectMode">
+        <button
+          v-for="v in volumeOptions"
+          :key="v.order"
+          type="button"
+          class="rvf-seg-item"
+          :class="{ 'is-active': review.volumes.includes(v.order) }"
+          :data-filter="`volume:${v.order}`"
+          :aria-pressed="review.volumes.includes(v.order)"
+          title="只看这一卷的问题（再点一次恢复全部）"
+          @click="review.toggleVolume(v.order)"
+        >
+          {{ volumeLabel(v.order) }}
+        </button>
+      </template>
+      <label
+        v-else
+        class="rvf-item"
       >
-        {{ volumeLabel(v.order) }}
-      </button>
+        <span class="rvf-label">卷</span>
+        <select
+          multiple
+          data-filter="volume-select"
+          aria-label="选择卷（可多选）"
+          title="按住 Cmd/Ctrl 点选多卷；全部不选 = 不限卷"
+          @change="onVolumeChange"
+        >
+          <option
+            v-for="v in volumeOptions"
+            :key="v.order"
+            :value="String(v.order)"
+            :selected="review.volumes.includes(v.order)"
+          >
+            {{ volumeLabel(v.order) }}
+          </option>
+        </select>
+      </label>
     </div>
 
-    <!-- 规则类型：展开后逐类切换，徽标显示该类问题数 -->
+    <!-- 规则类型：展开后逐类切换，徽标显示该类问题数（展开时独占一条，不挤第一行） -->
     <div
       v-if="ruleOptions.length"
-      class="rvf-group rvf-rules"
+      class="rvf-rules"
+      :class="{ 'is-open': rulesOpen }"
     >
       <button
         type="button"
@@ -152,6 +191,31 @@ function removeChapter(id: string): void {
       </template>
     </div>
 
+    <!-- 第一行右端：排序分段 + 计数 -->
+    <div class="rvf-sortbox">
+      <div
+        class="rvf-seg"
+        role="group"
+        aria-label="排序"
+      >
+        <button
+          v-for="s in SORTS"
+          :key="s.value"
+          type="button"
+          class="rvf-seg-item"
+          :class="{ 'is-active': review.sort === s.value }"
+          :data-filter="`sort:${s.value}`"
+          :aria-pressed="review.sort === s.value"
+          :title="s.title"
+          @click="review.setSort(s.value)"
+        >
+          {{ s.label }}
+        </button>
+      </div>
+      <span class="rvf-count">共 <span class="num">{{ review.visible.length }}</span> 条</span>
+    </div>
+
+    <!-- 第二行：关键词（占满剩余宽度） -->
     <label class="rvf-kw">
       <i class="fa-solid fa-magnifying-glass" />
       <input
@@ -164,26 +228,6 @@ function removeChapter(id: string): void {
       >
     </label>
 
-    <div
-      class="rvf-group"
-      role="group"
-      aria-label="排序"
-    >
-      <button
-        v-for="s in SORTS"
-        :key="s.value"
-        type="button"
-        class="rvf-sort"
-        :class="{ 'is-active': review.sort === s.value }"
-        :data-filter="`sort:${s.value}`"
-        :aria-pressed="review.sort === s.value"
-        :title="s.title"
-        @click="review.setSort(s.value)"
-      >
-        {{ s.label }}
-      </button>
-    </div>
-
     <button
       v-if="review.hasFilter"
       type="button"
@@ -194,8 +238,6 @@ function removeChapter(id: string): void {
     >
       <i class="fa-solid fa-rotate-left" /> 清除筛选
     </button>
-
-    <span class="rvf-count">共 <span class="num">{{ review.visible.length }}</span> 条</span>
 
     <!-- 选中章节：可单个移除；清空走「清除筛选」 -->
     <div
@@ -224,23 +266,148 @@ function removeChapter(id: string): void {
 </template>
 
 <style scoped lang="scss">
+// 固定槽位的两行 grid（<560px 折三行）；行内 nowrap，不出现孤立 chip。
+// 控件视觉沿用时间线筛选行 .tlf-item / .tlf-scope 的语言
 .rv-filters {
-  display: flex;
-  flex-wrap: wrap;
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: auto auto auto minmax(120px, 1fr) auto auto;
+  grid-template-areas:
+    'seg volume rules . . sortbox'
+    'kw kw kw kw clear chapters';
   align-items: center;
   gap: 6px 8px;
-  padding: 8px 0;
+  padding: 8px 0 10px;
   border-bottom: 1px solid var(--divider);
   font-size: 11.5px;
   min-width: 0;
 }
 
-.rvf-group {
+.rvf-sev {
+  grid-area: seg;
+}
+
+.rvf-volume {
+  grid-area: volume;
+}
+
+.rvf-rules {
+  grid-area: rules;
+}
+
+.rvf-sortbox {
+  grid-area: sortbox;
   display: inline-flex;
-  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  justify-self: end;
+}
+
+.rvf-kw {
+  grid-area: kw;
+}
+
+.rvf-clear {
+  grid-area: clear;
+  justify-self: start;
+}
+
+.rvf-chapters {
+  grid-area: chapters;
+  justify-self: end;
+}
+
+// ── 连体分段控件（.tlf-scope 同款）：即点即切的一组 ──────────
+.rvf-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.rvf-seg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-sec);
+  font-family: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.2s;
+
+  &.is-active {
+    background: var(--ink-accent-soft);
+    color: var(--ink-accent);
+  }
+
+  // 严重度段激活时字着本严重度的色（底仍是轻底，与统计条一致）
+  &.is-error.is-active {
+    color: var(--rv-sev-error);
+  }
+
+  &.is-warning.is-active {
+    color: var(--rv-sev-warning);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ink-accent);
+    outline-offset: 1px;
+  }
+}
+
+// ── 带「卷」标签的下拉（>3 卷）：时间线筛选行 .tlf-item 同款 ──
+.rvf-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+
+  .rvf-label {
+    flex-shrink: 0;
+    color: var(--ink-muted);
+    letter-spacing: 0.08em;
+  }
+
+  select {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px solid var(--ui-border);
+    background: var(--input-bg);
+    color: var(--ink-main);
+    font-family: inherit;
+    font-size: 12px;
+    max-width: 220px;
+    outline: none;
+    transition: border-color 0.2s;
+
+    &:focus {
+      border-color: var(--ink-accent);
+    }
+  }
+}
+
+// ── 规则按钮与展开的规则 chips（展开态落到独立的整行，不挤第一行） ──
+.rvf-rules {
+  grid-area: rules;
+  display: inline-flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
+
+  &.is-open {
+    grid-area: auto;
+    grid-column: 1 / -1;
+    flex-wrap: wrap;
+  }
 }
 
 .rvf-chip {
@@ -278,28 +445,14 @@ function removeChapter(id: string): void {
     }
   }
 
-  // 严重度片激活时着本严重度的色（与统计片一致）
-  &.is-error.is-active {
-    border-color: color-mix(in srgb, var(--rv-sev-error) 55%, var(--divider));
-    background: color-mix(in srgb, var(--rv-sev-error) 10%, transparent);
-    color: var(--rv-sev-error);
-  }
-
-  &.is-warning.is-active {
-    border-color: color-mix(in srgb, var(--rv-sev-warning) 55%, var(--divider));
-    background: color-mix(in srgb, var(--rv-sev-warning) 10%, transparent);
-    color: var(--rv-sev-warning);
-  }
-
   &:focus-visible {
     outline: 2px solid var(--ink-accent);
     outline-offset: 1px;
   }
 }
 
-// 规则 chip 行展开时换行铺开
-.rvf-rules {
-  flex: 1 1 100%;
+.rvf-rules-toggle {
+  border-color: var(--ui-border);
 }
 
 .rvf-rule {
@@ -307,24 +460,27 @@ function removeChapter(id: string): void {
   font-size: 10.5px;
 }
 
+// ── 第二行：关键词（占满） / 清除筛选 / 章节 chips ───────────
 .rvf-kw {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
+  height: 28px;
   color: var(--ink-muted);
 
   input {
-    width: 150px;
-    max-width: 100%;
-    height: 24px;
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+    height: 28px;
     padding: 0 8px;
-    border: 1px solid var(--divider);
+    border: 1px solid var(--ui-border);
     border-radius: 7px;
     background: var(--input-bg);
     color: var(--ink-main);
     font-family: inherit;
-    font-size: 11.5px;
+    font-size: 12px;
 
     &::placeholder {
       color: var(--ink-disabled);
@@ -337,42 +493,16 @@ function removeChapter(id: string): void {
   }
 }
 
-.rvf-sort {
-  display: inline-flex;
-  align-items: center;
-  height: 22px;
-  padding: 0 8px;
-  border: none;
-  border-radius: 6px;
-  background: var(--surface-2);
-  color: var(--ink-sec);
-  font-family: inherit;
-  font-size: 11px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: all 0.15s;
-
-  &.is-active {
-    background: var(--ink-accent-soft);
-    color: var(--ink-accent);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--ink-accent);
-    outline-offset: 1px;
-  }
-}
-
 .rvf-clear {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
-  padding: 0 8px;
-  border: none;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--ui-border);
   border-radius: 7px;
-  background: transparent;
-  color: var(--ink-muted);
+  background: var(--input-bg);
+  color: var(--ink-sec);
   font-family: inherit;
   font-size: 11px;
   white-space: nowrap;
@@ -381,7 +511,7 @@ function removeChapter(id: string): void {
 
   &:hover {
     color: var(--ink-main);
-    background: var(--surface-2);
+    border-color: var(--ink-accent);
   }
 
   &:focus-visible {
@@ -391,7 +521,6 @@ function removeChapter(id: string): void {
 }
 
 .rvf-count {
-  margin-left: auto;
   color: var(--ink-muted);
   white-space: nowrap;
 
@@ -401,10 +530,11 @@ function removeChapter(id: string): void {
 }
 
 .rvf-chapters {
-  flex: 1 1 100%;
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 4px;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -412,7 +542,7 @@ function removeChapter(id: string): void {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 100%;
+  max-width: 160px;
   height: 20px;
   padding: 0 4px 0 8px;
   border: 1px solid color-mix(in srgb, var(--ink-accent) 40%, var(--divider));
@@ -442,6 +572,21 @@ function removeChapter(id: string): void {
   &:hover {
     background: color-mix(in srgb, var(--rv-sev-error) 14%, transparent);
     color: var(--rv-sev-error);
+  }
+}
+
+// ── <560px：折三行（行内对齐，无孤立 chip） ──────────────────
+@container rv (max-width: 559px) {
+  .rv-filters {
+    grid-template-columns: auto auto auto minmax(90px, 1fr) auto;
+    grid-template-areas:
+      'seg . . . sortbox'
+      'volume volume rules rules .'
+      'kw kw kw clear chapters';
+  }
+
+  .rvf-chapters {
+    justify-self: end;
   }
 }
 </style>

@@ -194,19 +194,23 @@ function onChapterClick(c: ReviewChapterDto, e: MouseEvent): void {
         </ul>
       </div>
 
-      <!-- 无法归属：挂在全书末尾；没有这类问题时弱化但仍可点 -->
+      <!-- 无法归属：全书最后一个分组头（与卷头同样式，折叠箭头位留空）；
+           没有这类问题时弱化但仍可点 -->
       <button
         type="button"
-        class="rv-unattributed"
+        class="rv-vol-head rv-unattributed"
         :class="{ 'is-active': review.unattributed, 'is-zero': unattributedCount === 0 }"
         data-action="unattributed"
         :aria-pressed="review.unattributed"
         title="只看归属不到具体章节的问题（再点一次恢复全部）"
         @click="review.setUnattributedOnly(!review.unattributed)"
       >
-        <i class="fa-solid fa-circle-question" />
-        无法归属
-        <span class="num">{{ unattributedCount }}</span>
+        <span
+          class="rv-vol-fold rv-vol-fold--ph"
+          aria-hidden="true"
+        />
+        <span class="rv-vol-name">无法归属</span>
+        <span class="rv-vol-n num">{{ unattributedCount }}</span>
       </button>
     </template>
   </div>
@@ -225,7 +229,7 @@ function onChapterClick(c: ReviewChapterDto, e: MouseEvent): void {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 0 10px 8px;
+  padding: 0 8px 8px; // 与卷头同水平内衬：过滤框与各行对齐同一左右边
   color: var(--ink-muted);
 
   input {
@@ -445,49 +449,27 @@ function onChapterClick(c: ReviewChapterDto, e: MouseEvent): void {
   color: var(--ink-disabled);
 }
 
+// ── 无法归属：全书最后一个分组头（与卷头同样式，不再是虚线卡片） ──
 .rv-unattributed {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: auto;
-  padding: 6px 10px;
-  border: 1px dashed var(--divider);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--ink-sec);
-  font-family: inherit;
-  font-size: 11.5px;
-  cursor: pointer;
-  transition: all 0.15s;
+  margin-top: 4px;
 
-  .num {
-    margin-left: auto;
+  // 折叠箭头位留空：与卷头的名称左缘对齐
+  .rv-vol-fold--ph {
+    cursor: default;
+    pointer-events: none;
+  }
+
+  .rv-vol-n {
     color: var(--ink-muted);
   }
 
-  &:hover {
-    background: var(--surface-2);
-  }
-
-  &.is-active {
-    border-style: solid;
-    border-color: color-mix(in srgb, var(--ink-accent) 55%, var(--divider));
-    background: var(--ink-accent-soft);
+  &.is-active .rv-vol-n {
     color: var(--ink-accent);
-
-    .num {
-      color: var(--ink-accent);
-    }
   }
 
   // 没有无法归属的问题：弱化（仍可点，避免「按钮坏了」的错觉）
   &.is-zero {
     opacity: 0.55;
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--ink-accent);
-    outline-offset: 1px;
   }
 }
 </style>
