@@ -181,6 +181,25 @@ it('首批最多渲染 60 条，底部「显示更多」每次 +60；清单一�
         .includes('is-error'))).toBe(true)
 })
 
+it('清单一变重置分页：筛掉一批后新清单仍长于首批，渲染回到 60 行', async() => {
+    const { root, review, rows } = await mountList(overviewWithIssues(200))
+    const more = () => descendants(root).find(n => n.props['data-action'] === 'show-more')!
+    handler(more(), 'onClick')()
+    await settle()
+    handler(more(), 'onClick')()
+    await settle()
+    expect(rows()).toHaveLength(180) // 手动展开两页：60 → 120 → 180
+
+    // 筛掉 error（i % 4 === 0 共 50 条）：新清单 150 条仍长于首批——
+    // 清单一变必须重置回首批 60；若 shown 停在 180，这里会渲染出全部 150 条
+    review.toggleSeverity('warning')
+    review.toggleSeverity('hint')
+    review.toggleSeverity('info')
+    await settle()
+    expect(review.visible).toHaveLength(150)
+    expect(rows()).toHaveLength(60)
+})
+
 it('点击行 → select(key) 并高亮当前条；meta 里给规则名 / 章节 / 无法归属', async() => {
     const { review, rowOf, rows } = await mountList(REVIEW_OVERVIEW)
     expect(rows()).toHaveLength(REVIEW_OVERVIEW.issues.length)

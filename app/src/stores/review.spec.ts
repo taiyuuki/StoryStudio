@@ -744,6 +744,39 @@ describe('筛选与排序下的游标保持', () => {
         expect(r.currentKey).toBeNull()
         expect(r.scrollAnchorKey).toBeNull()
     })
+
+    it('可见下标与全量下标分叉：按可见下标恢复（钉住发起时的记录方式）', async() => {
+        const { r } = await boot()
+        const p1 = r.load()
+        settle(0, ov([
+            issue('e1', 'error'),
+            issue('e2', 'error'),
+            issue('e3', 'error'),
+            issue('w1', 'warning'),
+            issue('w2', 'warning'),
+            issue('w3', 'warning'),
+        ]))
+        await p1
+        r.toggleSeverity('warning')
+        expect(r.visible.map(i => i.key)).toEqual(['w1', 'w2', 'w3'])
+        r.select('w2') // 可见下标 1，全量下标 4
+        r.setScrollAnchor('w2')
+
+        // 修复 w2 重拉、多出一条警告：按可见下标 1 → 邻条 w3；
+        // 若发起时按全量下标（4）记录，clamp 后会错落到末条 w4
+        const p2 = r.load()
+        settle(1, ov([
+            issue('e1', 'error'),
+            issue('e2', 'error'),
+            issue('w1', 'warning'),
+            issue('w3', 'warning'),
+            issue('w4', 'warning'),
+        ]))
+        await p2
+        expect(r.currentKey).toBe('w3')
+        expect(r.scrollAnchorKey).toBe('w3')
+        expect(r.currentIndex).toBe(1)
+    })
 })
 
 // ── 游标动作 ────────────────────────────────────────────
