@@ -163,10 +163,11 @@ export const useReviewStore = defineStore('review', () => {
             reloadTimer = null
         }
 
-        const previous = overview.value?.issues ?? []
-        const prevIndex = (key: string | null) => previous.findIndex(issue => issue.key === key)
-        const currentIndexBefore = prevIndex(currentKey.value)
-        const anchorIndexBefore = prevIndex(scrollAnchorKey.value)
+        // 游标恢复按「可见清单」（已应用筛选与排序）的下标走：发起时同步记下
+        // 当时可见清单里的位置，回执落地后在「新数据的可见清单」里恢复——按
+        // 全量清单下标恢复会在筛选后错位（全量下标可能对应被筛掉的条目）
+        const currentIndexBefore = visible.value.findIndex(issue => issue.key === currentKey.value)
+        const anchorIndexBefore = visible.value.findIndex(issue => issue.key === scrollAnchorKey.value)
         loading.value = true
         try {
             const data = await api.reviewOverview(project)
@@ -175,16 +176,20 @@ export const useReviewStore = defineStore('review', () => {
             error.value = ''
             stale.value = !freshCompile()
 
-            // 已解决的问题消失后保持连续审稿位置：key 还在就原样保留；不在了就
-            // 落到同一位置的条目上（清单变短则落到末条；清空则置空）
-            const keys = data.issues.map(issue => issue.key)
-            const settle = (key: string | null, indexBefore: number): string | null => {
+            // 已解决的问题消失后保持连续审稿位置（按可见清单恢复）：key 仍在
+            // 可见清单就原样保留；不在且发起时可见（下标 ≥ 0）就落到新可见清单
+            // 的同一位置（变短落末条、清空置 null）；发起时就不可见（被筛掉 /
+            // 不是可见行）且新可见清单里也没有，保持原值不乱跳
+            const settled = (key: string | null, indexBefore: number): string | null => {
                 if (!key) return key
+                const list = visible.value
+                if (list.some(issue => issue.key === key)) return key
+                if (indexBefore < 0) return key
 
-                return keys.includes(key) ? key : keys[Math.min(Math.max(indexBefore, 0), keys.length - 1)] ?? null
+                return list[Math.min(indexBefore, list.length - 1)]?.key ?? null
             }
-            currentKey.value = settle(currentKey.value, currentIndexBefore)
-            scrollAnchorKey.value = settle(scrollAnchorKey.value, anchorIndexBefore)
+            currentKey.value = settled(currentKey.value, currentIndexBefore)
+            scrollAnchorKey.value = settled(scrollAnchorKey.value, anchorIndexBefore)
         }
         catch(err) {
 
