@@ -55,18 +55,19 @@ function onKeydown(e: KeyboardEvent): void {
     tabindex="-1"
     @keydown="onKeydown"
   >
-    <!-- 顶栏：标题 + 统计 + 动作 -->
+    <!-- 顶栏：标题 + 书名 + 说明 ｜ 统计 ｜ 动作，压成一条紧凑栏（高约 56px；
+         中间统计放不下时整组折到第二行，仍是无边框文字项的轻量语言） -->
     <header class="rv-top">
-      <div class="rv-title-row">
-        <button
-          type="button"
-          class="ink-btn ink-btn--sm rv-tree-toggle"
-          data-action="tree-toggle"
-          title="展开 / 收起章节树"
-          @click="treeOpen = !treeOpen"
-        >
-          <i class="fa-solid fa-list-ul" /> 章节
-        </button>
+      <button
+        type="button"
+        class="ink-btn ink-btn--sm rv-tree-toggle"
+        data-action="tree-toggle"
+        title="展开 / 收起章节树"
+        @click="treeOpen = !treeOpen"
+      >
+        <i class="fa-solid fa-list-ul" /> 章节
+      </button>
+      <div class="rv-title-group">
         <h2 class="rv-title">
           全书审稿
         </h2>
@@ -82,34 +83,37 @@ function onKeydown(e: KeyboardEvent): void {
           <p>这里集中检查全书<b>未解决且未被忽略</b>的问题，与右栏诊断面板同口径；统计、归属与修复建议都来自最近一次编译。</p>
           <p>修订正文后点「重新检查」重跑全书；单条忽略的例外可在详情底部展开查看与恢复。点「定位正文」会收起工作台、直接跳到相关段落。</p>
         </HelpTip>
-        <div class="rv-actions">
-          <button
-            type="button"
-            class="ink-btn ink-btn--sm"
-            data-action="refresh"
-            title="重新编译并拉取全书检查结果"
-            :disabled="review.loading"
-            @click="void review.refresh()"
-          >
-            <i :class="review.loading ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-rotate'" />
-            重新检查
-          </button>
-          <ReviewExportButton
-            :visible-keys="review.visible.map(i => i.key)"
-            :has-filter="review.hasFilter"
-          />
-          <button
-            type="button"
-            class="ink-btn ink-btn--sm"
-            data-action="close"
-            title="收起审稿工作台，回到正文（Esc 也可关闭）"
-            @click="ui.reviewOpen = false"
-          >
-            关闭
-          </button>
-        </div>
       </div>
-      <ReviewStats v-if="review.overview" />
+      <ReviewStats
+        v-if="review.overview"
+        class="rv-stats-box"
+      />
+      <div class="rv-actions">
+        <button
+          type="button"
+          class="ink-btn ink-btn--sm"
+          data-action="refresh"
+          title="重新编译并拉取全书检查结果"
+          :disabled="review.loading"
+          @click="void review.refresh()"
+        >
+          <i :class="review.loading ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-rotate'" />
+          重新检查
+        </button>
+        <ReviewExportButton
+          :visible-keys="review.visible.map(i => i.key)"
+          :has-filter="review.hasFilter"
+        />
+        <button
+          type="button"
+          class="ink-btn ink-btn--sm"
+          data-action="close"
+          title="收起审稿工作台，回到正文（Esc 也可关闭）"
+          @click="ui.reviewOpen = false"
+        >
+          关闭
+        </button>
+      </div>
     </header>
 
     <!-- 刷新失败但旧数据还在：横幅说明「下面还是修改前的内容」，不遮挡内容 -->
@@ -222,23 +226,26 @@ function onKeydown(e: KeyboardEvent): void {
         </div>
 
         <template v-else>
-          <div class="rv-list-col">
-            <ReviewFilters />
-            <!-- 全书干净：空状态（章节树照常显示，全部标无问题） -->
-            <div
-              v-if="isEmpty"
-              class="rv-state"
-              data-state="empty"
-            >
-              <i class="fa-solid fa-circle-check" />
-              <p>很好，全书没有未解决的问题</p>
+          <!-- 筛选条横跨清单 + 详情（任何宽度都不会被挤进窄列而溢出） -->
+          <ReviewFilters class="rv-filter-row" />
+          <div class="rv-columns">
+            <div class="rv-list-col">
+              <!-- 全书干净：空状态（章节树照常显示，全部标无问题） -->
+              <div
+                v-if="isEmpty"
+                class="rv-state"
+                data-state="empty"
+              >
+                <i class="fa-solid fa-circle-check" />
+                <p>很好，全书没有未解决的问题</p>
+              </div>
+              <ReviewIssueList v-else />
             </div>
-            <ReviewIssueList v-else />
+            <ReviewIssueDetail
+              v-if="!isEmpty"
+              class="rv-detail-col"
+            />
           </div>
-          <ReviewIssueDetail
-            v-if="!isEmpty"
-            class="rv-detail-col"
-          />
         </template>
       </div>
     </div>
@@ -247,8 +254,16 @@ function onKeydown(e: KeyboardEvent): void {
 
 <style scoped lang="scss">
 // 盖在中央栏上：高于伏笔看板（6）、低于整章阅读（120）。作为覆盖层要撑满父容器
-// （inset: 0）；container-type 让窄栏条件跟「中央栏实际宽度」走（窗口宽度不算数：
-// 右栏展开后中央栏可能只有 300 多 px），只作用于后代
+// （inset: 0）；container-type 让断点跟「中央栏实际宽度」走（窗口宽度不算数：
+// 右栏展开后 1440 的窗口中央栏只剩 ~790px），只作用于后代。
+// 三档布局（按中央栏容器宽）：
+// - 基础（720–999px）：两栏——章节树收进「章节」按钮（抽屉覆盖在内容上），
+//   清单 1fr ｜ 详情 1fr，各 min 320px；
+// - ≥1000px：三栏——树固定 240px 常驻，清单 1fr（min 380px），详情固定 440px
+//   （min 380 / max 480）；
+// - <720px：上下两段——清单在上（max-height 55%）、详情在下，树仍是抽屉。
+// 筛选条在三档里都横跨清单 + 详情（rv-main 纵向的第一行），宽度 ≈ 中央栏或
+// 中央栏 − 240（三栏），任何宽度都不会被挤进窄列而横向溢出。
 .rv-view {
   position: absolute;
   inset: 0;
@@ -275,33 +290,35 @@ function onKeydown(e: KeyboardEvent): void {
   outline: none;
 }
 
-// ── 顶栏 ──────────────────────────────────────────────────
+// ── 顶栏：一条紧凑栏（高约 56px），语言与时间线顶栏同源 ──────
 .rv-top {
   flex-shrink: 0;
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 10px 14px 8px;
-  border-bottom: 1px solid var(--divider);
-  background: color-mix(in srgb, var(--surface-1) 60%, transparent);
-}
-
-.rv-title-row {
-  display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 10px;
+  gap: 2px 14px;
+  min-height: 56px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface-1) 55%, transparent);
+}
+
+.rv-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 
-// 章节树抽屉开关：只在极窄中央栏（≤560px）出现
+// 章节树抽屉开关：两栏 / 上下两段模式（<1180px）出现
 .rv-tree-toggle {
-  display: none;
+  display: inline-flex;
+  flex-shrink: 0;
 }
 
 .rv-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.14em;
   color: var(--ink-main);
@@ -310,11 +327,18 @@ function onKeydown(e: KeyboardEvent): void {
 
 .rv-book {
   min-width: 0;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--ink-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+// 统计条占中间：整组放不下时折到第二行（内部仍是轻量文字项）
+.rv-stats-box {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: center;
 }
 
 .rv-actions {
@@ -323,6 +347,7 @@ function onKeydown(e: KeyboardEvent): void {
   align-items: center;
   gap: 6px;
   margin-left: auto;
+  flex-shrink: 0;
 }
 
 .ink-btn:disabled {
@@ -336,7 +361,7 @@ function onKeydown(e: KeyboardEvent): void {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
-  padding: 6px 14px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--divider);
   color: var(--state-danger);
   background: color-mix(in srgb, var(--state-danger) 8%, transparent);
@@ -360,7 +385,7 @@ function onKeydown(e: KeyboardEvent): void {
   align-items: center;
   gap: 7px;
   margin: 0;
-  padding: 6px 14px;
+  padding: 6px 12px;
   color: var(--ink-muted);
   font-size: 11.5px;
 }
@@ -376,7 +401,7 @@ function onKeydown(e: KeyboardEvent): void {
   align-items: center;
   gap: 7px;
   width: 100%;
-  padding: 6px 14px;
+  padding: 6px 12px;
   border: none;
   background: transparent;
   color: var(--state-warning);
@@ -402,7 +427,7 @@ function onKeydown(e: KeyboardEvent): void {
 
 .rv-warn-list {
   margin: 0;
-  padding: 2px 14px 8px 34px;
+  padding: 2px 12px 8px 33px;
   font-size: 11.5px;
   color: var(--ink-sec);
 
@@ -411,7 +436,7 @@ function onKeydown(e: KeyboardEvent): void {
   }
 }
 
-// ── 主体三栏 ──────────────────────────────────────────────
+// ── 主体：基础（720–999px）= 两栏，树是抽屉 ─────────────────
 .rv-body {
   flex: 1;
   min-height: 0;
@@ -420,35 +445,63 @@ function onKeydown(e: KeyboardEvent): void {
 }
 
 .rv-tree-col {
-  width: 240px;
-  flex-shrink: 0;
-  min-height: 0;
-  padding: 10px 0 10px 12px;
-  border-right: 1px solid var(--divider);
-  display: flex;
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: min(260px, 78%);
+  z-index: 2;
+  background: var(--surface-solid);
+  box-shadow: var(--ui-shadow, 0 6px 24px rgba(0, 0, 0, 0.12));
+  padding: 10px 10px 10px 12px;
+  display: none;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden; // 树根已被约束到列宽，这里兜底：内容再超也裁在列内，不外溢
 }
 
+.rv-body.is-tree-open .rv-tree-col {
+  display: flex;
+}
+
+// rv-main 纵向：筛选条先占满整行（横跨清单 + 详情，任何宽度都不会被挤进窄列
+// 而溢出），下面才是清单 | 详情的两栏（或 <720px 的上下两段）
 .rv-main {
   flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  gap: 12px;
-  padding: 8px 14px 12px;
-}
-
-.rv-list-col {
-  flex: 1 1 55%;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
 }
 
+// 筛选条整行：左右内边距与顶栏对齐，底部 1px 分隔
+.rv-filter-row {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--divider);
+  padding: 8px 12px 10px;
+}
+
+.rv-columns {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+// 清单与详情之间用 1px 竖线分隔，不再套内层卡片边框
+.rv-list-col {
+  flex: 1 1 0;
+  min-width: 320px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 12px 12px;
+}
+
 .rv-detail-col {
-  flex: 1 1 45%;
-  max-width: 46%;
+  flex: 1 1 0;
+  min-width: 320px;
+  max-width: 480px;
+  min-height: 0;
+  border-left: 1px solid var(--divider);
+  padding: 8px 12px 12px;
 }
 
 // ── 整屏状态（加载 / 失败 / 无数据 / 全书干净） ──────────────
@@ -487,44 +540,55 @@ function onKeydown(e: KeyboardEvent): void {
   color: var(--ink-muted);
 }
 
-// ── 窄中央栏：详情移到列表下方（上下两段） ───────────────────
-@container rv (max-width: 760px) {
-  .rv-main {
+// ── ≥1000px：三栏。树常驻固定 240px，清单吃剩余（min 380），详情固定 440 ──
+// 最小可容纳 240 + 380 + 380 = 1000（1000 整时详情收缩到 min 380）；默认窗口
+// 1440、右栏收起时中央栏 1120 → 树 240 / 清单 ~440 / 详情 ~440
+@container rv (min-width: 1000px) {
+  .rv-tree-toggle {
+    display: none;
+  }
+
+  .rv-tree-col {
+    position: static;
+    width: 240px;
+    flex-shrink: 0;
+    display: flex;
+    box-shadow: none;
+    border-right: 1px solid var(--divider);
+    overflow: hidden; // 与抽屉模式同款兜底：树内容裁在 240px 列内
+  }
+
+  .rv-list-col {
+    min-width: 380px;
+  }
+
+  .rv-detail-col {
+    flex: 0 0 440px;
+    min-width: 380px;
+    max-width: 480px;
+  }
+}
+
+// ── <720px：上下两段。清单在上（max-height 55%），详情在下 ────
+@container rv (max-width: 719px) {
+  .rv-columns {
     flex-direction: column;
     overflow-y: auto;
   }
 
   .rv-list-col {
     flex: 0 0 auto;
+    min-width: 0;
     max-height: 55%;
   }
 
   .rv-detail-col {
     flex: 1 1 auto;
+    min-width: 0;
     max-width: none;
-    max-height: none;
-  }
-}
-
-// ── 极窄：章节树收成抽屉，按钮展开 ──────────────────────────
-@container rv (max-width: 560px) {
-  .rv-tree-toggle {
-    display: inline-flex;
-  }
-
-  .rv-tree-col {
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: min(260px, 78%);
-    z-index: 2;
-    background: var(--surface-solid);
-    box-shadow: var(--ui-shadow, 0 6px 24px rgba(0, 0, 0, 0.12));
-    padding: 10px 0 10px 12px;
-    display: none;
-  }
-
-  .rv-body.is-tree-open .rv-tree-col {
-    display: flex;
+    border-left: none;
+    border-top: 1px solid var(--divider);
+    padding: 10px 12px 12px;
   }
 }
 </style>

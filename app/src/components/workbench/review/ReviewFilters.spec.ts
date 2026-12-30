@@ -94,7 +94,7 @@ async function settle(): Promise<void> {
     await nextTick()
 }
 
-async function mountFilters() {
+async function mountFilters(overview: typeof REVIEW_OVERVIEW = REVIEW_OVERVIEW) {
 
     // 真实 ui store 需要 document（applyTheme 改 classList）；workspace 建 store 时
     // 就会连带建 ui，必须在任何 store 之前静默。不能在模块加载期 stub：vue 的
@@ -103,7 +103,7 @@ async function mountFilters() {
     const pinia = createPinia()
     setActivePinia(pinia)
     const review = useReviewStore()
-    review.overview = REVIEW_OVERVIEW
+    review.overview = overview
     const root = new HostNode('root')
     const app = renderer.createApp(ReviewFilters)
     app.use(pinia)
@@ -136,7 +136,7 @@ afterEach(() => {
     vi.useRealTimers()
 })
 
-it('严重度 / 卷 chip 各自落到 store 的对应筛选', async() => {
+it('严重度 / 卷分段各自落到 store 的对应筛选', async() => {
     const { root, review } = await mountFilters()
 
     handler(byFilter(root, 'sev:error'), 'onClick')()
@@ -151,6 +151,38 @@ it('严重度 / 卷 chip 各自落到 store 的对应筛选', async() => {
 
     handler(byFilter(root, 'volume:0'), 'onClick')() // 未分卷也在选项里
     expect(review.volumes).toEqual([1, 0])
+})
+
+it('卷多于三个时收进多选下拉：选中集合写回 volumes，与 toggleVolume 等价', async() => {
+    const many = JSON.parse(JSON.stringify(REVIEW_OVERVIEW)) as typeof REVIEW_OVERVIEW
+    const counts = { error: 0, warning: 0, hint: 0, info: 0, total: 0 }
+    many.volumes = [
+        { order: 1, name: '第一卷·风起', counts: { ...counts }, chapterCount: 1 },
+        { order: 2, name: '第二卷·云涌', counts: { ...counts }, chapterCount: 1 },
+        { order: 3, name: '第三卷·潮生', counts: { ...counts }, chapterCount: 1 },
+        { order: 4, name: '第四卷·归墟', counts: { ...counts }, chapterCount: 1 },
+        { order: 0, name: '未分卷', counts: { ...counts }, chapterCount: 1 },
+    ]
+    const { root, review } = await mountFilters(many)
+
+    // 分段按钮退场，出现带「卷」标签的 multiple select
+    expect(byFilter(root, 'volume:1'), '多于三卷时不再是分段按钮').toBeUndefined()
+    const select = byFilter(root, 'volume-select')!
+    expect(select).toBeDefined()
+    expect('multiple' in select.props).toBe(true) // 多选语义（编译产物里布尔属性记为空串）
+    expect(select.props['aria-label']).toContain('多选')
+
+    // 选中两卷：集合写回（顺序跟 overview.volumes，不跟点选顺序）
+    handler(select, 'onChange')({ target: { selectedOptions: [{ value: '0' }, { value: '1' }] } })
+    expect(review.volumes).toEqual([1, 0])
+
+    // 取消一卷（等价 toggleVolume 的「再点取消」）：只剩卷一
+    handler(select, 'onChange')({ target: { selectedOptions: [{ value: '1' }] } })
+    expect(review.volumes).toEqual([1])
+
+    // 全不选 = 不限卷
+    handler(select, 'onChange')({ target: { selectedOptions: [] } })
+    expect(review.volumes).toEqual([])
 })
 
 it('规则 chip 收在展开行里：展开后显示名称与计数，点击 toggleRule', async() => {
@@ -193,6 +225,29 @@ it('关键词 250ms 防抖后才进 store；清除筛选取消在途防抖并同
     await vi.advanceTimersByTimeAsync(300)
     expect(review.keyword).toBe('')
     expect(String(byFilter(root, 'keyword').props.value)).toBe('')
+})
+
+it('无筛选时关键词框占满第二行整行；有筛选后让位给清除按钮与章节 chips', async() => {
+    const { root, review } = await mountFilters()
+    const kwLabel = () =>
+        descendants(root).find(n => String(n.props.class ?? '').split(/\s+/)
+            .includes('rvf-kw'))!
+
+    // 无筛选：清除按钮与章节 chips 都不渲染，关键词框延伸到右边缘（is-full）
+    expect(byFilter(root, 'clear')).toBeUndefined()
+    expect(String(kwLabel().props.class).split(/\s+/)).toContain('is-full')
+
+    // 有筛选：清除按钮出现，关键词框让出右侧（is-full 摘除）
+    review.toggleSeverity('error')
+    await settle()
+    expect(byFilter(root, 'clear')).toBeDefined()
+    expect(String(kwLabel().props.class).split(/\s+/)).not.toContain('is-full')
+
+    // 选中章节也占第二行右侧：同样不让关键词框满行
+    review.resetFilters()
+    review.setChapters(['ch_1'])
+    await settle()
+    expect(String(kwLabel().props.class).split(/\s+/)).not.toContain('is-full')
 })
 
 it('排序切换改 sort；visible 顺序随之变化', async() => {

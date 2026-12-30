@@ -240,8 +240,8 @@ function locText(issue: ReviewIssueDto): string {
   gap: 8px;
   width: 100%;
   padding: 7px 9px;
-  border: 1px solid transparent;
-  border-radius: 9px;
+  border: none;
+  border-radius: 7px;
   background: transparent;
   color: var(--ink-sec);
   font-family: inherit;
@@ -268,8 +268,9 @@ function locText(issue: ReviewIssueDto): string {
     background: var(--surface-2);
   }
 
+  // 当前条：左侧 2px 强调色竖条 + 轻底色（不画整圈边框，不用大面积色块）
   &.is-current {
-    border-color: color-mix(in srgb, var(--ink-accent) 50%, var(--divider));
+    box-shadow: inset 2px 0 0 var(--ink-accent);
     background: var(--ink-accent-soft);
   }
 

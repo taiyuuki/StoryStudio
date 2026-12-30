@@ -53,13 +53,14 @@ function isActive(sev: ReviewSeverity): boolean {
 </template>
 
 <style scoped lang="scss">
-// 严重度着色统一走 ReviewView 根上的 CSS 变量（继承穿透组件边界），两级主题换色不用改这里
+// 严重度着色统一走 ReviewView 根上的 CSS 变量（继承穿透组件边界），两级主题换色不用改这里。
+// 视觉对齐时间线统计条 .tls-item：无边框文字项、透明底、激活 accent，弱「盒子感」
 .rv-stats {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 6px;
-  padding: 4px 0 0;
+  gap: 0 2px;
+  min-width: 0;
   font-size: 11.5px;
   color: var(--ink-muted);
 }
@@ -69,10 +70,10 @@ function isActive(sev: ReviewSeverity): boolean {
   align-items: center;
   gap: 4px;
   padding: 2px 8px;
-  border: 1px solid var(--divider);
+  border: none;
   border-radius: 7px;
   background: transparent;
-  color: var(--ink-sec);
+  color: var(--ink-muted);
   font-family: inherit;
   font-size: 11.5px;
   cursor: pointer;
@@ -80,7 +81,7 @@ function isActive(sev: ReviewSeverity): boolean {
   white-space: nowrap;
 
   .num {
-    color: var(--ink-muted);
+    color: var(--ink-sec);
   }
 
   &:hover {
@@ -88,18 +89,17 @@ function isActive(sev: ReviewSeverity): boolean {
     color: var(--ink-main);
   }
 
-  // 激活态着本严重度的色：一眼看出在看哪一级
+  // 激活态用强调色轻底（同 .tls-item 的 is-active），一眼看出在看哪一级
   &.is-active {
-    border-color: color-mix(in srgb, var(--rv-sev-current) 55%, var(--divider));
-    background: color-mix(in srgb, var(--rv-sev-current) 10%, transparent);
-    color: var(--rv-sev-current);
+    background: var(--ink-accent-soft);
+    color: var(--rv-sev-current, var(--ink-accent));
 
     .num {
-      color: var(--rv-sev-current);
+      color: var(--rv-sev-current, var(--ink-accent));
     }
   }
 
-  // 各片自己的严重度变量：激活态按片取色
+  // 各片自己的严重度变量：激活态按片取色（提示 / 信息退回强调色，保持可读）
   &.is-error.is-active {
     --rv-sev-current: var(--rv-sev-error);
   }
@@ -122,9 +122,8 @@ function isActive(sev: ReviewSeverity): boolean {
   }
 }
 
-// 「已忽略」不是筛选，只是计数展示：虚线框弱化
+// 「已忽略」不是筛选，只是计数展示：不可点、不着激活底
 .rv-chip--static {
-  border-style: dashed;
   color: var(--ink-muted);
   cursor: default;
 
@@ -135,12 +134,32 @@ function isActive(sev: ReviewSeverity): boolean {
 }
 
 .rv-total {
-  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
   color: var(--ink-muted);
   white-space: nowrap;
 
   .num {
     color: var(--ink-sec);
+  }
+}
+
+// 窄中央栏（<900px）下顶栏要尽量保住单行：统计里的「共 N 条」与筛选行右端
+// 的计数重复，这里隐藏并收紧统计项，让标题 + 统计 + 动作挤得进一行；
+// 仍放不下时整组折行（折行后动作右对齐，顶栏样式承担）
+@container rv (max-width: 899px) {
+  .rv-total {
+    display: none;
+  }
+
+  .rv-stats {
+    gap: 0 1px;
+  }
+
+  .rv-chip {
+    padding: 2px 6px;
   }
 }
 </style>
