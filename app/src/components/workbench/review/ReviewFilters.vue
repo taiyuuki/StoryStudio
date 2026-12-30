@@ -216,7 +216,10 @@ function removeChapter(id: string): void {
     </div>
 
     <!-- 第二行：关键词（占满剩余宽度） -->
-    <label class="rvf-kw">
+    <label
+      class="rvf-kw"
+      :class="{ 'is-full': !review.hasFilter && review.chapters.length === 0 }"
+    >
       <i class="fa-solid fa-magnifying-glass" />
       <input
         type="search"
@@ -266,8 +269,10 @@ function removeChapter(id: string): void {
 </template>
 
 <style scoped lang="scss">
-// 固定槽位的两行 grid（<560px 折三行）；行内 nowrap，不出现孤立 chip。
-// 控件视觉沿用时间线筛选行 .tlf-item / .tlf-scope 的语言
+// 固定槽位的两行 grid（筛选条横跨清单 + 详情，宽度 ≈ 中央栏或中央栏 − 240；
+// <720px 折三行）；行内 nowrap，不出现孤立 chip。边框与左右内边距由接入层的
+// .rv-filter-row（横跨整行）承担，这里只管槽位。控件视觉沿用时间线筛选行
+// .tlf-item / .tlf-scope 的语言
 .rv-filters {
   flex-shrink: 0;
   display: grid;
@@ -277,8 +282,6 @@ function removeChapter(id: string): void {
     'kw kw kw kw clear chapters';
   align-items: center;
   gap: 6px 8px;
-  padding: 8px 0 10px;
-  border-bottom: 1px solid var(--divider);
   font-size: 11.5px;
   min-width: 0;
 }
@@ -469,6 +472,12 @@ function removeChapter(id: string): void {
   height: 28px;
   color: var(--ink-muted);
 
+  // 「清除筛选」与章节 chips 都不出现（无筛选）时，关键词框一直延伸到右边缘，
+  // 不在第二行右侧留空
+  &.is-full {
+    grid-column: 1 / -1;
+  }
+
   input {
     flex: 1;
     min-width: 0;
@@ -575,8 +584,9 @@ function removeChapter(id: string): void {
   }
 }
 
-// ── <560px：折三行（行内对齐，无孤立 chip） ──────────────────
-@container rv (max-width: 559px) {
+// ── <720px：折三行（行内对齐，无孤立 chip）。此时处于上下两段档，筛选条宽
+// ≈ 中央栏，第一行的约 620px 两行布局放不下，整档折三行 ──────────────
+@container rv (max-width: 719px) {
   .rv-filters {
     grid-template-columns: auto auto auto minmax(90px, 1fr) auto;
     grid-template-areas:

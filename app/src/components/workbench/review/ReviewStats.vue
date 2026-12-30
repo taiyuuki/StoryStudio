@@ -145,4 +145,21 @@ function isActive(sev: ReviewSeverity): boolean {
     color: var(--ink-sec);
   }
 }
+
+// 窄中央栏（<900px）下顶栏要尽量保住单行：统计里的「共 N 条」与筛选行右端
+// 的计数重复，这里隐藏并收紧统计项，让标题 + 统计 + 动作挤得进一行；
+// 仍放不下时整组折行（折行后动作右对齐，顶栏样式承担）
+@container rv (max-width: 899px) {
+  .rv-total {
+    display: none;
+  }
+
+  .rv-stats {
+    gap: 0 1px;
+  }
+
+  .rv-chip {
+    padding: 2px 6px;
+  }
+}
 </style>

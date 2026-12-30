@@ -227,6 +227,29 @@ it('关键词 250ms 防抖后才进 store；清除筛选取消在途防抖并同
     expect(String(byFilter(root, 'keyword').props.value)).toBe('')
 })
 
+it('无筛选时关键词框占满第二行整行；有筛选后让位给清除按钮与章节 chips', async() => {
+    const { root, review } = await mountFilters()
+    const kwLabel = () =>
+        descendants(root).find(n => String(n.props.class ?? '').split(/\s+/)
+            .includes('rvf-kw'))!
+
+    // 无筛选：清除按钮与章节 chips 都不渲染，关键词框延伸到右边缘（is-full）
+    expect(byFilter(root, 'clear')).toBeUndefined()
+    expect(String(kwLabel().props.class).split(/\s+/)).toContain('is-full')
+
+    // 有筛选：清除按钮出现，关键词框让出右侧（is-full 摘除）
+    review.toggleSeverity('error')
+    await settle()
+    expect(byFilter(root, 'clear')).toBeDefined()
+    expect(String(kwLabel().props.class).split(/\s+/)).not.toContain('is-full')
+
+    // 选中章节也占第二行右侧：同样不让关键词框满行
+    review.resetFilters()
+    review.setChapters(['ch_1'])
+    await settle()
+    expect(String(kwLabel().props.class).split(/\s+/)).not.toContain('is-full')
+})
+
 it('排序切换改 sort；visible 顺序随之变化', async() => {
     const { root, review } = await mountFilters()
 

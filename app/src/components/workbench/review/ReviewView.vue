@@ -226,23 +226,26 @@ function onKeydown(e: KeyboardEvent): void {
         </div>
 
         <template v-else>
-          <div class="rv-list-col">
-            <ReviewFilters />
-            <!-- 全书干净：空状态（章节树照常显示，全部标无问题） -->
-            <div
-              v-if="isEmpty"
-              class="rv-state"
-              data-state="empty"
-            >
-              <i class="fa-solid fa-circle-check" />
-              <p>很好，全书没有未解决的问题</p>
+          <!-- 筛选条横跨清单 + 详情（任何宽度都不会被挤进窄列而溢出） -->
+          <ReviewFilters class="rv-filter-row" />
+          <div class="rv-columns">
+            <div class="rv-list-col">
+              <!-- 全书干净：空状态（章节树照常显示，全部标无问题） -->
+              <div
+                v-if="isEmpty"
+                class="rv-state"
+                data-state="empty"
+              >
+                <i class="fa-solid fa-circle-check" />
+                <p>很好，全书没有未解决的问题</p>
+              </div>
+              <ReviewIssueList v-else />
             </div>
-            <ReviewIssueList v-else />
+            <ReviewIssueDetail
+              v-if="!isEmpty"
+              class="rv-detail-col"
+            />
           </div>
-          <ReviewIssueDetail
-            v-if="!isEmpty"
-            class="rv-detail-col"
-          />
         </template>
       </div>
     </div>
@@ -254,11 +257,13 @@ function onKeydown(e: KeyboardEvent): void {
 // （inset: 0）；container-type 让断点跟「中央栏实际宽度」走（窗口宽度不算数：
 // 右栏展开后 1440 的窗口中央栏只剩 ~790px），只作用于后代。
 // 三档布局（按中央栏容器宽）：
-// - 基础（720–1180px）：两栏——章节树收进「章节」按钮（抽屉覆盖在内容上），
+// - 基础（720–999px）：两栏——章节树收进「章节」按钮（抽屉覆盖在内容上），
 //   清单 1fr ｜ 详情 1fr，各 min 320px；
-// - ≥1180px：三栏——树固定 240px 常驻，清单 1fr（min 380px），详情固定 440px
+// - ≥1000px：三栏——树固定 240px 常驻，清单 1fr（min 380px），详情固定 440px
 //   （min 380 / max 480）；
 // - <720px：上下两段——清单在上（max-height 55%）、详情在下，树仍是抽屉。
+// 筛选条在三档里都横跨清单 + 详情（rv-main 纵向的第一行），宽度 ≈ 中央栏或
+// 中央栏 − 240（三栏），任何宽度都不会被挤进窄列而横向溢出。
 .rv-view {
   position: absolute;
   inset: 0;
@@ -431,7 +436,7 @@ function onKeydown(e: KeyboardEvent): void {
   }
 }
 
-// ── 主体：基础（720–1180px）= 两栏，树是抽屉 ─────────────────
+// ── 主体：基础（720–999px）= 两栏，树是抽屉 ─────────────────
 .rv-body {
   flex: 1;
   min-height: 0;
@@ -456,12 +461,27 @@ function onKeydown(e: KeyboardEvent): void {
   display: flex;
 }
 
+// rv-main 纵向：筛选条先占满整行（横跨清单 + 详情，任何宽度都不会被挤进窄列
+// 而溢出），下面才是清单 | 详情的两栏（或 <720px 的上下两段）
 .rv-main {
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
-  gap: 0;
+  flex-direction: column;
+}
+
+// 筛选条整行：左右内边距与顶栏对齐，底部 1px 分隔
+.rv-filter-row {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--divider);
+  padding: 8px 12px 10px;
+}
+
+.rv-columns {
+  flex: 1;
+  min-height: 0;
+  display: flex;
 }
 
 // 清单与详情之间用 1px 竖线分隔，不再套内层卡片边框
@@ -519,8 +539,10 @@ function onKeydown(e: KeyboardEvent): void {
   color: var(--ink-muted);
 }
 
-// ── ≥1180px：三栏。树常驻固定 240px，清单吃剩余（min 380），详情固定 440 ──
-@container rv (min-width: 1180px) {
+// ── ≥1000px：三栏。树常驻固定 240px，清单吃剩余（min 380），详情固定 440 ──
+// 最小可容纳 240 + 380 + 380 = 1000（1000 整时详情收缩到 min 380）；默认窗口
+// 1440、右栏收起时中央栏 1120 → 树 240 / 清单 ~440 / 详情 ~440
+@container rv (min-width: 1000px) {
   .rv-tree-toggle {
     display: none;
   }
@@ -547,7 +569,7 @@ function onKeydown(e: KeyboardEvent): void {
 
 // ── <720px：上下两段。清单在上（max-height 55%），详情在下 ────
 @container rv (max-width: 719px) {
-  .rv-main {
+  .rv-columns {
     flex-direction: column;
     overflow-y: auto;
   }
