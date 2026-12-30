@@ -779,6 +779,168 @@ describe('筛选与排序下的游标保持', () => {
     })
 })
 
+// ── 回执延迟期间的游标恢复 ──────────────────────────────
+
+// 位置记录在回执守卫放行后、替换总览前：等待期间选中 / 改筛选 / 改排序 /
+// 滚动锚点都按那一刻的可见清单记下，不能拿发起时的旧位置恢复
+describe('回执延迟期间的游标恢复', () => {
+    it('等待期间切换选中：新选中的条目被解决后落到新可见清单同下标，不跳回发起时的旧条', async() => {
+        const { r } = await boot()
+        const p1 = r.load()
+        settle(0, ov([
+            issue('w1', 'warning'),
+            issue('w2', 'warning'),
+            issue('w3', 'warning'),
+            issue('w4', 'warning'),
+            issue('w5', 'warning'),
+            issue('w6', 'warning'),
+            issue('w7', 'warning'),
+        ]))
+        await p1
+        r.toggleSeverity('warning')
+        r.select('w2') // 发起时可见第 2 条
+
+        // 回执挂起期间用户改选第 6 条；回执里 w6 已被解决
+        const p2 = r.load()
+        r.select('w6')
+        settle(1, ov([
+            issue('w1', 'warning'),
+            issue('w2', 'warning'),
+            issue('w3', 'warning'),
+            issue('w4', 'warning'),
+            issue('w5', 'warning'),
+            issue('w7', 'warning'),
+        ]))
+        await p2
+        expect(r.currentKey).toBe('w7') // w6 的可见下标 5 → 新清单同位置；按发起时下标 1 会跳回 w2
+        expect(r.currentIndex).toBe(5)
+    })
+
+    it('发起时未选中、等待期间选中：被解决后落到同下标邻条（详情不空白）', async() => {
+        const { r } = await boot()
+        const p1 = r.load()
+        settle(0, ov([
+            issue('w1', 'warning'),
+            issue('w2', 'warning'),
+            issue('w3', 'warning'),
+            issue('w4', 'warning'),
+        ]))
+        await p1
+
+        // 发起时没有选中任何问题
+        const p2 = r.load()
+        r.select('w3') // 等待期间才选中
+        settle(1, ov([
+            issue('w1', 'warning'),
+            issue('w2', 'warning'),
+            issue('w4', 'warning'),
+            issue('w5', 'warning'),
+        ]))
+        await p2
+        expect(r.currentKey).toBe('w4') // w3 消失：按记录下标 2 落到邻条；按发起时下标（-1）会保持已解决的 key
+        expect(r.currentIndex).toBe(2)
+    })
+
+    it('等待期间切换筛选：按最新筛选的可见清单算（可见保留；被筛掉且已解决则保持原值不乱跳）', async() => {
+        const { r } = await boot()
+        const p1 = r.load()
+        settle(0, ov([K1, issue('w1', 'warning'), issue('w2', 'warning')]))
+        await p1
+        r.select('w2')
+
+        // 等待期间切到「只看警告」：当前条在新筛选下仍可见 → 回执后保留
+        const p2 = r.load()
+        r.toggleSeverity('warning')
+        settle(1, ov([K1, issue('w1', 'warning'), issue('w2', 'warning')]))
+        await p2
+        expect(r.currentKey).toBe('w2')
+        expect(r.currentIndex).toBe(1)
+
+        // 等待期间切到「只看错误」：当前条被筛掉（记录时下标 -1），回执里 w2 已
+        // 解决 → 保持原值；按发起时的下标（1）恢复会错落到错误清单里
+        const p3 = r.load()
+        r.resetFilters()
+        r.toggleSeverity('error')
+        expect(r.currentIndex).toBe(-1) // 回执前：w2 已不在最新筛选的可见清单
+        settle(2, ov([K1, issue('w1', 'warning')]))
+        await p3
+        expect(r.currentKey).toBe('w2')
+        expect(r.currentIndex).toBe(-1)
+    })
+
+    it('等待期间切换排序：按排序后的可见下标恢复', async() => {
+        const { r } = await boot()
+
+        // 阅读序 [w1, w2, h1, e1]：w2 阅读下标 1；severity 排序 [e1, w1, w2, h1]：下标 2
+        const p1 = r.load()
+        settle(0, ov([issue('w1', 'warning'), issue('w2', 'warning'), issue('h1', 'hint'), issue('e1', 'error')]))
+        await p1
+        r.select('w2')
+
+        // 等待期间切到 severity 排序；回执里 w2 已被解决
+        const p2 = r.load()
+        r.setSort('severity')
+        expect(r.visible.map(i => i.key)).toEqual(['e1', 'w1', 'w2', 'h1'])
+        settle(1, ov([issue('w1', 'warning'), issue('h1', 'hint'), issue('e1', 'error')]))
+        await p2
+        expect(r.visible.map(i => i.key)).toEqual(['e1', 'w1', 'h1'])
+        expect(r.currentKey).toBe('h1') // 排序后 w2 的可见下标 2 → h1；按发起时阅读下标 1 会落到 w1
+        expect(r.currentIndex).toBe(2)
+    })
+
+    it('等待期间滚动锚点变化：锚点按最新值与新可见下标恢复', async() => {
+        const { r } = await boot()
+        const p1 = r.load()
+        settle(0, ov([
+            issue('w1', 'warning'),
+            issue('w2', 'warning'),
+            issue('w3', 'warning'),
+        ]))
+        await p1
+        r.select('w2')
+        r.setScrollAnchor('w1') // 发起时的锚点
+
+        // 等待期间滚动，锚点移到 w3；回执里 w3 已被解决、新来一条 w4
+        const p2 = r.load()
+        r.setScrollAnchor('w3')
+        settle(1, ov([
+            issue('w1', 'warning'),
+            issue('w2', 'warning'),
+            issue('w4', 'warning'),
+        ]))
+        await p2
+        expect(r.scrollAnchorKey).toBe('w4') // w3 的可见下标 2 → 新清单同位置；按发起时锚点（w1）会落回 w1
+        expect(r.currentKey).toBe('w2') // 选中未被解决：原样保留
+    })
+
+    it('等待期间选中的条目未被解决：原样保留（用户最新意图优先）', async() => {
+        const { r } = await boot()
+        const p1 = r.load()
+        settle(0, ov([
+            issue('w1', 'warning'),
+            issue('w2', 'warning'),
+            issue('w3', 'warning'),
+            issue('w4', 'warning'),
+            issue('w5', 'warning'),
+        ]))
+        await p1
+        r.select('w2')
+
+        // 等待期间改选 w5；回执里 w2 已被解决、w5 还在
+        const p2 = r.load()
+        r.select('w5')
+        settle(1, ov([
+            issue('w1', 'warning'),
+            issue('w3', 'warning'),
+            issue('w4', 'warning'),
+            issue('w5', 'warning'),
+        ]))
+        await p2
+        expect(r.currentKey).toBe('w5') // key 仍在新可见清单：原样保留，不走下标恢复
+        expect(r.currentIndex).toBe(3)
+    })
+})
+
 // ── 游标动作 ────────────────────────────────────────────
 
 describe('游标动作', () => {
