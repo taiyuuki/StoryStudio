@@ -6,8 +6,9 @@ import { useUiStore } from '@/stores/ui'
 
 // 审稿问题清单 — 只渲染 store.visible（过滤 + 排序都已在 store 完成）。长清单
 // 分页：首批 60 条，「显示更多」每次 +60；清单内容一变（筛选 / 排序 / 重拉）就
-// 重置分页并把滚动放回锚点。滚动时把首个可见条的 key 写回 store（回到工作台时
-// 恢复浏览位置）；↑ / ↓ 在条目间移动游标。
+// 重置分页并把滚动放回锚点。所有定位入口（重拉恢复 / 回到工作台 / 游标移动）
+// 都先把渲染范围扩到目标所在页再滚动，游标走出已渲染区间不再跳回顶部。滚动时
+// 把首个可见条的 key 写回 store（回到工作台时恢复浏览位置）；↑ / ↓ 在条目间移动游标。
 const review = useReviewStore()
 const ui = useUiStore()
 
@@ -26,35 +27,45 @@ function showMore(): void {
 
 const listEl = ref<HTMLElement | null>(null)
 
-// ── 滚动定位：滚到某个 key 对应的条；找不到（被筛掉 / 未渲染）回到顶部 ──
-function scrollToKey(key: string | null): void {
+// ── 定位某个 key：先把渲染范围扩到它所在页（页大小不变），DOM 更新后再滚动。
+//    游标走进未渲染区间时不再跳回顶部；只有找不到（被筛掉 / 已不存在）才回顶 ──
+async function revealKey(key: string | null): Promise<void> {
+    if (key) {
+        const index = review.visible.findIndex(issue => issue.key === key)
+
+        // 目标超出已渲染范围：把 shown 扩到所在页，这一轮 DOM 更新就会带上目标行
+        if (index >= shown.value) shown.value = (Math.floor(index / PAGE_SIZE) + 1) * PAGE_SIZE
+    }
+
+    // 等 DOM 更新后再找行：清单一变的首拍列表可能还没渲染出来（如首拉从空态进入）
+    await nextTick()
     const el = listEl.value
     if (!el) return
-    if (!key) {
-        el.scrollTop = 0
+    const row = key
+        ? [...el.querySelectorAll<HTMLElement>('[data-key]')].find(n => n.dataset.key === key)
+        : null
 
-        return
-    }
-    const row = [...el.querySelectorAll<HTMLElement>('[data-key]')]
-        .find(n => n.dataset.key === key)
-    if (row && typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' })
-    else el.scrollTop = 0
+    // 没有目标或找不到（被筛掉 / 已不存在）：退回顶部；找得到就滚过去
+    // （宿主节点没有 scrollIntoView，安静跳过——真实 DOM 的元素都有这个方法）
+    if (!row) el.scrollTop = 0
+    else if (typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' })
 }
 
-// 清单一变（筛选 / 排序 / 重拉）：重置分页 + 滚回锚点（锚点优先，其次当前条）
+// 清单一变（筛选 / 排序 / 重拉）：先重置分页到首批，再定位滚动锚点（其次当前条）；
+// 目标在首批之外时 revealKey 会再把渲染范围扩到所在页
 watch(() => review.visible.map(i => i.key).join('\n'), () => {
     shown.value = PAGE_SIZE
-    void nextTick(() => scrollToKey(review.scrollAnchorKey ?? review.currentKey))
+    void revealKey(review.scrollAnchorKey ?? review.currentKey)
 })
 
-// 从正文回到工作台（v-show 往返）：恢复浏览位置
+// 从正文回到工作台（v-show 往返）：恢复浏览位置（锚点优先，其次当前条）
 watch(() => ui.reviewOpen, open => {
-    if (open) void nextTick(() => scrollToKey(review.scrollAnchorKey ?? review.currentKey))
+    if (open) void revealKey(review.scrollAnchorKey ?? review.currentKey)
 })
 
-// 游标移动（点击 / 键盘 / 定位动作）：保证当前条在视野内
+// 游标移动（点击 / 键盘 / 定位动作）：保证当前条已渲染且在视野内
 watch(() => review.currentKey, key => {
-    if (key != null) void nextTick(() => scrollToKey(key))
+    if (key != null) void revealKey(key)
 })
 
 // ── 滚动锚点：节流记录首个可见条的 key ──────────────────────

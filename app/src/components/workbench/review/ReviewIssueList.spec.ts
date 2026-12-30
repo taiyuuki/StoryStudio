@@ -27,6 +27,7 @@ import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import ReviewIssueList from './ReviewIssueList.vue'
 import { REVIEW_OVERVIEW, overviewWithIssues } from './review.fixture'
 import { useReviewStore } from '@/stores/review'
+import { useUiStore } from '@/stores/ui'
 
 // ── 宿主节点 ──────────────────────────────────────────────
 class HostNode extends EventTarget {
@@ -73,6 +74,13 @@ class HostNode extends EventTarget {
 }
 
 function insertNode(node: HostNode, parent: HostNode, anchor: HostNode | null): void {
+
+    // 与真实 DOM 的 insertBefore 同语义：节点已在树里时先摘下再插入（移动而非
+    // 复制）——排序触发 keyed diff 移动行时，不摘旧位会把同一节点数两次
+    if (node.parent) {
+        const siblings = node.parent.children
+        siblings.splice(siblings.indexOf(node), 1)
+    }
     node.parent = parent
     const nodes = parent.children
     nodes.splice(anchor ? nodes.indexOf(anchor) : nodes.length, 0, node)
@@ -128,6 +136,7 @@ async function mountList(overview: typeof REVIEW_OVERVIEW) {
     const pinia = createPinia()
     setActivePinia(pinia)
     const review = useReviewStore()
+    const ui = useUiStore()
     review.overview = overview
     const root = new HostNode('root')
     const app = renderer.createApp(ReviewIssueList)
@@ -143,7 +152,7 @@ async function mountList(overview: typeof REVIEW_OVERVIEW) {
     const rows = () => descendants(root).filter(n => 'data-key' in n.props)
     const rowOf = (key: string) => descendants(root).find(n => n.props['data-key'] === key)!
 
-    return { root, review, listEl, rows, rowOf }
+    return { root, review, ui, listEl, rows, rowOf }
 }
 
 function handler(node: HostNode, name: string): (e?: unknown) => void {
@@ -273,4 +282,111 @@ it('当前条变化与重开工作台时都尝试滚到对应行（scrollIntoVie
     review.setScrollAnchor('k_warn_2')
     await settle()
     expect(rowOf('k_hint_2')).toBeDefined()
+})
+
+// ── 定位跟随游标：渲染范围先覆盖目标，再滚动 ──────────────
+
+/** 前 100 条 info、后 30 条 error 的长清单：筛选 / 排序会把游标挪进未渲染区间或筛掉它 */
+function overviewInfosFirst(): typeof REVIEW_OVERVIEW {
+    const base = overviewWithIssues(130)
+
+    return { ...base, issues: base.issues.map((it, i) => ({ ...it, severity: i < 100 ? 'info' : 'error' })) }
+}
+
+it('游标走出首批：next() 后下一行已渲染且成为当前行（渲染范围扩到所在页）', async() => {
+    const { review, rows, rowOf } = await mountList(overviewWithIssues(130))
+    review.select('k_bulk_59') // 第 60 条（首批末行）
+    await settle()
+    expect(rows()).toHaveLength(60)
+
+    expect(review.next()).toBe(true) // → 第 61 条（下标 60）：原实现没渲染这一行
+    await settle()
+    expect(review.currentKey).toBe('k_bulk_60')
+    expect(rows()).toHaveLength(120) // 扩到所在页
+    expect(rowOf('k_bulk_60')).toBeDefined()
+    expect(String(rowOf('k_bulk_60').props.class).split(/\s+/)).toContain('is-current')
+
+    review.select('k_bulk_119') // 第 120 条（已渲染范围内）
+    await settle()
+    expect(rows()).toHaveLength(120)
+
+    expect(review.next()).toBe(true) // → 第 121 条：再扩一页（120 → 180）
+    await settle()
+    expect(review.currentKey).toBe('k_bulk_120')
+    expect(rows()).toHaveLength(130) // 渲染行数以清单长度封顶：130 = min(shown, 130)
+    expect(rowOf('k_bulk_120')).toBeDefined()
+})
+
+it('重拉后当前条在第 61 位及之后：分页重置后仍扩页渲染并尝试定位；重开工作台同样', async() => {
+    const { review, rows, rowOf } = await mountList(overviewWithIssues(130))
+    review.select('k_bulk_70') // 第 71 条
+    await settle()
+    expect(rows()).toHaveLength(120)
+
+    // 重拉：总览换成新对象（清单一变 → 分页重置到首批），当前条仍在第 71 位
+    review.overview = overviewWithIssues(131)
+    await settle()
+    expect(review.currentKey).toBe('k_bulk_70')
+    expect(rows()).toHaveLength(120) // 重置到 60 后又扩回覆盖当前条
+    expect(rowOf('k_bulk_70')).toBeDefined()
+})
+
+it('重开工作台（ui.reviewOpen false → true）：定位滚动锚点，锚点超出首批时扩页渲染', async() => {
+    const { review, ui, rows, rowOf } = await mountList(overviewWithIssues(130))
+    review.setScrollAnchor('k_bulk_100') // 第 101 条（超出首批）
+    ui.reviewOpen = false
+    await settle()
+
+    ui.reviewOpen = true
+    await settle()
+    expect(rows()).toHaveLength(120)
+    expect(rowOf('k_bulk_100')).toBeDefined()
+})
+
+it('筛选 / 排序后当前条仍可见但在第 60 位之后：渲染并定位；被筛掉则退回顶部', async() => {
+    const { review, listEl, rows, rowOf } = await mountList(overviewInfosFirst())
+    review.select('k_bulk_90') // info 段的第 91 条
+    await settle()
+
+    // 排序 severity：error 段排到前面，k_bulk_90 被挪到下标 120 → 分页重置后
+    // 再扩页覆盖；渲染行数以清单长度（130）封顶
+    review.setSort('severity')
+    await settle()
+    expect(review.visible.findIndex(i => i.key === 'k_bulk_90')).toBe(120)
+    expect(rows()).toHaveLength(130)
+    expect(rowOf('k_bulk_90')).toBeDefined()
+
+    // 筛选 info：当前条落在第 91 位（超出首批 60），分页重置到首批后再扩页
+    // 覆盖它；扩到 120 但清单只剩 100 条，渲染行数以清单长度封顶
+    review.toggleSeverity('info')
+    await settle()
+    expect(review.currentKey).toBe('k_bulk_90')
+    expect(rows()).toHaveLength(100)
+    expect(rowOf('k_bulk_90')).toBeDefined()
+
+    // 只留 error：当前条（info）被筛掉 → 找不到，退回顶部路径
+    const listNode = listEl as unknown as { scrollTop: number }
+    listNode.scrollTop = 42 // 模拟已滚动：退回路径要把它置 0
+    review.resetFilters()
+    review.toggleSeverity('error')
+    await settle()
+    expect(review.currentIndex).toBe(-1)
+    expect(rowOf('k_bulk_90')).toBeUndefined()
+    expect(rows()).toHaveLength(30)
+    expect(listNode.scrollTop).toBe(0)
+})
+
+it('长列表连续导航：从第 55 条连续 next() 20 次，每一步当前行都已渲染', async() => {
+    const { review, rowOf } = await mountList(overviewWithIssues(130))
+    review.select('k_bulk_54') // 第 55 条（首批内）
+    await settle()
+
+    for (let step = 1; step <= 20; step++) {
+        expect(review.next()).toBe(true)
+        await settle()
+        const key = `k_bulk_${54 + step}`
+        expect(rowOf(key), `第 ${55 + step} 条（${key}）应已渲染`).toBeDefined()
+        expect(String(rowOf(key).props.class).split(/\s+/)).toContain('is-current')
+    }
+    expect(review.currentKey).toBe('k_bulk_74')
 })
