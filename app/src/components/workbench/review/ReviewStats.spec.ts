@@ -11,7 +11,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 vi.mock('@tauri-apps/api/core', () => ({
     invoke: vi.fn(async(cmd: string) => {
         throw new Error(`unexpected: ${cmd}`)
-    }), 
+    }),
 }))
 
 // ui store 在模块加载期读 localStorage（persist 配置）、workspace 连带建 ui 需 document

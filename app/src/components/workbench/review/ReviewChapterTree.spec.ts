@@ -11,7 +11,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 vi.mock('@tauri-apps/api/core', () => ({
     invoke: vi.fn(async(cmd: string) => {
         throw new Error(`unexpected: ${cmd}`)
-    }), 
+    }),
 }))
 
 vi.hoisted(() => {

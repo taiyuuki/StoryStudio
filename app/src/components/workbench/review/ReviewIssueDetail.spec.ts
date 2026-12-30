@@ -19,7 +19,7 @@ vi.mock('@/composables/useDiagIgnore', () => ({ useDiagIgnore: () => ignoreSpy }
 vi.mock('@tauri-apps/api/core', () => ({
     invoke: vi.fn(async(cmd: string) => {
         throw new Error(`unexpected: ${cmd}`)
-    }), 
+    }),
 }))
 
 vi.hoisted(() => {

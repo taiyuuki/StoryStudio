@@ -936,7 +936,8 @@ export interface ReviewSceneRefDto {
 /** 一条待审问题（= 一条未被忽略的诊断 + 归属信息） */
 export interface ReviewIssueDto {
 
-    /** 稳定键 source|code|entity|fragment|structure|assertion；报告按它回传筛选结果 */
+    /** 稳定键 source|code|entity|fragment|structure|assertion|<证据摘要>[#重复序号]：同一份总览内
+     *  逐条唯一；前端只做相等比较（不解析、不自行拼接），报告按它回传筛选结果 */
     key:      string
     severity: ReviewSeverity
     code:     string
