@@ -38,6 +38,9 @@ class HostNode extends EventTarget {
     text = ''
     style:    Record<string, string | undefined> = {}
 
+    /** 定位间谍：用例按需给行挂 vi.fn()，revealKey 走真实分支调用它 */
+    scrollIntoView?: () => void
+
     constructor(public tag: string, public _text = '') {
         super()
         this.text = _text
@@ -360,6 +363,80 @@ it('重开工作台（ui.reviewOpen false → true）：定位滚动锚点，锚
     await settle()
     expect(rows()).toHaveLength(120)
     expect(rowOf('k_bulk_100')).toBeDefined()
+})
+
+// ── 锚点优先入口：先恢复浏览位置，再保证当前条在视野内 ────
+
+/** 给当前已渲染的行挂定位间谍，记录调用顺序 */
+function spyRows(rows: HostNode[]): void {
+    for (const n of rows) n.scrollIntoView = vi.fn()
+}
+
+it('重开工作台：先按锚点恢复浏览位置，再把当前条补进视野（锚点行先滚、当前条后滚）', async() => {
+    const { review, ui, rows, rowOf } = await mountList(overviewWithIssues(130))
+    review.select('k_bulk_100')
+    review.setScrollAnchor('k_bulk_90')
+    await settle()
+    spyRows(rows()) // 锚点与当前条都已渲染（第 91、101 行）
+
+    ui.reviewOpen = false
+    await settle()
+    ui.reviewOpen = true
+    await settle()
+    await settle() // 第二段「补进当前条」的滚动在锚点滚动之后的微任务拍上，多等一拍
+
+    const anchorRow = rowOf('k_bulk_90')
+    const currentRow = rowOf('k_bulk_100')
+    expect(anchorRow).not.toBe(currentRow) // 不同的两行
+    expect(anchorRow.scrollIntoView).toHaveBeenCalled() // 先恢复浏览位置
+    expect(currentRow.scrollIntoView).toHaveBeenCalled() // 再补进当前条
+    expect(vi.mocked(currentRow.scrollIntoView!).mock.invocationCallOrder[0])
+        .toBeGreaterThan(vi.mocked(anchorRow.scrollIntoView!).mock.invocationCallOrder[0])
+})
+
+it('清单一变（重拉）：先按锚点恢复浏览位置，再把当前条补进视野', async() => {
+    const { review, rows, rowOf } = await mountList(overviewWithIssues(130))
+    review.select('k_bulk_100')
+    review.setScrollAnchor('k_bulk_90')
+    await settle()
+    spyRows(rows())
+
+    // 清单一变（总览换成新对象）：分页重置后再恢复——keyed diff 复用同键行，
+    // 行上的间谍保持有效
+    review.overview = overviewWithIssues(131)
+    await settle()
+    await settle() // 第二段「补进当前条」的滚动在锚点滚动之后的微任务拍上，多等一拍
+
+    const anchorRow = rowOf('k_bulk_90')
+    const currentRow = rowOf('k_bulk_100')
+    expect(anchorRow.scrollIntoView).toHaveBeenCalled() // 先恢复浏览位置
+    expect(currentRow.scrollIntoView).toHaveBeenCalled() // 再补进当前条
+    expect(vi.mocked(currentRow.scrollIntoView!).mock.invocationCallOrder[0])
+        .toBeGreaterThan(vi.mocked(anchorRow.scrollIntoView!).mock.invocationCallOrder[0])
+})
+
+it('锚点与当前条重合或没有锚点：只定位一次，不重复滚动', async() => {
+    const { review, ui, rows, rowOf } = await mountList(overviewWithIssues(130))
+    review.select('k_bulk_100')
+
+    // 锚点 == 当前条：恢复锚点即恢复当前条，不再补滚
+    review.setScrollAnchor('k_bulk_100')
+    await settle()
+    spyRows(rows())
+    ui.reviewOpen = false
+    await settle()
+    ui.reviewOpen = true
+    await settle()
+    expect(rowOf('k_bulk_100').scrollIntoView).toHaveBeenCalledTimes(1)
+
+    // 没有锚点：只定位当前条
+    review.setScrollAnchor(null)
+    spyRows(rows())
+    ui.reviewOpen = false
+    await settle()
+    ui.reviewOpen = true
+    await settle()
+    expect(rowOf('k_bulk_100').scrollIntoView).toHaveBeenCalledTimes(1)
 })
 
 it('筛选 / 排序后当前条仍可见但在第 60 位之后：渲染并定位；被筛掉则退回顶部', async() => {

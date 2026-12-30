@@ -7,8 +7,10 @@ import { useUiStore } from '@/stores/ui'
 // 审稿问题清单 — 只渲染 store.visible（过滤 + 排序都已在 store 完成）。长清单
 // 分页：首批 60 条，「显示更多」每次 +60；清单内容一变（筛选 / 排序 / 重拉）就
 // 重置分页并把滚动放回锚点。所有定位入口（重拉恢复 / 回到工作台 / 游标移动）
-// 都先把渲染范围扩到目标所在页再滚动，游标走出已渲染区间不再跳回顶部。滚动时
-// 把首个可见条的 key 写回 store（回到工作台时恢复浏览位置）；↑ / ↓ 在条目间移动游标。
+// 都先把渲染范围扩到目标所在页再滚动，游标走出已渲染区间不再跳回顶部；锚点
+// 优先的两个入口（重拉恢复 / 回到工作台）恢复浏览位置后，再把当前条最小滚动
+// 补进视野（nearest 对齐锚点行时它可能被挤出可视区底边）。滚动时把首个可见条
+// 的 key 写回 store（回到工作台时恢复浏览位置）；↑ / ↓ 在条目间移动游标。
 const review = useReviewStore()
 const ui = useUiStore()
 
@@ -46,21 +48,32 @@ async function revealKey(key: string | null): Promise<void> {
         : null
 
     // 没有目标或找不到（被筛掉 / 已不存在）：退回顶部；找得到就滚过去
-    // （宿主节点没有 scrollIntoView，安静跳过——真实 DOM 的元素都有这个方法）
+    // （行没有 scrollIntoView 时安静跳过——真实 DOM 的元素都有这个方法）
     if (!row) el.scrollTop = 0
     else if (typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' })
 }
 
-// 清单一变（筛选 / 排序 / 重拉）：先重置分页到首批，再定位滚动锚点（其次当前条）；
-// 目标在首批之外时 revealKey 会再把渲染范围扩到所在页
+// ── 锚点优先恢复：先按锚点恢复浏览位置，再保证当前条在视野内 ──
+// nearest 对齐锚点行顶边时与关闭前的滚动位置最多差一行：锚点在当前条上方时，
+// 当前行会被挤出可视区底边（集成验收实测 140 条清单只露 4px）——锚点定位完
+// 再对当前条做一次最小滚动补进（行已渲染，只是 nearest 滚回视野）
+async function revealRestore(): Promise<void> {
+    const anchor = review.scrollAnchorKey
+    const current = review.currentKey
+    await revealKey(anchor ?? current ?? null)
+    if (anchor && current && current !== anchor) await revealKey(current)
+}
+
+// 清单一变（筛选 / 排序 / 重拉）：先重置分页到首批，再按锚点恢复浏览位置并保证
+// 当前条在视野内；目标在首批之外时 revealKey 会再把渲染范围扩到所在页
 watch(() => review.visible.map(i => i.key).join('\n'), () => {
     shown.value = PAGE_SIZE
-    void revealKey(review.scrollAnchorKey ?? review.currentKey)
+    void revealRestore()
 })
 
-// 从正文回到工作台（v-show 往返）：恢复浏览位置（锚点优先，其次当前条）
+// 从正文回到工作台（v-show 往返）：按锚点恢复浏览位置，再保证当前条在视野内
 watch(() => ui.reviewOpen, open => {
-    if (open) void revealKey(review.scrollAnchorKey ?? review.currentKey)
+    if (open) void revealRestore()
 })
 
 // 游标移动（点击 / 键盘 / 定位动作）：保证当前条已渲染且在视野内
