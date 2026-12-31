@@ -34,8 +34,9 @@ import { useWorkspaceStore } from '@/stores/workspace'
 
 /** 预核对用的批次详情（fr_1 会被撤销写回） */
 const UNDO_DETAIL = {
-    summary:   REPLACE_BATCHES[0]!,
-    fragments: [{ fragmentId: 'fr_1', sceneId: 'sc_1', chapterId: 'ch_1', chapterTitle: '雾起', matchCount: 1, status: 'written' as const }],
+    summary:       REPLACE_BATCHES[0]!,
+    fragments:     [{ fragmentId: 'fr_1', sceneId: 'sc_1', chapterId: 'ch_1', chapterTitle: '雾起', matchCount: 1, status: 'written' as const }],
+    actionTargets: { undo: ['fr_1'], complete: [], rollback: [] },
 }
 
 async function mountResult() {
@@ -133,11 +134,12 @@ it('撤销本次替换内联二次确认：第一次只进确认态，第二次�
 
     // 再点两次：第二次才调 undo（带批次 ID）；冲突落地后确认态已清、就地展开冲突列表
     undo.mockResolvedValue({
-        status:    'conflict',
-        conflicts: [
+        status:             'conflict',
+        conflicts:          [
             { fragmentId: 'fr_9', sceneId: 'sc_9', chapterTitle: '雾起', reason: '正文指纹不符' },
         ],
-        message: '1 个片段与撤销记录不符，本次撤销没有执行',
+        message:            '1 个片段与撤销记录不符，本次撤销没有执行',
+        changedFragmentIds: [],
     })
     handler(byAction('undo-result')!, 'onClick')()
     await settle()
@@ -162,11 +164,12 @@ it('applied + 撤销冲突：就地展开冲突片段列表（章节 + 原因）
     await settle()
 
     vi.spyOn(replace, 'undo').mockResolvedValue({
-        status:    'conflict',
-        conflicts: [
+        status:             'conflict',
+        conflicts:          [
             { fragmentId: 'fr_9', sceneId: 'sc_9', chapterTitle: '雾起', reason: '正文指纹与撤销批次不符' },
         ],
-        message: '1 个片段与撤销记录不符，本次撤销没有执行',
+        message:            '1 个片段与撤销记录不符，本次撤销没有执行',
+        changedFragmentIds: [],
     })
     handler(byAction('undo-result')!, 'onClick')()
     await settle()
@@ -189,7 +192,7 @@ it('stale：提示这次执行没有进行，请重新预览', async() => {
 
 it('failed：batch 为 null →「未写入任何内容」；无恢复入口', async() => {
     const { replace, result, byAction, onViewBatch } = await mountResult()
-    replace.lastOutcome = { status: 'failed', batch: null, message: '盘面校验失败' }
+    replace.lastOutcome = { status: 'failed', batch: null, message: '盘面校验失败', changedFragmentIds: [] }
     await settle()
 
     expect(result().content).toContain('盘面校验失败')
@@ -200,7 +203,7 @@ it('failed：batch 为 null →「未写入任何内容」；无恢复入口', a
 
 it('failed + rolledBack →「已全部回滚，正文未改动」；无恢复入口', async() => {
     const { replace, result, byAction } = await mountResult()
-    replace.lastOutcome = { status: 'failed', batch: REPLACE_BATCHES[5]!, message: REPLACE_BATCHES[5]!.message! }
+    replace.lastOutcome = { status: 'failed', batch: REPLACE_BATCHES[5]!, message: REPLACE_BATCHES[5]!.message!, changedFragmentIds: [] }
     await settle()
 
     expect(result().content).toContain('已全部回滚，正文未改动')
@@ -209,7 +212,7 @@ it('failed + rolledBack →「已全部回滚，正文未改动」；无恢复�
 
 it('failed + failedPartial →「部分片段已写入，需人工处理」+ 进入历史恢复', async() => {
     const { replace, result, byAction, onViewBatch } = await mountResult()
-    replace.lastOutcome = { status: 'failed', batch: REPLACE_BATCHES[4]!, message: REPLACE_BATCHES[4]!.message! }
+    replace.lastOutcome = { status: 'failed', batch: REPLACE_BATCHES[4]!, message: REPLACE_BATCHES[4]!.message!, changedFragmentIds: ['fr_1', 'fr_2'] }
     await settle()
 
     expect(result().content).toContain('部分片段已写入，需人工处理')

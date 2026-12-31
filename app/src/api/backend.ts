@@ -515,6 +515,9 @@ export interface BatchSummaryDto {
 export interface BatchDetailDto {
     summary:   BatchSummaryDto
     fragments: BatchFragmentDto[]
+
+    /** 权威操作目标：按当前盘面算出的「这次动作会改写的片段 ID」。undo 只对已替换批次非空 */
+    actionTargets: { undo: string[]; complete: string[]; rollback: string[] }
 }
 
 export interface FragmentConflictDto {
@@ -524,16 +527,18 @@ export interface FragmentConflictDto {
     reason:       string
 }
 
+/** failed / conflict 变体的 changedFragmentIds：本次调用实际造成的净改动片段
+ *  （盘面与调用前不同），后端权威给出；全部回滚的失败为 [] */
 export type ExecuteOutcomeDto
-    = { status: 'applied', batch: BatchSummaryDto, changedFragmentIds: string[] } | { status: 'failed', batch: BatchSummaryDto | null, message: string } | { status: 'stale', changedFragmentIds: string[] }
+    = { status: 'applied', batch: BatchSummaryDto, changedFragmentIds: string[] } | { status: 'failed', batch: BatchSummaryDto | null, message: string, changedFragmentIds: string[] } | { status: 'stale', changedFragmentIds: string[] }
 
 export type UndoOutcomeDto
-    = { status: 'conflict', conflicts: FragmentConflictDto[], message: string } | { status: 'failed', batch: BatchSummaryDto | null, message: string } | { status: 'undone', batch: BatchSummaryDto, undoBatchId: string, changedFragmentIds: string[] }
+    = { status: 'conflict', conflicts: FragmentConflictDto[], message: string, changedFragmentIds: string[] } | { status: 'failed', batch: BatchSummaryDto | null, message: string, changedFragmentIds: string[] } | { status: 'undone', batch: BatchSummaryDto, undoBatchId: string, changedFragmentIds: string[] }
 
 export type RecoverActionDto = 'complete' | 'rollback'
 
 export type RecoverOutcomeDto
-    = { status: 'conflict', conflicts: FragmentConflictDto[], message: string } | { status: 'failed', batch: BatchSummaryDto | null, message: string } | { status: 'recovered', batch: BatchSummaryDto, changedFragmentIds: string[] }
+    = { status: 'conflict', conflicts: FragmentConflictDto[], message: string, changedFragmentIds: string[] } | { status: 'failed', batch: BatchSummaryDto | null, message: string, changedFragmentIds: string[] } | { status: 'recovered', batch: BatchSummaryDto, changedFragmentIds: string[] }
 
 /** 整章阅读的单场景正文（片段以空行连接） */
 export interface ChapterSceneTextDto {

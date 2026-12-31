@@ -159,7 +159,7 @@ const workspaceDto = (root: string): WorkspaceDto => ({
     language:       null,
     bookId:         'b',
     bookTitle:      '书',
-    chapters:       [{ id: 'ch_01', title: '一章', scenes: [{ id: 'sc_01', chapterId: 'ch_01', title: '甲', pov: null, mood: null, summary: null, fragmentCount: 2, wordCount: 2 }] }],
+    chapters:       [{ id: 'ch_01', title: '一章', scenes: [{ id: 'sc_01', chapterId: 'ch_01', title: '甲', pov: null, mood: null, summary: null, fragmentCount: 3, wordCount: 3 }] }],
     entities:       [],
     relations:      [],
     threads:        [],
@@ -181,6 +181,7 @@ const sceneDto = (sceneId: string) => ({
     fragments:           [
         { id: 'f_01', text: 'A\n', anchors: [], wordCount: 1 },
         { id: 'f_02', text: 'B\n', anchors: [], wordCount: 1 },
+        { id: 'f_03', text: 'C\n', anchors: [], wordCount: 1 },
     ],
 })
 
@@ -416,7 +417,7 @@ describe('会话切换', () => {
         expect(r.busyBatchId).toBe('b_1')
 
         await ws.openRoot('/book2')
-        details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')] })
+        details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')], actionTargets: { undo: ['f_01'], complete: [], rollback: [] } })
         await vi.advanceTimersByTimeAsync(0)
         expect(await undoing).toBeNull()
         expect(ops.length).toBe(0) // 没有发出撤销请求
@@ -566,14 +567,14 @@ describe('执行批量替换', () => {
         expect(r.staleFragmentIds).toEqual([])
     })
 
-    it('failed（已全部回滚）：盘面未变，撤掉代数并重拉历史', async() => {
+    it('failed（已全部回滚）：回执净改动为空，撤掉全部代数并重拉历史', async() => {
         const { ws, r } = await boot()
         await previewLand(r, plan([frag()], [hit('f_01', 0)]))
         const batchesCalls = () => invokeCalls('replace_batches').length
         const before = batchesCalls()
 
         const executing = r.execute()
-        executes[0]!.resolve({ status: 'failed', batch: batch({ state: 'rolledBack' }), message: '写入失败' })
+        executes[0]!.resolve({ status: 'failed', batch: batch({ state: 'rolledBack' }), message: '写入失败', changedFragmentIds: [] })
         await vi.advanceTimersByTimeAsync(0)
         expect(await executing).toMatchObject({ status: 'failed' })
         expect(r.lastOutcome?.status).toBe('failed')
@@ -582,23 +583,40 @@ describe('执行批量替换', () => {
         expect(batchesCalls()).toBe(before + 1)
     })
 
-    it('failed（需人工恢复）：已写片段的代数保留给监听到的正文变化去消耗', async() => {
+    it('failed（需人工恢复）：回执净改动里的片段保留代数，给监听到的正文变化去消耗', async() => {
         const { ws, r } = await boot()
         await previewLand(r, plan([frag()], [hit('f_01', 0)]))
 
         const executing = r.execute()
-        executes[0]!.resolve({ status: 'failed', batch: batch({ state: 'failedPartial' }), message: '第 2 个片段失败' })
+        executes[0]!.resolve({ status: 'failed', batch: batch({ state: 'failedPartial' }), message: '第 2 个片段失败', changedFragmentIds: ['f_01'] })
         await vi.advanceTimersByTimeAsync(0)
         expect(await executing).toMatchObject({ status: 'failed' })
         expect(r.lastOutcome?.status).toBe('failed')
-        expect(ws.externalEpochOf('f_01')).toBe(1) // f_01 已写入，标记保留
+        expect(ws.externalEpochOf('f_01')).toBe(1) // f_01 已写入（回执给出），标记保留
+    })
+
+    it('预览在途不可执行：canExecute 含 !previewing，预览回来恢复', async() => {
+        const { r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+        expect(r.canExecute).toBe(true)
+
+        // 手动再预览：请求在途、旧计划尚未被顶掉——此时不得提交
+        void r.runPreview()
+        expect(r.previewing).toBe(true)
+        expect(r.plan).not.toBeNull()
+        expect(r.canExecute).toBe(false)
+
+        previews[previews.length - 1]!.resolve(plan([frag()], [hit('f_01', 0)], { planId: 'p_2' }))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.previewing).toBe(false)
+        expect(r.canExecute).toBe(true)
     })
 })
 
 // ── 撤销 / 恢复 ─────────────────────────────────────────
 
 describe('撤销与恢复', () => {
-    const detail = { summary: batch(), fragments: [batchFragment('f_01'), batchFragment('f_02')] }
+    const detail = { summary: batch(), fragments: [batchFragment('f_01'), batchFragment('f_02')], actionTargets: { undo: ['f_01', 'f_02'], complete: [], rollback: ['f_01', 'f_02'] } }
 
     it('撤销成功：先取详情 → 记代 → 请求；回执后同步已写片段、撤未写片段、清结果、重拉历史', async() => {
         const { ws, r } = await boot()
@@ -628,7 +646,7 @@ describe('撤销与恢复', () => {
         const undoing = r.undo('b_1')
         details[0]!.resolve(detail)
         await vi.advanceTimersByTimeAsync(0)
-        ops[0]!.resolve({ status: 'conflict', conflicts: [{ fragmentId: 'f_01', sceneId: 'sc_01', chapterTitle: '一章', reason: '内容已被修改' }], message: '盘面不一致' })
+        ops[0]!.resolve({ status: 'conflict', conflicts: [{ fragmentId: 'f_01', sceneId: 'sc_01', chapterTitle: '一章', reason: '内容已被修改' }], message: '盘面不一致', changedFragmentIds: [] })
         await vi.advanceTimersByTimeAsync(0)
         expect(await undoing).toMatchObject({ status: 'conflict' })
         expect(ws.externalEpochOf('f_01')).toBe(0)
@@ -636,8 +654,8 @@ describe('撤销与恢复', () => {
         expect(r.lastOutcome).toBeNull()
         expect(r.busyBatchId).toBeNull()
 
-        // 撤销冲突 = 整笔未执行（盘面未动）：不再重拉批次详情（原批次详情里全是
-        // 上一次执行写盘的 written 状态，重拉只会误判成「本次改过盘面」）
+        // 撤销冲突 = 整笔未执行（盘面未动，回执净改动为空）：不再重拉批次详情
+        // （原批次详情里全是上一次执行写盘的 written 状态，重推只会误判）
         expect(invokeCalls('replace_batch_detail').length).toBe(1)
     })
 
@@ -778,7 +796,7 @@ describe('撤销恢复的草稿防线', () => {
             await draftIn(ws, 'f_01', state)
 
             const undoing = r.undo('b_1')
-            details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')] })
+            details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')], actionTargets: { undo: ['f_01'], complete: [], rollback: [] } })
             await vi.advanceTimersByTimeAsync(0)
             expect(await undoing).toBeNull()
             expect(ops.length).toBe(0) // 草稿未落盘前不发撤销请求
@@ -796,8 +814,9 @@ describe('撤销恢复的草稿防线', () => {
 
             // f_01 = pending（续做会写）、f_02 = written（续做不写）
             const d = {
-                summary:   batch({ state: 'failedPartial' }),
-                fragments: [batchFragment('f_01', { status: 'pending' }), batchFragment('f_02', { status: 'written' })],
+                summary:       batch({ state: 'failedPartial' }),
+                fragments:     [batchFragment('f_01', { status: 'pending' }), batchFragment('f_02', { status: 'written' })],
+                actionTargets: { undo: [] as string[], complete: ['f_01'], rollback: ['f_02'] },
             }
 
             // 草稿在 f_02：不在写入范围（无关片段）→ 照常发请求
@@ -830,8 +849,9 @@ describe('撤销恢复的草稿防线', () => {
 
             // f_01 = pending（回退不写）、f_02 = written（回退会写）
             const d = {
-                summary:   batch({ state: 'failedPartial' }),
-                fragments: [batchFragment('f_01', { status: 'pending' }), batchFragment('f_02', { status: 'written' })],
+                summary:       batch({ state: 'failedPartial' }),
+                fragments:     [batchFragment('f_01', { status: 'pending' }), batchFragment('f_02', { status: 'written' })],
+                actionTargets: { undo: [] as string[], complete: ['f_01'], rollback: ['f_02'] },
             }
 
             await draftIn(ws, 'f_01', state)
@@ -863,7 +883,7 @@ describe('撤销恢复的草稿防线', () => {
         const { ws, r } = await boot()
         await draftIn(ws, 'f_02', 'dirty') // f_02 不在批次详情里
         const undoing = r.undo('b_1')
-        details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')] })
+        details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')], actionTargets: { undo: ['f_01'], complete: [], rollback: [] } })
         await vi.advanceTimersByTimeAsync(0)
         expect(ops.length).toBe(1)
         expect(r.batchBlockFor('b_1', 'undo')).toBeNull()
@@ -872,56 +892,211 @@ describe('撤销恢复的草稿防线', () => {
         expect(await undoing).toMatchObject({ status: 'undone' })
     })
 
-    it('恢复中途冲突（部分片段已写）：已写片段走同步保留代数，其余撤代数、历史重拉、batchBlock 清空', async() => {
+    // ── 部分回滚批次：操作目标用后端权威集合（actionTargets） ──────────
+
+    /** 部分回滚批次：f_01 已回滚 / f_02 已写入 / f_03 待写入。后端按当前盘面
+     *  给出权威目标——续做会改写所有「仍等于替换前内容」的片段（含已回滚的
+     *  f_01，不只 pending），回退只碰已写入的 f_02 */
+    const partial = {
+        summary:       batch({ id: 'b_9', state: 'failedPartial', totalFragments: 3, totalMatches: 4 }),
+        fragments:     [batchFragment('f_01', { status: 'rolledBack' }), batchFragment('f_02'), batchFragment('f_03', { status: 'pending' })],
+        actionTargets: { undo: [] as string[], complete: ['f_01', 'f_03'], rollback: ['f_02'] },
+    }
+
+    it('部分回滚续做：written 的草稿不拦（不在目标里），rolledBack 与 pending 记代', async() => {
+        const { ws, r } = await boot()
+
+        // 草稿在 f_02（written，续做不会改写）→ 不拦
+        await draftIn(ws, 'f_02', 'dirty')
+        const recovering = r.recover('b_9', 'complete')
+        details[0]!.resolve(partial)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ops.length).toBe(1)
+        expect(r.batchBlockFor('b_9', 'complete')).toBeNull()
+        expect(ws.externalEpochOf('f_01')).toBe(1) // rolledBack 仍在续做目标里 → 记代
+        expect(ws.externalEpochOf('f_02')).toBe(0) // written 不在目标里 → 不记代
+        expect(ws.externalEpochOf('f_03')).toBe(1)
+        ops[0]!.resolve({ status: 'recovered', batch: partial.summary, changedFragmentIds: ['f_01', 'f_03'] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await recovering).toMatchObject({ status: 'recovered' })
+    })
+
+    for (const { state, reason } of STATES) {
+        it(`f_01（rolledBack）草稿 ${state} → 续做被拦不发请求（旧推断只看 pending 会放行）`, async() => {
+            const { ws, r } = await boot()
+            await draftIn(ws, 'f_01', state)
+
+            const recovering = r.recover('b_9', 'complete')
+            details[0]!.resolve(partial)
+            await vi.advanceTimersByTimeAsync(0)
+            expect(await recovering).toBeNull()
+            expect(ops.length).toBe(0)
+            expect(r.batchBlockFor('b_9', 'complete')?.ids).toEqual(['f_01'])
+            expect(r.batchBlockFor('b_9', 'complete')?.states.f_01).toBe(state)
+            expect(r.batchBlockFor('b_9', 'complete')?.reason).toContain(reason)
+            expect(ws.externalEpochOf('f_01')).toBe(0) // 被拦不记代
+            expect(ws.externalEpochOf('f_03')).toBe(0)
+        })
+    }
+
+    it('部分回滚回退：只碰 written 的 f_02——它的草稿拦回退，其余草稿不拦', async() => {
+        const { ws, r } = await boot()
+        await draftIn(ws, 'f_02', 'dirty')
+
+        const blocked = r.recover('b_9', 'rollback')
+        details[0]!.resolve(partial)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await blocked).toBeNull()
+        expect(ops.length).toBe(0)
+        expect(r.batchBlockFor('b_9', 'rollback')?.ids).toEqual(['f_02'])
+
+        // 处理掉 f_02 的草稿：阻止自动解除
+        ws.editFragment('f_02', '处理后的稿')
+        await vi.advanceTimersByTimeAsync(800)
+        writes[0]!.resolve({ status: 'saved', text: '处理后的正文\n' })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.batchBlockFor('b_9', 'rollback')).toBeNull()
+
+        // 草稿在 f_03（pending，不在回退目标里）→ 不拦
+        await draftIn(ws, 'f_03', 'dirty')
+        const rollingBack = r.recover('b_9', 'rollback')
+        details[1]!.resolve(partial)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ops.length).toBe(1)
+        expect(r.batchBlockFor('b_9', 'rollback')).toBeNull()
+        expect(ws.externalEpochOf('f_02')).toBe(1) // 只有目标里的 f_02 记代
+        expect(ws.externalEpochOf('f_01')).toBe(0)
+        expect(ws.externalEpochOf('f_03')).toBe(0)
+        ops[0]!.resolve({ status: 'recovered', batch: batch({ state: 'rolledBack' }), changedFragmentIds: ['f_02'] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await rollingBack).toMatchObject({ status: 'recovered' })
+    })
+
+    it('被拦后处理掉草稿：阻止记录自动解除，重试放行', async() => {
+        const { ws, r } = await boot()
+        await draftIn(ws, 'f_01', 'dirty')
+        const blocked = r.recover('b_9', 'complete')
+        details[0]!.resolve(partial)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await blocked).toBeNull()
+        expect(r.batchBlockFor('b_9', 'complete')).not.toBeNull()
+
+        // 草稿保存成功（不再有草稿）→ 阻止记录自动解除
+        ws.editFragment('f_01', '处理后的稿')
+        await vi.advanceTimersByTimeAsync(800)
+        writes[0]!.resolve({ status: 'saved', text: '处理后的正文\n' })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.batchBlockFor('b_9', 'complete')).toBeNull()
+
+        // 重试放行
+        const retry = r.recover('b_9', 'complete')
+        details[1]!.resolve(partial)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ops.length).toBe(1)
+        ops[0]!.resolve({ status: 'recovered', batch: partial.summary, changedFragmentIds: ['f_01', 'f_03'] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await retry).toMatchObject({ status: 'recovered' })
+    })
+
+    it('无关片段（不在批次里）有草稿不拦续做', async() => {
+        const { ws, r } = await boot()
+        await draftIn(ws, 'f_02', 'dirty') // f_02 不在这份批次详情里
+
+        const recovering = r.recover('b_9', 'complete')
+        details[0]!.resolve({
+            summary:       batch({ id: 'b_9', state: 'failedPartial' }),
+            fragments:     [batchFragment('f_01')],
+            actionTargets: { undo: [] as string[], complete: [], rollback: ['f_01'] },
+        })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ops.length).toBe(1)
+        expect(r.batchBlockFor('b_9', 'complete')).toBeNull()
+        ops[0]!.resolve({ status: 'recovered', batch: partial.summary, changedFragmentIds: [] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await recovering).toMatchObject({ status: 'recovered' })
+    })
+
+    it('回退中途冲突（前盘面全 written）：只按回执的 changedFragmentIds 刷新，不再重拉详情', async() => {
         const { ws, r } = await boot()
         const batchesCalls = () => invokeCalls('replace_batches').length
         const before = batchesCalls()
 
-        const recovering = r.recover('b_9', 'complete')
+        // 回退目标 = 三个已写入片段；回退中途被外部换稿撞上 → conflict。
+        // 本次净改动只有 f_0001（后盘面 [pending,conflict,written]），前端只认回执
+        const rollingBack = r.recover('b_9', 'rollback')
         details[0]!.resolve({
-            summary:   batch({ id: 'b_9', state: 'failedPartial' }),
-            fragments: [batchFragment('f_01', { status: 'pending' }), batchFragment('f_02', { status: 'written' })],
+            summary:       batch({ id: 'b_9', state: 'applying' }),
+            fragments:     [batchFragment('f_0001'), batchFragment('f_0002'), batchFragment('f_0003')],
+            actionTargets: { undo: [] as string[], complete: [], rollback: ['f_0001', 'f_0002', 'f_0003'] },
         })
         await vi.advanceTimersByTimeAsync(0)
-        expect(bridge.invoke).toHaveBeenCalledWith('replace_recover', { root: '/book', batchId: 'b_9', action: 'complete' })
+        expect(ws.externalEpochOf('f_0001')).toBe(1) // 三个目标都记了代
+        expect(ws.externalEpochOf('f_0002')).toBe(1)
+        expect(ws.externalEpochOf('f_0003')).toBe(1)
 
-        // 中途被外部改动撞上：本次把 f_01 写上了，f_02 是执行阶段就写过的
         ops[0]!.resolve({
-            status:    'conflict',
-            conflicts: [{ fragmentId: 'f_01', sceneId: 'sc_01', chapterTitle: '一章', reason: '内容已被修改' }],
-            message:   '恢复期间正文被改动，已写入 1 个片段',
+            status:             'conflict',
+            conflicts:          [{ fragmentId: 'f_0002', sceneId: 'sc_02', chapterTitle: '二章', reason: '正文与回退前不符' }],
+            message:            '回退期间正文被改动，已回退 1 个片段',
+            changedFragmentIds: ['f_0001'],
         })
         await vi.advanceTimersByTimeAsync(0)
 
-        // conflict → 重拉批次详情看真实进度（f_01 已写入、f_02 也是 written）
-        details[1]!.resolve({
-            summary:   batch({ id: 'b_9', state: 'applying' }),
-            fragments: [batchFragment('f_01', { status: 'written' }), batchFragment('f_02', { status: 'written' })],
-        })
-        await vi.advanceTimersByTimeAsync(0)
-
-        expect(await recovering).toMatchObject({ status: 'conflict' })
-        expect(ws.externalEpochOf('f_01')).toBe(1) // 本次真写了：代数保留给编辑器消耗
-        expect(bridge.invoke).toHaveBeenCalledWith('scene_words_for_fragments', { root: '/book', fragmentIds: ['f_01', 'f_02'] })
+        expect(await rollingBack).toMatchObject({ status: 'conflict' })
+        expect(ws.externalEpochOf('f_0001')).toBe(1) // 本次真回退了：代数保留给编辑器消耗
+        expect(ws.externalEpochOf('f_0002')).toBe(0) // 没动过的片段撤回代数
+        expect(ws.externalEpochOf('f_0003')).toBe(0)
+        expect(bridge.invoke).toHaveBeenCalledWith('scene_words_for_fragments', { root: '/book', fragmentIds: ['f_0001'] })
+        expect(invokeCalls('replace_batch_detail').length).toBe(1) // 冲突不再重拉详情
         expect(batchesCalls()).toBe(before + 1) // 历史重拉
         expect(r.batchBlocks.size).toBe(0)
         expect(r.busyBatchId).toBeNull()
     })
 
-    it('恢复冲突但详情拉不到：代数全部撤掉（退回保守处理）', async() => {
+    it('续做中途冲突（前盘面 [written,pending,pending]）：同样只刷回执给出的净改动片段', async() => {
         const { ws, r } = await boot()
-        const recovering = r.recover('b_9', 'complete')
+
+        // 续做目标 = 两个待写入片段；中途冲突，本次净改动只有 f_0002
+        const completing = r.recover('b_9', 'complete')
         details[0]!.resolve({
-            summary:   batch({ id: 'b_9', state: 'failedPartial' }),
-            fragments: [batchFragment('f_01', { status: 'pending' })],
+            summary:       batch({ id: 'b_9', state: 'applying' }),
+            fragments:     [batchFragment('f_0001'), batchFragment('f_0002', { status: 'pending' }), batchFragment('f_0003', { status: 'pending' })],
+            actionTargets: { undo: [] as string[], complete: ['f_0002', 'f_0003'], rollback: ['f_0001'] },
         })
         await vi.advanceTimersByTimeAsync(0)
-        ops[0]!.resolve({ status: 'conflict', conflicts: [], message: '恢复期间正文被改动' })
+
+        ops[0]!.resolve({
+            status:             'conflict',
+            conflicts:          [{ fragmentId: 'f_0003', sceneId: 'sc_03', chapterTitle: '三章', reason: '正文与续做前不符' }],
+            message:            '恢复期间正文被改动，已写入 1 个片段',
+            changedFragmentIds: ['f_0002'],
+        })
         await vi.advanceTimersByTimeAsync(0)
-        details[1]!.reject(new Error('读取失败'))
+
+        expect(await completing).toMatchObject({ status: 'conflict' })
+        expect(ws.externalEpochOf('f_0002')).toBe(1) // 本次真写了：保留
+        expect(ws.externalEpochOf('f_0003')).toBe(0) // 没写成：撤回
+        expect(ws.externalEpochOf('f_0001')).toBe(0) // 不在续做目标里，从未记代
+        expect(bridge.invoke).toHaveBeenCalledWith('scene_words_for_fragments', { root: '/book', fragmentIds: ['f_0002'] })
+        expect(invokeCalls('replace_batch_detail').length).toBe(1) // 冲突不再重拉详情
+        expect(r.busyBatchId).toBeNull()
+    })
+
+    it('冲突回执没有净改动（changedFragmentIds 空）：代数全部撤掉、不重拉详情', async() => {
+        const { ws, r } = await boot()
+
+        const completing = r.recover('b_9', 'complete')
+        details[0]!.resolve({
+            summary:       batch({ id: 'b_9', state: 'failedPartial' }),
+            fragments:     [batchFragment('f_01', { status: 'pending' })],
+            actionTargets: { undo: [] as string[], complete: ['f_01'], rollback: [] },
+        })
         await vi.advanceTimersByTimeAsync(0)
-        expect(await recovering).toMatchObject({ status: 'conflict' })
-        expect(ws.externalEpochOf('f_01')).toBe(0) // 详情拿不到就不保留任何代数
+        ops[0]!.resolve({ status: 'conflict', conflicts: [], message: '恢复期间正文被改动，一处未改', changedFragmentIds: [] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await completing).toMatchObject({ status: 'conflict' })
+        expect(ws.externalEpochOf('f_01')).toBe(0) // 一处未改：代数全部撤掉
+        expect(invokeCalls('replace_batch_detail').length).toBe(1)
         expect(r.busyBatchId).toBeNull()
     })
 
@@ -929,7 +1104,7 @@ describe('撤销恢复的草稿防线', () => {
         const { ws, r } = await boot()
         await draftIn(ws, 'f_01', 'dirty')
         const blocked = r.undo('b_1')
-        details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')] })
+        details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')], actionTargets: { undo: ['f_01'], complete: [], rollback: [] } })
         await vi.advanceTimersByTimeAsync(0)
         expect(await blocked).toBeNull()
         expect(r.batchBlockFor('b_1', 'undo')).not.toBeNull()
@@ -944,7 +1119,7 @@ describe('撤销恢复的草稿防线', () => {
         // 再造一次阻止，然后同批次同动作重试：旧记录清掉重新核对
         ws.editFragment('f_01', '又改了')
         const again = r.undo('b_1')
-        details[1]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')] })
+        details[1]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')], actionTargets: { undo: ['f_01'], complete: [], rollback: [] } })
         await vi.advanceTimersByTimeAsync(0)
         expect(await again).toBeNull()
         expect(ops.length).toBe(0)
@@ -952,7 +1127,7 @@ describe('撤销恢复的草稿防线', () => {
 
         // 换批次不清别的记录：b_1 的阻止保留，b_2 各自核对
         const other = r.undo('b_2')
-        details[2]!.resolve({ summary: batch({ id: 'b_2' }), fragments: [batchFragment('f_01')] })
+        details[2]!.resolve({ summary: batch({ id: 'b_2' }), fragments: [batchFragment('f_01')], actionTargets: { undo: ['f_01'], complete: [], rollback: [] } })
         await vi.advanceTimersByTimeAsync(0)
         expect(await other).toBeNull()
         expect(ops.length).toBe(0) // f_01 草稿仍在，同样拦下
@@ -970,8 +1145,9 @@ describe('撤销恢复的草稿防线', () => {
 
         // 未完成批次：f_01 已写入（回退会碰）、f_02 待写入（续做会碰）
         const d = {
-            summary:   batch({ id: 'b_9', state: 'applying' }),
-            fragments: [batchFragment('f_01', { status: 'written' }), batchFragment('f_02', { status: 'pending' })],
+            summary:       batch({ id: 'b_9', state: 'applying' }),
+            fragments:     [batchFragment('f_01', { status: 'written' }), batchFragment('f_02', { status: 'pending' })],
+            actionTargets: { undo: [] as string[], complete: ['f_02'], rollback: ['f_01'] },
         }
 
         // f_01 有草稿：回退被拦
@@ -999,8 +1175,9 @@ describe('撤销恢复的草稿防线', () => {
     it('同一批次续做被拦后回退照常可发：互不影响（与上面反向）', async() => {
         const { ws, r } = await boot()
         const d = {
-            summary:   batch({ id: 'b_9', state: 'applying' }),
-            fragments: [batchFragment('f_01', { status: 'written' }), batchFragment('f_02', { status: 'pending' })],
+            summary:       batch({ id: 'b_9', state: 'applying' }),
+            fragments:     [batchFragment('f_01', { status: 'written' }), batchFragment('f_02', { status: 'pending' })],
+            actionTargets: { undo: [] as string[], complete: ['f_02'], rollback: ['f_01'] },
         }
 
         // f_02 有草稿：续做被拦
@@ -1031,7 +1208,7 @@ describe('撤销恢复的草稿防线', () => {
             await draftIn(ws, 'f_01', 'dirty')
 
             const preparing = r.prepareBatchOperations('b_1', ['undo'])
-            details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')] })
+            details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')], actionTargets: { undo: ['f_01'], complete: [], rollback: [] } })
             await vi.advanceTimersByTimeAsync(0)
             await preparing
             expect(ops.length).toBe(0) // 只查不发
@@ -1041,7 +1218,7 @@ describe('撤销恢复的草稿防线', () => {
 
             // 界面据此禁用后，用户绕过禁用再发起（第二次点击的最终闸门）仍被拦
             const undoing = r.undo('b_1')
-            details[1]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')] })
+            details[1]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')], actionTargets: { undo: ['f_01'], complete: [], rollback: [] } })
             await vi.advanceTimersByTimeAsync(0)
             expect(await undoing).toBeNull()
             expect(ops.length).toBe(0)
@@ -1052,8 +1229,9 @@ describe('撤销恢复的草稿防线', () => {
 
             // f_01 = pending（续做会写）、f_02 = written（回退会碰、撤销会碰）
             const d = {
-                summary:   batch({ id: 'b_9', state: 'failedPartial' }),
-                fragments: [batchFragment('f_01', { status: 'pending' }), batchFragment('f_02', { status: 'written' })],
+                summary:       batch({ id: 'b_9', state: 'failedPartial' }),
+                fragments:     [batchFragment('f_01', { status: 'pending' }), batchFragment('f_02', { status: 'written' })],
+                actionTargets: { undo: ['f_01', 'f_02'] as string[], complete: ['f_01'], rollback: ['f_02'] },
             }
             await draftIn(ws, 'f_01', 'dirty')
 
@@ -1097,7 +1275,7 @@ describe('撤销恢复的草稿防线', () => {
             const undoing = r.undo('b_1') // 占住互斥（详情在途）
             await r.prepareBatchOperations('b_1', ['undo'])
             expect(detailCalls()).toBe(1) // 只有 applyBatchOperation 自己那次
-            details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')] })
+            details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')], actionTargets: { undo: ['f_01'], complete: [], rollback: [] } })
             await vi.advanceTimersByTimeAsync(0)
             ops[0]!.resolve({ status: 'undone', batch: batch({ kind: 'undo' }), undoBatchId: 'b_2', changedFragmentIds: ['f_01'] })
             await vi.advanceTimersByTimeAsync(0)
