@@ -9,8 +9,8 @@
 //!   的最后一道防线），执行必须报 `Err` 且一处不写
 //!
 //! chapters.toml / structure.toml 直接改写以模拟用户的移动操作。计划表
-//! （`replace::MAX_PLANS` = 8）是进程级共享：本文件全部用例合计登记 8 份计划
-//! （命中原文用例的基线计划走引擎级 preview，不登记），不会触发淘汰。
+//! （`replace::MAX_PLANS` = 16）是进程级共享：本文件全部用例合计登记 10 份
+//! 计划（命中原文用例的基线计划走引擎级 preview，不登记），不会触发淘汰。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -326,6 +326,147 @@ fn unselected_chapter_moved_does_not_block_selected_fragments() {
     let detail = replace::batch_detail(&root, &names[0]).unwrap();
     assert_eq!(detail.summary.state, BatchState::Applied);
     assert_eq!(detail.summary.total_fragments, 1);
+}
+
+// ============================================================================
+// P1：混合勾选的预检口径 — 入口只核对真的会写入的片段
+// ============================================================================
+
+/// 混合勾选场景：片段一 `Alpha alpha`、片段二 `alpha`，忽略大小写把 `Alpha`
+/// 换成 `Alpha`（原样替换）。片段一里有原样命中（matched == replaced，选中
+/// 它不会写入片段一）与会变命中（alpha → Alpha）各一条，片段二一条会变命中
+struct AlphaScenario {
+    dir: tempfile::TempDir,
+    paths: ProjectPaths,
+    f1: String,
+    f2: String,
+    plan: ReplacePlan,
+    /// 片段一里原样的命中（matched == replaced）
+    f1_same: String,
+    /// 片段一里会变的命中（matched != replaced）
+    f1_change: String,
+    /// 片段二里会变的命中
+    f2_change: String,
+}
+
+fn setup_alpha_scenario() -> AlphaScenario {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch1, sc1) = make_scene(&paths, "第一章");
+    let f1 = mutations::create_fragment(&paths, &sc1, "Alpha alpha").unwrap();
+    let (_ch2, sc2) = make_scene(&paths, "第二章");
+    let f2 = mutations::create_fragment(&paths, &sc2, "alpha").unwrap();
+
+    let plan = replace::preview(&root, &opts("Alpha", "Alpha"), &ReplaceScope::All).unwrap();
+    assert_eq!(plan.summary.total_matches, 3, "片段一 2 处 + 片段二 1 处");
+    assert_eq!(plan.fragments.len(), 2);
+    let mut same: Vec<String> = plan
+        .matches
+        .iter()
+        .filter(|m| m.fragment_id == f1 && m.matched == m.replaced)
+        .map(|m| m.id.clone())
+        .collect();
+    let mut change1: Vec<String> = plan
+        .matches
+        .iter()
+        .filter(|m| m.fragment_id == f1 && m.matched != m.replaced)
+        .map(|m| m.id.clone())
+        .collect();
+    let mut change2: Vec<String> = plan
+        .matches
+        .iter()
+        .filter(|m| m.fragment_id == f2 && m.matched != m.replaced)
+        .map(|m| m.id.clone())
+        .collect();
+    assert_eq!(same.len(), 1, "片段一恰有一条原样命中");
+    assert_eq!(change1.len(), 1, "片段一恰有一条会变命中");
+    assert_eq!(change2.len(), 1, "片段二恰有一条会变命中");
+    AlphaScenario {
+        dir,
+        paths,
+        f1,
+        f2,
+        plan,
+        f1_same: same.remove(0),
+        f1_change: change1.remove(0),
+        f2_change: change2.remove(0),
+    }
+}
+
+/// 片段一里只选原样的 `Alpha`（matched == replaced，不会写入）加片段二的
+/// 会变命中，预览后把片段一整体换稿：入口只核对真的会写入的片段，片段一
+/// 的换稿不得阻塞 → 仍 `Applied`，只写片段二，片段一（连同外部改动）逐
+/// 字节不变、无新快照
+#[test]
+fn selected_no_change_hits_do_not_block_write_scope() {
+    let s = setup_alpha_scenario();
+    let ids = vec![s.f1_same.clone(), s.f2_change.clone()];
+
+    // 预览后外部把片段一整体换稿；换稿后的盘面就是执行必须保持的原样
+    let f1_tampered = format!("{}（预览后外部改过）", read_frag(&s.paths, &s.f1));
+    std::fs::write(frag_path(&s.paths, &s.f1), &f1_tampered).unwrap();
+    // 预期的写入结果在执行前算好（执行后盘面已是 after，不能再按盘面算）
+    let f2_before = read_frag(&s.paths, &s.f2);
+    let expected_f2 = expected_after(&s.paths, &s.f2, &s.plan);
+    let f1_versions = version_count(&s.paths, &s.f1);
+    let f2_versions = version_count(&s.paths, &s.f2);
+
+    let outcome =
+        replace::execute(s.dir.path(), &s.plan.plan_id, &Selection::Matches { ids }).unwrap();
+    let ExecuteOutcome::Applied {
+        batch,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Applied，实际：{outcome:?}");
+    };
+    assert_eq!(changed_fragment_ids, vec![s.f2.clone()], "只写片段二");
+    assert_eq!(batch.state, BatchState::Applied);
+    assert_eq!(batch.total_fragments, 1, "写入范围只有片段二");
+    assert_eq!(batch.total_matches, 1, "只统计会变的选中命中");
+
+    // 片段一逐字节不变（外部改动原样保留）、无新版本快照
+    assert_eq!(read_frag(&s.paths, &s.f1), f1_tampered);
+    assert_eq!(version_count(&s.paths, &s.f1), f1_versions);
+    // 片段二恰有一份新快照 == 写入前内容，正文 == 预期写入结果
+    assert_eq!(version_count(&s.paths, &s.f2), f2_versions + 1);
+    let versions = history::list_versions(&s.paths, &s.f2).unwrap();
+    let latest = history::read_version(&s.paths, &s.f2, versions[0].timestamp).unwrap();
+    assert_eq!(latest, f2_before);
+    assert_eq!(read_frag(&s.paths, &s.f2), expected_f2);
+
+    // 批次记录恰好一笔，逐片段只有片段二
+    let names = batch_dir_names(s.dir.path());
+    assert_eq!(names.len(), 1);
+    let detail = replace::batch_detail(s.dir.path(), &names[0]).unwrap();
+    assert_eq!(detail.summary.id, batch.id);
+    assert_eq!(detail.fragments.len(), 1);
+    assert_eq!(detail.fragments[0].fragment_id, s.f2);
+}
+
+/// 对照：选了片段一里会变的那条命中（真的会写入片段一）加片段二的命中、
+/// 再换稿片段一 → 仍 `Stale` 且恰为片段一；零写入
+#[test]
+fn selected_changing_hit_of_tampered_fragment_is_stale() {
+    let s = setup_alpha_scenario();
+    let ids = vec![s.f1_change.clone(), s.f2_change.clone()];
+
+    let f1_tampered = format!("{}（预览后外部改过）", read_frag(&s.paths, &s.f1));
+    std::fs::write(frag_path(&s.paths, &s.f1), &f1_tampered).unwrap();
+    let expected_tree = snapshot_tree(s.dir.path());
+    let f1_versions = version_count(&s.paths, &s.f1);
+    let f2_versions = version_count(&s.paths, &s.f2);
+    assert!(batch_dir_names(s.dir.path()).is_empty());
+
+    let outcome =
+        replace::execute(s.dir.path(), &s.plan.plan_id, &Selection::Matches { ids }).unwrap();
+    let stale = expect_stale(outcome);
+    assert_eq!(stale, vec![s.f1.clone()], "会写入的片段被换稿，必须拦下");
+
+    assert_tree_unchanged(s.dir.path(), &expected_tree);
+    assert_eq!(version_count(&s.paths, &s.f1), f1_versions);
+    assert_eq!(version_count(&s.paths, &s.f2), f2_versions);
+    assert!(batch_dir_names(s.dir.path()).is_empty());
 }
 
 // ============================================================================
