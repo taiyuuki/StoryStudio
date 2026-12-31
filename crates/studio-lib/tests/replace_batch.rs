@@ -5537,3 +5537,802 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
         }
     }
 }
+
+// ============================================================================
+// 第五轮返修：副本记录写不进盘上清单时，回执如实报告（recordSaved = false）
+// 与副本路径的可移植形态
+// ============================================================================
+
+/// 历史记录保存失败的回执提示开头（与实现的固定文案一致）
+const RECORD_FAILED_NOTE: &str = "历史记录保存失败";
+
+/// 回执说明的收尾断言：原说明仍在（追加而非替换），其后是「历史记录保存
+/// 失败 … 请立即按下面的位置人工核对」与逐份副本的绝对路径；不承诺
+/// 「见修改记录」
+fn assert_unsaved_record_note(message: &str, base: &str, copies: &[(String, std::path::PathBuf)]) {
+    assert!(message.contains(base), "原说明应保留：{message}");
+    let note_at = message
+        .find(RECORD_FAILED_NOTE)
+        .unwrap_or_else(|| panic!("回执应说明历史记录保存失败：{message}"));
+    let base_at = message
+        .find(base)
+        .unwrap_or_else(|| panic!("原说明应保留：{message}"));
+    assert!(base_at < note_at, "提示应追加在原说明之后：{message}");
+    assert!(message.contains("修改记录里看不到这些副本"), "{message}");
+    assert!(
+        message.contains("请立即按下面的位置人工核对："),
+        "{message}"
+    );
+    for (fragment_id, absolute) in copies {
+        let shown = format!("片段 {fragment_id}：{}", absolute.display());
+        assert!(
+            message.contains(&shown),
+            "回执应当场给出副本的完整路径 {shown}：{message}"
+        );
+    }
+    assert!(
+        !message.contains("见修改记录"),
+        "记录未落盘时不得承诺可在修改记录找回：{message}"
+    );
+}
+
+/// 目录权限（unix；严格版：设不上立即失败，避免用例因权限未生效而误报）
+#[cfg(unix)]
+fn chmod(dir: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// 批次记录目录里唯一的批次目录（新建项目只会有这一笔）
+#[cfg(unix)]
+fn only_batch_dir(root: &Path) -> std::path::PathBuf {
+    let entries: Vec<_> = std::fs::read_dir(batches_root(root))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(entries.len(), 1, "应恰有一个批次目录：{entries:?}");
+    entries[0].clone()
+}
+
+/// 盘上清单与历史（从盘读）共同断言：清单 JSON 不含副本路径与 recordSaved
+/// 键，列表行与详情的副本列表为空且 record_saved 恒为 true（读路径不报错、
+/// 不丢批次）
+fn assert_history_reflects_disk_without_copies(root: &Path, batch_id: &str, copy_rel_prefix: &str) {
+    let raw =
+        std::fs::read_to_string(batches_root(root).join(batch_id).join("manifest.json")).unwrap();
+    assert!(
+        !raw.contains(copy_rel_prefix) && !raw.contains("recordSaved"),
+        "清单写不进去时盘上不应被改写：{raw}"
+    );
+    let rows = replace::list_batches(root).unwrap();
+    let row = rows
+        .iter()
+        .find(|s| s.id == batch_id)
+        .unwrap_or_else(|| panic!("历史列表应含批次 {batch_id}"));
+    assert!(
+        row.preserved_copies.is_empty(),
+        "盘上确实没记上，历史如实为空：{:?}",
+        row.preserved_copies
+    );
+    assert!(row.record_saved, "从盘读出的记录恒为已落盘");
+    let detail = replace::batch_detail(root, batch_id).unwrap();
+    assert!(detail.summary.preserved_copies.is_empty());
+    assert!(detail.summary.record_saved);
+}
+
+/// 构造双重竞写时序的钩子：对 `path` 第 1 次 BeforeSwap 回调时外部保存
+/// `first`；第 2 次（换回前）先执行 `before_second`（把批次目录设为只读 /
+/// 恢复权限），再外部保存 `second` → 连续竞写，较新一份保全到 raced/，
+/// 原位置留 `first`
+#[cfg(unix)]
+fn double_race_hook(
+    path: &Path,
+    first: &str,
+    second: &str,
+    before_second: impl FnMut() + 'static,
+) -> journal_hooks::BeforeCommitHook {
+    let target = path.to_path_buf();
+    let first = first.to_string();
+    let second = second.to_string();
+    let mut before_second = before_second;
+    let hits = Cell::new(0usize);
+    Box::new(move |t: &Path, s: journal_hooks::Stage| {
+        if *t != target || s != journal_hooks::Stage::BeforeSwap {
+            return;
+        }
+        let n = hits.get() + 1;
+        hits.set(n);
+        match n {
+            1 => external_atomic_save(&target, &first),
+            2 => {
+                before_second();
+                external_atomic_save(&target, &second);
+            }
+            _ => {}
+        }
+    })
+}
+
+/// 执行 · 双重竞写 + 批次目录只读（独立验收时序 unwritable.rs · double）：外部
+/// 稿乙保全到 raced/，但即时记录与收尾清单都写不进批次目录 → 回执 Failed、
+/// `record_saved == false`、message 当场给出副本的绝对路径与人工核对提示；
+/// 恢复权限后历史如实反映盘上清单（副本列表为空）
+#[cfg(unix)]
+#[test]
+fn execute_readonly_batch_dir_receipt_carries_copy_paths() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let before = read_frag(&paths, &f1);
+    let external_a = before.replace("旧名一", "外部稿甲");
+    let external_b = before.replace("旧名一", "外部稿乙");
+    let plan = build_plan(&paths, &root, "p-unsaved-exec", "旧名", "新名");
+
+    // 第 2 次回调时批次目录已建好（第 1 步写过清单）：整个目录设为只读，
+    // 保全目录 raced/ 仍可写
+    let hook_root = root.clone();
+    let hook = double_race_hook(
+        &frag_path(&paths, &f1),
+        &external_a,
+        &external_b,
+        move || chmod(&only_batch_dir(&hook_root), 0o555),
+    );
+    let _guard = HookGuard::install(hook);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    // 恢复权限：让临时目录能被清理，也让随后的历史读取不受影响
+    chmod(&only_batch_dir(&root), 0o755);
+
+    let ExecuteOutcome::Failed {
+        batch: Some(batch),
+        message,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("双重竞写 + 目录只读必须报失败，实际: {outcome:?}");
+    };
+    assert_eq!(batch.state, BatchState::RolledBack, "已写片段全部回滚");
+    assert!(changed_fragment_ids.is_empty());
+    assert!(
+        !batch.record_saved,
+        "副本记录写不进盘上清单 → record_saved == false"
+    );
+    // 回执仍带副本记录（内存）：相对路径为可移植形态，绝对路径指向保全文件
+    assert_eq!(batch.preserved_copies.len(), 1);
+    let copy = &batch.preserved_copies[0];
+    assert_eq!(copy.fragment_id, f1);
+    assert_eq!(copy.note, COPY_NOTE_CONFLICT);
+    assert!(
+        copy.path.starts_with(".novelstudio/replace/raced/"),
+        "{}",
+        copy.path
+    );
+    let raced = std::path::PathBuf::from(&copy.absolute_path);
+    assert_eq!(
+        raced,
+        root.join(&copy.path),
+        "相对路径拼上项目根 == 绝对路径"
+    );
+    assert_unsaved_record_note(
+        &message,
+        "已回滚全部已写入片段",
+        &[(f1.clone(), raced.clone())],
+    );
+    // 线上形态：recordSaved: false
+    let json = serde_json::to_value(&batch).unwrap();
+    assert_eq!(json["recordSaved"], serde_json::json!(false));
+    // 盘面：原位置 == 外部稿甲；回执给出的位置上就是外部稿乙
+    assert_eq!(read_frag(&paths, &f1), external_a);
+    assert_eq!(std::fs::read_to_string(&raced).unwrap(), external_b);
+    // 历史如实：盘上确实没记上
+    assert_history_reflects_disk_without_copies(&root, &batch.id, "raced/");
+}
+
+/// 执行 · 同一时序，但权限在收尾清单写入之前恢复（第 1 个片段的回滚提交窗口
+/// 里把批次目录改回可写）：回滚期间的清单重写与收尾重试都成功 →
+/// `record_saved == true`、message 保持现状（不含「历史记录保存失败」）、
+/// 历史里有这份副本
+#[cfg(unix)]
+#[test]
+fn execute_readonly_restored_before_final_write_keeps_record_saved_true() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f1_before = read_frag(&paths, &f1);
+    let f2_before = read_frag(&paths, &f2);
+    let external_a = f2_before.replace("旧名二", "外部稿甲");
+    let external_b = f2_before.replace("旧名二", "外部稿乙");
+    let plan = build_plan(&paths, &root, "p-unsaved-restore", "旧名", "新名");
+
+    // f2：双重竞写 + 批次目录只读；f1：第 1 次回调是正向提交（放行），第 2 次
+    // 是回滚提交——此时副本记录已因目录只读写失败，改回可写让收尾重试成功
+    let hook_root = root.clone();
+    let restore_root = root.clone();
+    let t1 = frag_path(&paths, &f1);
+    let f1_calls = std::rc::Rc::new(Cell::new(0usize));
+    let f1_calls_hook = std::rc::Rc::clone(&f1_calls);
+    let mut f2_hook = double_race_hook(
+        &frag_path(&paths, &f2),
+        &external_a,
+        &external_b,
+        move || chmod(&only_batch_dir(&hook_root), 0o555),
+    );
+    let hook = Box::new(move |t: &Path, s: journal_hooks::Stage| {
+        if *t == t1 && s == journal_hooks::Stage::BeforeSwap {
+            let n = f1_calls_hook.get() + 1;
+            f1_calls_hook.set(n);
+            if n == 2 {
+                chmod(&only_batch_dir(&restore_root), 0o755);
+            }
+        }
+        f2_hook(t, s);
+    });
+    let _guard = HookGuard::install(hook);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    chmod(&only_batch_dir(&root), 0o755); // 已恢复；再设一次保证清理
+
+    let ExecuteOutcome::Failed {
+        batch: Some(batch),
+        message,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("双重竞写必须报失败，实际: {outcome:?}");
+    };
+    assert_eq!(
+        f1_calls.get(),
+        2,
+        "测试前提：f1 的第 2 次回调（回滚提交）确实发生，权限在此时恢复"
+    );
+    assert_eq!(batch.state, BatchState::RolledBack);
+    assert!(changed_fragment_ids.is_empty());
+    assert!(batch.record_saved, "收尾重试成功 → 已落盘");
+    assert!(
+        !message.contains(RECORD_FAILED_NOTE),
+        "收尾重试成功时说明保持现状：{message}"
+    );
+    assert!(message.contains("已回滚全部已写入片段"), "{message}");
+    assert_eq!(batch.preserved_copies.len(), 1);
+    assert_eq!(batch.preserved_copies[0].fragment_id, f2);
+    // 线上形态：recordSaved 为 true 不输出键
+    let json = serde_json::to_value(&batch).unwrap();
+    assert!(json.get("recordSaved").is_none(), "{json}");
+    // 盘面：f1 已回滚；f2 原位置 == 外部稿甲；副本 == 外部稿乙
+    assert_eq!(read_frag(&paths, &f1), f1_before);
+    assert_eq!(read_frag(&paths, &f2), external_a);
+    let copy = &batch.preserved_copies[0];
+    assert_eq!(
+        std::fs::read_to_string(root.join(&copy.path)).unwrap(),
+        external_b
+    );
+    // 历史：副本记上了
+    let row = replace::list_batches(&root)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == batch.id)
+        .unwrap();
+    assert_eq!(row.preserved_copies, batch.preserved_copies);
+    assert!(row.record_saved);
+    let detail = replace::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.summary.preserved_copies, batch.preserved_copies);
+    let raw =
+        std::fs::read_to_string(batches_root(&root).join(&batch.id).join("manifest.json")).unwrap();
+    assert!(
+        raw.contains(&copy.path) && !raw.contains("recordSaved"),
+        "{raw}"
+    );
+}
+
+/// 回滚路径 · 第 1 个片段写成功、第 2 个触发双重竞写 + 批次目录只读（直到
+/// execute 返回）：第 1 个回滚成功，但回滚期间的清单重写与收尾都写不进去 →
+/// 回执 RolledBack、`record_saved == false`、message 含副本绝对路径
+#[cfg(unix)]
+#[test]
+fn execute_rollback_with_readonly_batch_dir_reports_unsaved_record() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f1_before = read_frag(&paths, &f1);
+    let f2_before = read_frag(&paths, &f2);
+    let external_a = f2_before.replace("旧名二", "外部稿甲");
+    let external_b = f2_before.replace("旧名二", "外部稿乙");
+    let plan = build_plan(&paths, &root, "p-unsaved-rollback", "旧名", "新名");
+
+    let hook_root = root.clone();
+    let hook = double_race_hook(
+        &frag_path(&paths, &f2),
+        &external_a,
+        &external_b,
+        move || chmod(&only_batch_dir(&hook_root), 0o555),
+    );
+    let _guard = HookGuard::install(hook);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    chmod(&only_batch_dir(&root), 0o755);
+
+    let ExecuteOutcome::Failed {
+        batch: Some(batch),
+        message,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("双重竞写 + 目录只读必须报失败，实际: {outcome:?}");
+    };
+    assert_eq!(batch.state, BatchState::RolledBack, "第 1 个片段已回滚");
+    assert!(changed_fragment_ids.is_empty());
+    assert!(!batch.record_saved);
+    assert_eq!(batch.preserved_copies.len(), 1);
+    assert_eq!(batch.preserved_copies[0].fragment_id, f2);
+    let raced = std::path::PathBuf::from(&batch.preserved_copies[0].absolute_path);
+    assert_unsaved_record_note(
+        &message,
+        "已回滚全部已写入片段",
+        &[(f2.clone(), raced.clone())],
+    );
+    // 盘面：f1 回到替换前；f2 原位置 == 外部稿甲；副本 == 外部稿乙
+    assert_eq!(read_frag(&paths, &f1), f1_before);
+    assert_eq!(read_frag(&paths, &f2), external_a);
+    assert_eq!(std::fs::read_to_string(&raced).unwrap(), external_b);
+    assert_history_reflects_disk_without_copies(&root, &batch.id, "raced/");
+}
+
+/// 构造「换回失败（Manual）+ 批次目录只读」时序的钩子：对 `path` 第 1 次
+/// BeforeSwap 回调时外部保存 `external`；第 2 次（换回前）先执行
+/// `before_restore`（把批次目录设为只读），再把片段目录切成只读 → 换回
+/// 失败，外部稿保全到 raced/
+#[cfg(unix)]
+fn manual_readonly_hook(
+    path: &Path,
+    external: &str,
+    frags_dir: &Path,
+    before_restore: impl FnMut() + 'static,
+) -> journal_hooks::BeforeCommitHook {
+    let target = path.to_path_buf();
+    let external = external.to_string();
+    let frags_dir = frags_dir.to_path_buf();
+    let mut before_restore = before_restore;
+    let hits = Cell::new(0usize);
+    Box::new(move |t: &Path, s: journal_hooks::Stage| {
+        if *t != target || s != journal_hooks::Stage::BeforeSwap {
+            return;
+        }
+        let n = hits.get() + 1;
+        hits.set(n);
+        match n {
+            1 => external_atomic_save(&target, &external),
+            2 => {
+                before_restore();
+                chmod(&frags_dir, 0o555);
+            }
+            _ => {}
+        }
+    })
+}
+
+/// 恢复路径 · 续做遇 Manual（换回失败）+ 批次目录只读：外部稿保全到 raced/，
+/// 但记录写不进原批次清单 → `RecoverOutcome::Failed`、`batch.record_saved ==
+/// false`、message 含「历史记录保存失败」与副本绝对路径；净改动仍如实
+#[cfg(unix)]
+#[test]
+fn recover_complete_readonly_batch_dir_reports_unsaved_record() {
+    if !require_exchange_support() {
+        return;
+    }
+    let fx = crashed_replace_project(1);
+    // 前提：f1 == after（execute 已写入），f2..f6 == before
+    assert_eq!(read_frag(&fx.paths, &fx.frags[0]), fx.afters[0].1);
+    let f2 = &fx.frags[1];
+    let batch_dir = batches_root(&fx.root).join(&fx.batch_id);
+
+    // 续做第 1 个待写片段（f2）：第 1 次交换前外部保存稿甲；换回前把批次目录
+    // 与片段目录都设为只读 → 换回失败走保全，副本记录与收尾清单都写不进去
+    let frags_dir = fx.paths.fragments_dir();
+    let hook_batch = batch_dir.clone();
+    let hook = manual_readonly_hook(
+        &frag_path(&fx.paths, f2),
+        EXTERNAL_DRAFT_A,
+        &frags_dir,
+        move || chmod(&hook_batch, 0o555),
+    );
+    let _guard = HookGuard::install(hook);
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
+    drop(_guard);
+    set_dir_writable(&frags_dir);
+    chmod(&batch_dir, 0o755);
+
+    let RecoverOutcome::Failed {
+        batch: Some(batch),
+        message,
+        changed_fragment_ids,
+    } = recovered
+    else {
+        panic!("续做遇换回失败 + 目录只读必须报失败并带批次，实际: {recovered:?}");
+    };
+    assert_eq!(batch.state, BatchState::Applying, "批次保持未完成");
+    assert_eq!(batch.id, fx.batch_id);
+    assert!(!batch.record_saved);
+    assert_eq!(batch.preserved_copies.len(), 1);
+    assert_eq!(batch.preserved_copies[0].fragment_id, *f2);
+    assert_eq!(batch.preserved_copies[0].note, COPY_NOTE_MANUAL);
+    let raced = std::path::PathBuf::from(&batch.preserved_copies[0].absolute_path);
+    assert_unsaved_record_note(&message, "恢复中止", &[(f2.clone(), raced.clone())]);
+    // 净改动如实：换回失败时我们的内容已落位（盘面 == 目标内容）→ f2 计入
+    assert_eq!(changed_fragment_ids, vec![f2.clone()]);
+    assert_eq!(read_frag(&fx.paths, f2), fx.afters[1].1);
+    assert_eq!(std::fs::read_to_string(&raced).unwrap(), EXTERNAL_DRAFT_A);
+    assert_history_reflects_disk_without_copies(&fx.root, &fx.batch_id, "raced/");
+}
+
+/// 恢复路径 · 续做遇 Conflict 带副本（双重竞写）+ 批次目录只读：Conflict 回执
+/// 没有 batch 字段，提示追加在 message 里；外部新稿原位置不动，副本在 raced/
+#[cfg(unix)]
+#[test]
+fn recover_complete_conflict_readonly_batch_dir_appends_copy_paths_to_message() {
+    if !require_exchange_support() {
+        return;
+    }
+    let fx = crashed_replace_project(1);
+    let f2 = &fx.frags[1];
+    let batch_dir = batches_root(&fx.root).join(&fx.batch_id);
+    let hook_batch = batch_dir.clone();
+    let hook = double_race_hook(
+        &frag_path(&fx.paths, f2),
+        EXTERNAL_DRAFT_A,
+        EXTERNAL_DRAFT,
+        move || chmod(&hook_batch, 0o555),
+    );
+    let _guard = HookGuard::install(hook);
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
+    drop(_guard);
+    chmod(&batch_dir, 0o755);
+
+    let RecoverOutcome::Conflict {
+        conflicts,
+        message,
+        changed_fragment_ids,
+    } = recovered
+    else {
+        panic!("续做提交被连续竞写拦下必须停在冲突，实际: {recovered:?}");
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].fragment_id, *f2);
+    assert!(
+        changed_fragment_ids.is_empty(),
+        "被外部换稿拦下的片段不算净改动"
+    );
+    // 副本（外部稿乙）在 raced/，恰好一份；回执说明当场给出它的绝对路径
+    let raced = assert_single_raced_copy_with(&fx.root, EXTERNAL_DRAFT);
+    assert_unsaved_record_note(
+        &message,
+        "可在历史里再次恢复",
+        &[(f2.clone(), raced.clone())],
+    );
+    // 原位置留外部稿甲，一字未动
+    assert_eq!(read_frag(&fx.paths, f2), EXTERNAL_DRAFT_A);
+    assert_history_reflects_disk_without_copies(&fx.root, &fx.batch_id, "raced/");
+}
+
+/// raced 目录里恰好一份内容 == `content` 的副本，返回其路径
+fn assert_single_raced_copy_with(root: &Path, content: &str) -> std::path::PathBuf {
+    let raced_dir = root.join(".novelstudio").join("replace").join("raced");
+    let entries: Vec<_> = std::fs::read_dir(&raced_dir)
+        .expect("raced 目录应存在")
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(entries.len(), 1, "应恰好保全一份外部版本");
+    assert_eq!(std::fs::read_to_string(entries[0].path()).unwrap(), content);
+    entries[0].path()
+}
+
+/// 撤销路径 · 撤销事务遇 Manual（换回失败）+ 撤销批次目录只读：副本保全到
+/// raced/，但记录写不进撤销批次的清单 → `UndoOutcome::Failed`、
+/// `batch.record_saved == false`、message 含副本绝对路径；原批次仍 Applied
+#[cfg(unix)]
+#[test]
+fn undo_readonly_batch_dir_reports_unsaved_record() {
+    if !require_exchange_support() {
+        return;
+    }
+    let AppliedFixture {
+        _dir,
+        paths,
+        root,
+        frags,
+        befores,
+        batch_id: x_id,
+    } = applied_replace_project("p-unsaved-undo");
+    let f1 = &frags[0];
+
+    // 撤销批次的目录此时还没建：换回前按「不是原批次」认出它，与片段目录一起
+    // 设为只读 → 换回失败走保全，副本记录与收尾清单都写不进撤销批次
+    let frags_dir = paths.fragments_dir();
+    let hook_batches = batches_root(&root);
+    let original_id = x_id.clone();
+    let hook = manual_readonly_hook(
+        &frag_path(&paths, f1),
+        EXTERNAL_DRAFT_A,
+        &frags_dir,
+        move || {
+            let undo_dir = std::fs::read_dir(&hook_batches)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.file_name().and_then(|n| n.to_str()) != Some(original_id.as_str()))
+                .expect("撤销批次的目录应已建好");
+            chmod(&undo_dir, 0o555);
+        },
+    );
+    let _guard = HookGuard::install(hook);
+    let undo = replace_batch::undo(&root, &x_id).unwrap();
+    drop(_guard);
+    set_dir_writable(&frags_dir);
+    chmod(&only_batch_dir_other_than(&root, &x_id), 0o755);
+
+    let UndoOutcome::Failed {
+        batch: Some(u),
+        message,
+        changed_fragment_ids,
+    } = undo
+    else {
+        panic!("撤销遇换回失败 + 目录只读必须报失败并带批次，实际: {undo:?}");
+    };
+    assert_eq!(u.kind, BatchKind::Undo);
+    assert_eq!(u.state, BatchState::FailedPartial);
+    assert!(!u.record_saved);
+    assert_eq!(u.preserved_copies.len(), 1);
+    assert_eq!(u.preserved_copies[0].fragment_id, *f1);
+    assert_eq!(u.preserved_copies[0].note, COPY_NOTE_MANUAL);
+    let raced = std::path::PathBuf::from(&u.preserved_copies[0].absolute_path);
+    assert_unsaved_record_note(&message, "需人工处理", &[(f1.clone(), raced.clone())]);
+    // 净改动如实：撤销提交已落位（盘面 == 原批次 before）→ f1 计入
+    assert_eq!(changed_fragment_ids, vec![f1.clone()]);
+    assert_eq!(read_frag(&paths, f1), befores[0].1);
+    assert_eq!(std::fs::read_to_string(&raced).unwrap(), EXTERNAL_DRAFT_A);
+    // 历史如实：撤销批次的清单里没记上；原批次仍 Applied、不因撤销多出记录
+    assert_history_reflects_disk_without_copies(&root, &u.id, "raced/");
+    let original = replace::batch_detail(&root, &x_id).unwrap();
+    assert_eq!(original.summary.state, BatchState::Applied);
+    assert!(original.summary.preserved_copies.is_empty());
+}
+
+/// 除 `except` 之外唯一的批次目录
+#[cfg(unix)]
+fn only_batch_dir_other_than(root: &Path, except: &str) -> std::path::PathBuf {
+    let entries: Vec<_> = std::fs::read_dir(batches_root(root))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()) != Some(except))
+        .collect();
+    assert_eq!(entries.len(), 1, "应恰有一个其它批次目录：{entries:?}");
+    entries[0].clone()
+}
+
+/// 对照：没有副本记录的普通失败（第 2 个片段写入失败自动回滚、目录可写）→
+/// `record_saved == true`，message 不含「历史记录保存失败」，线上不输出该键
+#[test]
+fn failed_without_copies_keeps_record_saved_true() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let _f2 = make_fragment(&paths, &sc, "旧名二。");
+    let _f3 = make_fragment(&paths, &sc, "旧名三。");
+    let before = read_frag(&paths, &f1);
+    let plan = build_plan(&paths, &root, "p-unsaved-none", "旧名", "新名");
+
+    let _guard = FaultGuard::single(test_hooks::Fault::FragmentWrite { nth: 2 });
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Failed {
+        batch: Some(batch),
+        message,
+        ..
+    } = outcome
+    else {
+        panic!("期望 Failed，实际: {outcome:?}");
+    };
+    assert_eq!(batch.state, BatchState::RolledBack);
+    assert!(batch.record_saved);
+    assert!(batch.preserved_copies.is_empty());
+    assert!(!message.contains(RECORD_FAILED_NOTE), "{message}");
+    let json = serde_json::to_value(&batch).unwrap();
+    assert!(json.get("recordSaved").is_none(), "{json}");
+    // 盘面未变
+    assert_eq!(read_frag(&paths, &f1), before);
+    // 成功路径同样不带该键
+    let plan2 = build_plan(&paths, &root, "p-unsaved-none-2", "旧名", "新名");
+    let ExecuteOutcome::Applied { batch, .. } =
+        replace_batch::execute(&root, &plan2, &Selection::All).unwrap()
+    else {
+        panic!("期望 Applied");
+    };
+    assert!(batch.record_saved);
+    let json = serde_json::to_value(&batch).unwrap();
+    assert!(json.get("recordSaved").is_none(), "{json}");
+}
+
+/// 可移植路径：真实保全产生的项目内副本 `path` 恒为 `/` 分隔（不含本平台
+/// 分隔符），各组件与 `Path::components` 一致，拼上项目根能读到副本内容
+#[test]
+fn preserved_copy_path_is_portable_slash_form() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let _f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+
+    let plan = build_plan(&paths, &root, "p-portable", "旧名", "新名");
+    let hook = every_call_swaps(
+        &frag_path(&paths, &f2),
+        journal_hooks::Stage::BeforeSwap,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    let ExecuteOutcome::Failed {
+        batch: Some(batch), ..
+    } = outcome
+    else {
+        panic!("双重竞写必须报告冲突，实际: {outcome:?}");
+    };
+    assert!(batch.record_saved, "目录可写：副本记录已落盘");
+
+    let rel = raced_copy_rel(&root);
+    let expected: String = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    for copies in [
+        batch.preserved_copies.clone(),
+        replace::batch_detail(&root, &batch.id)
+            .unwrap()
+            .summary
+            .preserved_copies,
+    ] {
+        assert_eq!(copies.len(), 1);
+        let path = &copies[0].path;
+        assert!(!path.contains('\\'), "可移植形态不含本平台分隔符：{path}");
+        assert_eq!(path, &expected, "各组件与 Path::components 一致");
+        assert!(Path::new(path).is_relative());
+        assert_eq!(
+            std::fs::read_to_string(root.join(path)).unwrap(),
+            EXTERNAL_DRAFT
+        );
+        assert_eq!(copies[0].absolute_path, root.join(path).to_string_lossy());
+    }
+    // 清单 JSON 里的形态一致
+    let raw =
+        std::fs::read_to_string(batches_root(&root).join(&batch.id).join("manifest.json")).unwrap();
+    assert!(raw.contains(&format!("\"path\":\"{expected}\"")), "{raw}");
+}
+
+/// 可移植路径：手写旧清单（Windows 写出的反斜杠相对路径、残留的
+/// recordSaved: false）→ list_batches / batch_detail 返回 `/` 分隔的相对路径，
+/// 拼上项目根能读到副本；Windows 盘符路径与 UNC 路径原样返回
+#[test]
+fn legacy_backslash_relative_path_is_normalized_on_read() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+
+    // 副本文件真实存在：按返回的路径拼上项目根要能读到它
+    let copy_file = root
+        .join(".novelstudio")
+        .join("replace")
+        .join("raced")
+        .join("f.md.1.0.md");
+    std::fs::create_dir_all(copy_file.parent().unwrap()).unwrap();
+    std::fs::write(&copy_file, EXTERNAL_DRAFT).unwrap();
+
+    let batch_id = "b-123-77";
+    let copy = |fragment_id: &str, path: &str, absolute_path: &str| {
+        serde_json::json!({
+            "fragmentId": fragment_id,
+            "path": path,
+            "absolutePath": absolute_path,
+            "note": "人工核对",
+        })
+    };
+    let manifest = serde_json::json!({
+        "summary": {
+            "id": batch_id,
+            "kind": "replace",
+            "createdMs": 1,
+            "finishedMs": 2,
+            "state": "rolledBack",
+            "options": {"query": "旧", "replacement": "新", "caseSensitive": false, "regex": false},
+            "scope": {"kind": "all"},
+            "totalMatches": 3,
+            "totalFragments": 3,
+            "writtenFragments": 0,
+            "chapters": 1,
+            "message": null,
+            "undoneBy": null,
+            "undoes": null,
+            "recordSaved": false,
+            "preservedCopies": [],
+        },
+        "fragments": [
+            {"fragmentId": f1, "sceneId": "sc_01", "chapterId": "ch_01", "chapterTitle": "第一章", "matchCount": 1, "status": "conflict"},
+            {"fragmentId": f2, "sceneId": "sc_01", "chapterId": "ch_01", "chapterTitle": "第一章", "matchCount": 1, "status": "rolledBack"},
+            {"fragmentId": f3, "sceneId": "sc_01", "chapterId": "ch_01", "chapterTitle": "第一章", "matchCount": 1, "status": "rolledBack"},
+        ],
+        "preserved": [
+            copy(&f1, ".novelstudio\\replace\\raced\\f.md.1.0.md", "C:\\书稿\\.novelstudio\\replace\\raced\\f.md.1.0.md"),
+            copy(&f2, "C:\\书稿\\.novelstudio\\x.md", "C:\\书稿\\.novelstudio\\x.md"),
+            copy(&f3, "\\\\server\\share\\x.md", "\\\\server\\share\\x.md"),
+        ],
+    });
+    let manifest_dir = batches_root(&root).join(batch_id);
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    std::fs::write(
+        manifest_dir.join("manifest.json"),
+        serde_json::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let rows = replace::list_batches(&root).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, batch_id);
+    let copies = &rows[0].preserved_copies;
+    assert_eq!(copies.len(), 3);
+    assert_eq!(copies[0].path, ".novelstudio/replace/raced/f.md.1.0.md");
+    assert!(!copies[0].path.contains('\\'));
+    assert_eq!(
+        copies[0].absolute_path, "C:\\书稿\\.novelstudio\\replace\\raced\\f.md.1.0.md",
+        "absolute_path 是旧位置的绝对路径，原样保留"
+    );
+    assert_eq!(
+        copies[1].path, "C:\\书稿\\.novelstudio\\x.md",
+        "Windows 盘符路径原样"
+    );
+    assert_eq!(copies[2].path, "\\\\server\\share\\x.md", "UNC 路径原样");
+    assert!(
+        rows[0].record_saved,
+        "从盘读出的记录恒为已落盘（残留的 false 不作数）"
+    );
+    // 按返回的路径拼上项目根，能读到副本
+    assert_eq!(
+        std::fs::read_to_string(root.join(&copies[0].path)).unwrap(),
+        EXTERNAL_DRAFT
+    );
+    let detail = replace::batch_detail(&root, batch_id).unwrap();
+    assert_eq!(detail.summary.preserved_copies, rows[0].preserved_copies);
+    assert!(detail.summary.record_saved);
+    // 线上形态：列表行与详情 JSON 的 path 为 / 分隔，且不带 recordSaved 键
+    let json = serde_json::to_value(&rows[0]).unwrap();
+    assert_eq!(
+        json["preservedCopies"][0]["path"],
+        ".novelstudio/replace/raced/f.md.1.0.md"
+    );
+    assert!(json.get("recordSaved").is_none(), "{json}");
+}
