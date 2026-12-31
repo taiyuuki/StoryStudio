@@ -34,6 +34,7 @@ fn summary(state: BatchState) -> BatchSummary {
         undone_by: None,
         undoes: None,
         preserved_copies: Vec::new(),
+        record_saved: true,
     }
 }
 
@@ -377,6 +378,93 @@ fn preserved_copy_json_shape_and_legacy_compat() {
     let back: story_studio_lib::BatchSummary =
         serde_json::from_value(serde_json::to_value(&with_copy).unwrap()).unwrap();
     assert_eq!(back.preserved_copies, vec![copy]);
+}
+
+/// `recordSaved`（副本记录是否已写进盘上清单）的 JSON 契约：为 true 时不输出
+/// 该键（旧前端 / 旧测试的 JSON 形态不变），只有「记录未落盘」才输出
+/// `recordSaved: false`；旧 JSON 缺省解析为 true。三种回执里的 batch 同样如此
+#[test]
+fn record_saved_is_omitted_when_true_and_emitted_when_false() {
+    // true：键不输出（摘要、回执里的 batch 都一样）
+    let saved = summary(BatchState::Applied);
+    let v = serde_json::to_value(&saved).unwrap();
+    assert!(v.get("recordSaved").is_none(), "true 时不输出键: {v}");
+    for receipt in [
+        serde_json::to_value(ExecuteOutcome::Applied {
+            batch: saved.clone(),
+            changed_fragment_ids: vec![],
+        })
+        .unwrap(),
+        serde_json::to_value(UndoOutcome::Undone {
+            batch: saved.clone(),
+            undo_batch_id: "b-2-2".into(),
+            changed_fragment_ids: vec![],
+        })
+        .unwrap(),
+        serde_json::to_value(RecoverOutcome::Recovered {
+            batch: saved.clone(),
+            changed_fragment_ids: vec![],
+        })
+        .unwrap(),
+    ] {
+        assert!(receipt["batch"].get("recordSaved").is_none(), "{receipt}");
+    }
+
+    // false：输出 recordSaved: false，且能原样往返（命令层回传给前端）
+    let mut unsaved = summary(BatchState::RolledBack);
+    unsaved.record_saved = false;
+    let v = serde_json::to_value(&unsaved).unwrap();
+    assert_eq!(v["recordSaved"], serde_json::json!(false));
+    let back: BatchSummary = serde_json::from_value(v).unwrap();
+    assert!(!back.record_saved);
+    let failed = serde_json::to_value(ExecuteOutcome::Failed {
+        batch: Some(unsaved.clone()),
+        message: "写入失败，已自动回滚".into(),
+        changed_fragment_ids: vec![],
+    })
+    .unwrap();
+    assert_eq!(failed["batch"]["recordSaved"], serde_json::json!(false));
+    let undo_failed = serde_json::to_value(UndoOutcome::Failed {
+        batch: Some(unsaved.clone()),
+        message: "撤销失败".into(),
+        changed_fragment_ids: vec![],
+    })
+    .unwrap();
+    assert_eq!(
+        undo_failed["batch"]["recordSaved"],
+        serde_json::json!(false)
+    );
+    let recover_failed = serde_json::to_value(RecoverOutcome::Failed {
+        batch: Some(unsaved.clone()),
+        message: "恢复中止".into(),
+        changed_fragment_ids: vec![],
+    })
+    .unwrap();
+    assert_eq!(
+        recover_failed["batch"]["recordSaved"],
+        serde_json::json!(false)
+    );
+
+    // 旧 JSON 没有 recordSaved → 解析为 true（旧记录视为已落盘）
+    let mut legacy = serde_json::to_value(summary(BatchState::Applied)).unwrap();
+    legacy.as_object_mut().unwrap().remove("recordSaved"); // 本就不输出；显式移除以示这是旧形态
+    let parsed: BatchSummary = serde_json::from_value(legacy).unwrap();
+    assert!(parsed.record_saved, "旧 JSON 缺省解析为 true");
+
+    // 副本 path 的可移植形态：/ 分隔的相对路径原样输出（JSON 不转义 /），往返一致
+    let copy = story_studio_lib::PreservedCopy {
+        fragment_id: "f_0001".into(),
+        path: ".novelstudio/replace/raced/f_0001.md.1.0.md".into(),
+        absolute_path: "/tmp/project/.novelstudio/replace/raced/f_0001.md.1.0.md".into(),
+        note: "人工核对".into(),
+    };
+    let json = serde_json::to_string(&copy).unwrap();
+    assert!(
+        json.contains(r#""path":".novelstudio/replace/raced/f_0001.md.1.0.md""#),
+        "{json}"
+    );
+    let back: story_studio_lib::PreservedCopy = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, copy);
 }
 
 /// 范围与选择的标签形态（scope 的 kind 取值与前端 ReplaceScopeDto 对应）

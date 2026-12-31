@@ -63,8 +63,13 @@
 //! 提示），经 `preservedCopies` 随列表、详情与全部回执返回；一经写入不被
 //! 进度重算覆盖，恢复续做 / 回退新产生的副本追加进原批次清单，撤销批次自己
 //! 产生的副本记在撤销批次的清单里。只记录与返回，绝不读写副本内容；副本
-//! 路径项目内存相对项目根（跨机器重开仍可定位），项目外存绝对路径；旧清单
-//! 没有该字段 → 视为空。
+//! 路径项目内存相对项目根（按组件以 `/` 拼接，跨机器、跨平台重开仍可定位；
+//! 旧清单里的本平台分隔符读时统一为 `/`），项目外存绝对路径；旧清单没有
+//! 该字段 → 视为空。
+//!
+//! 副本记录没能写进盘上清单（批次目录只读等）时，回执的 `recordSaved` 为
+//! false，说明里当场给出每份副本的完整路径——不承诺「可在修改记录里找回」；
+//! 从盘读出的列表 / 详情恒为 true。清单写失败不触发任何正文写回或删除。
 //!
 //! 契约（接口冻结）：类型字段不得增删改名，函数签名不变。
 
@@ -187,6 +192,22 @@ pub struct BatchSummary {
     /// 旧记录无该字段 → 空）
     #[serde(default)]
     pub preserved_copies: Vec<PreservedCopy>,
+    /// 本次回执 / 摘要里的 preserved_copies 是否已确认写入盘上的批次清单。
+    /// 只有「批次有副本记录」且「最后一次清单写入失败」时为 false；从盘读出的
+    /// list_batches / batch_detail 恒为 true；旧记录缺省 true
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub record_saved: bool,
+}
+
+/// `record_saved` 的缺省值：旧清单没有该字段 → 视为已落盘
+fn default_true() -> bool {
+    true
+}
+
+/// `record_saved` 为 true 时不输出键（旧前端 / 旧测试的 JSON 形态不变）；只有
+/// 「记录未落盘」这一异常情形才带 `recordSaved: false`
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// 权威操作目标：按当前盘面算出的「这次动作会改写的片段 ID」
@@ -399,8 +420,14 @@ fn load_manifest(dir: &Path) -> Result<BatchManifest, StudioError> {
     let mut manifest: BatchManifest = serde_json::from_str(&raw)
         .map_err(|e| StudioError::Config(format!("批次记录已损坏: {e}")))?;
     // 清单里的 preserved 是权威记录：摘要里的副本列表一律以它为准
-    // （旧清单两处都没有 → 双空，兼容旧记录）
+    // （旧清单两处都没有 → 双空，兼容旧记录）。旧清单（Windows 写出）的相对
+    // 路径带本平台分隔符：读时统一成 `/`，项目搬到别的系统仍能定位副本
+    for copy in &mut manifest.preserved {
+        copy.path = normalize_rel_path(&copy.path);
+    }
     manifest.summary.preserved_copies = manifest.preserved.clone();
+    // 记录就是从盘上读出来的：副本清单确实已落盘（清单里残留的 false 不作数）
+    manifest.summary.record_saved = true;
     Ok(manifest)
 }
 
@@ -412,7 +439,11 @@ fn load_snapshots(dir: &Path) -> Result<SnapshotMap, StudioError> {
 
 /// manifest 每次状态变化都整体原子重写：崩溃 / 断电后记录仍然完整可读。
 /// 用紧凑 JSON——千片段级别的清单会随片段数线性变大，每次重写都走这条路，
-/// pretty 缩进在 debug 构建下是可感知的开销
+/// pretty 缩进在 debug 构建下是可感知的开销。
+///
+/// 同时维护摘要的 `record_saved`：盘上清单不带「未落盘」标记（写成功的那一刻
+/// 记录就落盘了），写失败时把内存摘要标成未落盘——批次有副本记录时，回执
+/// 据此当场给出副本位置。清单写失败只是记录问题，不触发任何正文写回或删除
 fn write_manifest(
     root: &Path,
     dir: &Path,
@@ -420,17 +451,88 @@ fn write_manifest(
 ) -> Result<(), StudioError> {
     // 摘要里的副本列表由清单同步写出：preserved 是权威记录，读写都保持一致
     manifest.summary.preserved_copies = manifest.preserved.clone();
-    let json = serde_json::to_string(manifest)
-        .map_err(|e| StudioError::Io(format!("批次记录序列化失败: {e}")))?;
-    crate::journal::write_verified(root, "replace_manifest", &dir.join("manifest.json"), &json)
+    manifest.summary.record_saved = true;
+    let result = serde_json::to_string(manifest)
+        .map_err(|e| StudioError::Io(format!("批次记录序列化失败: {e}")))
+        .and_then(|json| {
+            crate::journal::write_verified(
+                root,
+                "replace_manifest",
+                &dir.join("manifest.json"),
+                &json,
+            )
+        });
+    if result.is_err() && !manifest.preserved.is_empty() {
+        manifest.summary.record_saved = false;
+    }
+    result
 }
 
-/// 副本路径的可移植口径：项目内 → 相对项目根的路径（跨机器重开仍可定位）；
-/// 不在项目内 → 绝对路径
+/// 回执说明的收尾：批次有副本记录、且最后一次清单写入失败（`record_saved`
+/// 为 false）时，在原说明之后追加「历史记录保存失败」与逐份副本的绝对路径
+/// ——修改记录里看不到这些副本，回执是用户唯一能拿到位置的地方。其余情况
+/// 原样返回。`record_error` 是最后一次清单写入失败的原因
+fn receipt_message(
+    manifest: &BatchManifest,
+    record_error: Option<&str>,
+    message: String,
+) -> String {
+    if manifest.summary.record_saved || manifest.preserved.is_empty() {
+        return message;
+    }
+    let copies = manifest
+        .preserved
+        .iter()
+        .map(|c| format!("片段 {}：{}", c.fragment_id, c.absolute_path))
+        .collect::<Vec<_>>()
+        .join("；");
+    format!(
+        "{message}；历史记录保存失败（{}），修改记录里看不到这些副本，请立即按下面的位置人工核对：{copies}",
+        record_error.unwrap_or("原因未知")
+    )
+}
+
+/// 副本路径的可移植口径：项目内 → 相对项目根、按组件以 `/` 拼接的路径
+/// （跨机器、跨平台重开仍可定位）；不在项目内 → 绝对路径
 fn preserved_path_rel(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
-        .map(|rel| rel.to_string_lossy().into_owned())
+        .map(portable_rel_path)
         .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+}
+
+/// 相对路径的可移植形态：按组件拼接、统一 `/` 分隔——Windows 写出的清单
+/// （`.novelstudio\replace\raced\x.md`）搬到 macOS / Linux 后仍能拼出有效
+/// 路径。空相对路径没有组件，回退到整体字符串
+fn portable_rel_path(rel: &Path) -> String {
+    if rel.as_os_str().is_empty() {
+        return rel.to_string_lossy().into_owned();
+    }
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// 读到的副本路径是否为「项目内相对路径」：不以 `/` 或 `\` 开头，也不是
+/// Windows 盘符路径（`C:\` / `C:/`）
+fn is_relative_path_str(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    !(path.starts_with('/') || path.starts_with('\\') || windows_drive)
+}
+
+/// 清单里的副本路径规范化：项目内相对路径里的 `\` 统一成 `/`（与
+/// [`portable_rel_path`] 写出的形态一致）；绝对路径——含 Windows 盘符路径与
+/// UNC——原样保留
+fn normalize_rel_path(path: &str) -> String {
+    if path.contains('\\') && is_relative_path_str(path) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
 }
 
 /// 把提交窗口里实际保全下来的外部稿件副本追加进当前清单（同一片段同一副本
@@ -458,7 +560,9 @@ fn note_preserved_copy(
         return; // 同一片段同一副本：不重复记
     }
     manifest.preserved.push(record);
-    let _ = write_manifest(root, dir, manifest); // 尽力而为；收尾的清单重写仍会带上
+    // 尽力而为；收尾的清单重写仍会带上。写不进去时 write_manifest 把摘要标成
+    // 「记录未落盘」，收尾回执据此当场给出副本位置（见 receipt_message）
+    let _ = write_manifest(root, dir, manifest);
 }
 
 fn write_snapshots(root: &Path, dir: &Path, snapshots: &SnapshotMap) -> Result<(), StudioError> {
@@ -585,6 +689,7 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
             undone_by: None,
             undoes: spec.undoes.map(str::to_string),
             preserved_copies: Vec::new(),
+            record_saved: true,
         },
         preserved: Vec::new(),
         fragments: pendings
@@ -983,11 +1088,15 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
     } else {
         "写入失败，自动回滚未完成，需人工恢复".to_string()
     });
-    let _ = write_manifest(root, &dir, &mut manifest);
+    let record_error = write_manifest(root, &dir, &mut manifest)
+        .err()
+        .map(|e| e.to_string());
     prune_batches(root); // RolledBack 是终态，参与保留策略
+                         // 收尾写失败且批次有副本记录：回执当场给出每份副本的位置
+    let message = receipt_message(&manifest, record_error.as_deref(), outcome_note);
     TxEnd::Aborted {
         summary: manifest.summary,
-        message: outcome_note,
+        message,
     }
 }
 
@@ -1722,17 +1831,24 @@ pub fn recover(
         .count();
     if let Some(conflict) = write_conflict {
         // 已写片段的记录与盘面保持一致后如实报告：外部新稿一字未动，批次
-        // 仍未完成，可在历史里再次恢复
-        let _ = write_manifest(root, &dir, &mut manifest);
+        // 仍未完成，可在历史里再次恢复。收尾写失败且批次有副本记录时，回执
+        // 当场给出每份副本的位置（Conflict 回执不带批次，只体现在说明里）
+        let record_error = write_manifest(root, &dir, &mut manifest)
+            .err()
+            .map(|e| e.to_string());
         let action_word = match action {
             RecoverAction::Complete => "续做",
             RecoverAction::Rollback => "回退",
         };
         return Ok(RecoverOutcome::Conflict {
             conflicts: vec![conflict],
-            message: format!(
-                "已{action_word} {} 个片段后停止，批次仍未完成，可在历史里再次恢复",
-                changed.len()
+            message: receipt_message(
+                &manifest,
+                record_error.as_deref(),
+                format!(
+                    "已{action_word} {} 个片段后停止，批次仍未完成，可在历史里再次恢复",
+                    changed.len()
+                ),
             ),
             // 净改动以分类时记下的盘面为基准：本调用已写成的片段（被外部
             // 换稿拦下的片段不是我们改的，不算）
@@ -1757,13 +1873,18 @@ pub fn recover(
                 }
             }
             Err(e) => {
-                fail_message = Some(format!(
-                    "恢复已完成，但批次记录收尾失败（{e}）；可再次执行恢复收尾记录"
+                fail_message = Some(receipt_message(
+                    &manifest,
+                    Some(&e.to_string()),
+                    format!("恢复已完成，但批次记录收尾失败（{e}）；可再次执行恢复收尾记录"),
                 ));
             }
         }
     } else {
-        let _ = write_manifest(root, &dir, &mut manifest);
+        let record_error = write_manifest(root, &dir, &mut manifest)
+            .err()
+            .map(|e| e.to_string());
+        fail_message = fail_message.map(|m| receipt_message(&manifest, record_error.as_deref(), m));
     }
     if let Some(message) = fail_message {
         return Ok(RecoverOutcome::Failed {
@@ -2130,6 +2251,7 @@ mod preserved_copy_tests {
                 undone_by: None,
                 undoes: None,
                 preserved_copies: Vec::new(),
+                record_saved: true,
             },
             fragments: Vec::new(),
             preserved: Vec::new(),
@@ -2192,13 +2314,22 @@ mod preserved_copy_tests {
         );
         assert_eq!(manifest.preserved.len(), 3, "不同片段 / 不同副本各记各的");
 
-        // 项目内 → 相对项目根；absolute_path 为绝对路径
+        // 项目内 → 相对项目根、按组件以 / 拼接（与本平台分隔符无关）；absolute_path
+        // 为绝对路径
         let rel_a = Path::new(".novelstudio")
             .join("replace")
             .join("raced")
             .join("f.md.1.1.md");
         assert_eq!(manifest.preserved[0].fragment_id, "f1");
-        assert_eq!(manifest.preserved[0].path, rel_a.to_string_lossy());
+        assert_eq!(
+            manifest.preserved[0].path, ".novelstudio/replace/raced/f.md.1.1.md",
+            "相对路径应为可移植形态"
+        );
+        assert_eq!(
+            manifest.preserved[0].path,
+            portable_rel_path(&rel_a),
+            "写出形态与按组件拼接一致"
+        );
         assert_eq!(
             manifest.preserved[0].absolute_path,
             copy_a.to_string_lossy()
@@ -2230,5 +2361,252 @@ mod preserved_copy_tests {
         let raw = std::fs::read_to_string(batch.join("manifest.json")).unwrap();
         assert!(raw.contains("\"preservedCopies\""), "{raw}");
         assert!(raw.contains("\"absolutePath\""), "{raw}");
+    }
+
+    /// 相对路径按组件以 `/` 拼接：与本平台分隔符无关（Windows 写出的清单搬到
+    /// macOS / Linux 仍是有效路径）；空相对路径回退为空串
+    #[test]
+    fn portable_rel_path_joins_components_with_slash() {
+        let rel = Path::new(".novelstudio")
+            .join("replace")
+            .join("raced")
+            .join("f.md.1.0.md");
+        let out = portable_rel_path(&rel);
+        assert_eq!(out, ".novelstudio/replace/raced/f.md.1.0.md");
+        assert!(!out.contains('\\'), "可移植形态不含本平台分隔符: {out}");
+        // 各组件与 Path::components 一致
+        let components: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(out, components.join("/"));
+        // 冗余分隔符与 `.` 组件被规范化
+        assert_eq!(portable_rel_path(Path::new("a/./b//c.md")), "a/b/c.md");
+        assert_eq!(portable_rel_path(Path::new("")), "");
+        // 绝对路径不经这里：项目外副本的路径与 absolute_path 都是原样绝对路径
+        let outside = std::env::temp_dir().join("story-studio-portable-outside.md");
+        assert_eq!(
+            preserved_path_rel(Path::new("/nonexistent-root"), &outside),
+            outside.to_string_lossy()
+        );
+    }
+
+    /// 读入的副本路径：只有「项目内相对路径」里的 `\` 才统一成 `/`；Windows
+    /// 盘符路径、UNC、unix 绝对路径、以 `\` 开头的根相对路径都原样保留
+    #[test]
+    fn normalize_rel_path_only_touches_project_relative_paths() {
+        assert!(is_relative_path_str(".novelstudio\\replace\\raced\\f.md"));
+        assert!(is_relative_path_str("fragments/f_0001.md"));
+        assert!(!is_relative_path_str("/tmp/x.md"), "unix 绝对路径");
+        assert!(!is_relative_path_str("\\\\server\\share\\x.md"), "UNC");
+        assert!(!is_relative_path_str("\\rooted\\x.md"), "以 \\ 开头");
+        assert!(!is_relative_path_str("C:\\书稿\\x.md"), "Windows 盘符");
+        assert!(
+            !is_relative_path_str("D:/书稿/x.md"),
+            "Windows 盘符（正斜杠）"
+        );
+        assert!(
+            is_relative_path_str("C:drive-relative\\x.md"),
+            "没有分隔符的盘符前缀按相对处理"
+        );
+
+        assert_eq!(
+            normalize_rel_path(".novelstudio\\replace\\raced\\f.md.1.0.md"),
+            ".novelstudio/replace/raced/f.md.1.0.md"
+        );
+        assert_eq!(
+            normalize_rel_path("fragments\\f_0001.md.46794.14.tmp"),
+            "fragments/f_0001.md.46794.14.tmp"
+        );
+        // 与写出形态一致：同一个位置在 Windows 写出、在别处读入，得到同一字符串
+        let rel = Path::new(".novelstudio")
+            .join("replace")
+            .join("raced")
+            .join("f.md.1.0.md");
+        assert_eq!(
+            normalize_rel_path(&rel.to_string_lossy().replace('/', "\\")),
+            portable_rel_path(&rel)
+        );
+        // 原样保留
+        assert_eq!(
+            normalize_rel_path(".novelstudio/replace/raced/f.md"),
+            ".novelstudio/replace/raced/f.md"
+        );
+        assert_eq!(
+            normalize_rel_path("C:\\书稿\\.novelstudio\\x.md"),
+            "C:\\书稿\\.novelstudio\\x.md"
+        );
+        assert_eq!(
+            normalize_rel_path("\\\\server\\share\\x.md"),
+            "\\\\server\\share\\x.md"
+        );
+        assert_eq!(normalize_rel_path("\\rooted\\x.md"), "\\rooted\\x.md");
+        assert_eq!(
+            normalize_rel_path("/tmp/weird\\name.md"),
+            "/tmp/weird\\name.md"
+        );
+        assert_eq!(normalize_rel_path("C:/书稿/x.md"), "C:/书稿/x.md");
+        assert_eq!(normalize_rel_path(""), "");
+    }
+
+    /// 旧清单（Windows 写出、摘要里残留 recordSaved: false）读入后：副本路径
+    /// 规范化、摘要副本列表以清单为准、record_saved 恒为 true；absolute_path
+    /// 原样保留
+    #[test]
+    fn load_manifest_normalizes_legacy_paths_and_reads_record_saved_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let batch = seed_manifest(&root, "b-legacy-1");
+
+        // 手写旧形态：Windows 反斜杠相对路径 + 残留的 recordSaved: false
+        let copy = |fragment_id: &str, path: &str, absolute_path: &str| PreservedCopy {
+            fragment_id: fragment_id.to_string(),
+            path: path.to_string(),
+            absolute_path: absolute_path.to_string(),
+            note: PRESERVED_NOTE_CONFLICT.to_string(),
+        };
+        let legacy = BatchManifest {
+            summary: BatchSummary {
+                record_saved: false,
+                preserved_copies: vec![copy("stale", "should\\be\\replaced", "")],
+                ..load_manifest(&batch).unwrap().summary
+            },
+            fragments: Vec::new(),
+            preserved: vec![
+                copy(
+                    "f1",
+                    ".novelstudio\\replace\\raced\\f.md.1.0.md",
+                    "C:\\书稿\\.novelstudio\\replace\\raced\\f.md.1.0.md",
+                ),
+                copy("f2", "C:\\书稿\\x.md", "C:\\书稿\\x.md"),
+                copy("f3", "\\\\server\\share\\x.md", "\\\\server\\share\\x.md"),
+            ],
+        };
+        std::fs::write(
+            batch.join("manifest.json"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_manifest(&batch).unwrap();
+        assert_eq!(
+            loaded.preserved[0].path,
+            ".novelstudio/replace/raced/f.md.1.0.md"
+        );
+        assert_eq!(
+            loaded.preserved[0].absolute_path,
+            "C:\\书稿\\.novelstudio\\replace\\raced\\f.md.1.0.md",
+            "absolute_path 是旧位置的绝对路径，原样保留"
+        );
+        assert_eq!(loaded.preserved[1].path, "C:\\书稿\\x.md");
+        assert_eq!(loaded.preserved[2].path, "\\\\server\\share\\x.md");
+        // 摘要以清单为准（过期的摘要副本列表被替换），且记录确已落盘
+        assert_eq!(loaded.summary.preserved_copies, loaded.preserved);
+        assert!(loaded.summary.record_saved, "从盘读出的记录恒为已落盘");
+    }
+
+    /// record_saved 由 write_manifest 单点维护：写成功 → true；写失败且批次有
+    /// 副本记录 → false，收尾重试成功回到 true；没有副本记录时写失败不改标记。
+    /// 盘上清单从不含 recordSaved: false
+    #[cfg(unix)]
+    #[test]
+    fn write_manifest_tracks_record_saved_and_disk_never_carries_false() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let batch = seed_manifest(&root, "b-unsaved-1");
+        let mut manifest = load_manifest(&batch).unwrap();
+        let raced_dir = root.join(".novelstudio").join("replace").join("raced");
+        std::fs::create_dir_all(&raced_dir).unwrap();
+        let copy_a = raced_dir.join("f.md.1.1.md");
+        let copy_b = raced_dir.join("f.md.1.2.md");
+
+        // 目录可写：即时落盘成功 → 已落盘，回执说明原样
+        note_preserved_copy(
+            &root,
+            &batch,
+            &mut manifest,
+            "f1",
+            &copy_a,
+            PRESERVED_NOTE_CONFLICT,
+        );
+        assert!(manifest.summary.record_saved);
+        let raw = std::fs::read_to_string(batch.join("manifest.json")).unwrap();
+        assert!(
+            raw.contains("f.md.1.1.md") && !raw.contains("recordSaved"),
+            "{raw}"
+        );
+        assert_eq!(
+            receipt_message(&manifest, Some("不应出现"), "基础说明".into()),
+            "基础说明"
+        );
+
+        // 目录只读：即时落盘失败 → 未落盘；盘上清单停留在上一次成功写入
+        std::fs::set_permissions(&batch, std::fs::Permissions::from_mode(0o555)).unwrap();
+        note_preserved_copy(
+            &root,
+            &batch,
+            &mut manifest,
+            "f2",
+            &copy_b,
+            PRESERVED_NOTE_MANUAL,
+        );
+        assert!(
+            !manifest.summary.record_saved,
+            "写失败且有副本记录 → 未落盘"
+        );
+        let raw = std::fs::read_to_string(batch.join("manifest.json")).unwrap();
+        assert!(!raw.contains("f.md.1.2.md"), "{raw}");
+        // 收尾也写失败：回执说明追加固定文案与每份副本的绝对路径
+        let err = write_manifest(&root, &batch, &mut manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(!manifest.summary.record_saved);
+        assert_eq!(
+            receipt_message(&manifest, Some(&err), "基础说明".into()),
+            format!(
+                "基础说明；历史记录保存失败（{err}），修改记录里看不到这些副本，请立即按下面的位置人工核对：\
+                 片段 f1：{}；片段 f2：{}",
+                copy_a.display(),
+                copy_b.display()
+            )
+        );
+        assert!(
+            receipt_message(&manifest, None, "基础说明".into())
+                .contains("历史记录保存失败（原因未知）"),
+            "拿不到失败原因时也要给出提示"
+        );
+
+        // 恢复可写后收尾重试成功 → 回到已落盘，说明保持现状；盘上清单带两份副本
+        // 且不含 recordSaved 键（内存里的 false 不会写进盘）
+        std::fs::set_permissions(&batch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_manifest(&root, &batch, &mut manifest).unwrap();
+        assert!(manifest.summary.record_saved);
+        assert_eq!(
+            receipt_message(&manifest, Some("不应出现"), "基础说明".into()),
+            "基础说明"
+        );
+        let raw = std::fs::read_to_string(batch.join("manifest.json")).unwrap();
+        assert!(
+            raw.contains("f.md.1.2.md") && !raw.contains("recordSaved"),
+            "{raw}"
+        );
+        let reloaded = load_manifest(&batch).unwrap();
+        assert_eq!(reloaded.preserved.len(), 2);
+
+        // 没有副本记录的批次：清单写失败不改标记、不追加提示
+        let quiet = seed_manifest(&root, "b-unsaved-2");
+        let mut quiet_manifest = load_manifest(&quiet).unwrap();
+        std::fs::set_permissions(&quiet, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(write_manifest(&root, &quiet, &mut quiet_manifest).is_err());
+        assert!(
+            quiet_manifest.summary.record_saved,
+            "无副本记录 → 不标未落盘"
+        );
+        assert_eq!(
+            receipt_message(&quiet_manifest, Some("E"), "基础说明".into()),
+            "基础说明"
+        );
+        std::fs::set_permissions(&quiet, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

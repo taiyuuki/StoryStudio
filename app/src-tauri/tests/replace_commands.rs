@@ -1899,3 +1899,122 @@ fn two_preserved_copies_accumulate_in_one_batch_through_commands() {
         .expect("列表里有本批次");
     assert_eq!(row.preserved_copies.len(), 2);
 }
+
+// ============================================================================
+// 10. 副本记录写不进盘上清单（第五轮返修）：回执如实报告，不承诺可在修改记录找回
+// ============================================================================
+
+/// 双重竞写 + 批次目录只读（独立验收时序）：外部稿保全到 raced/，但即时记录
+/// 与收尾清单都写不进批次目录 → 回执 Failed 且 `recordSaved == false`、message
+/// 当场给出副本的绝对路径与人工核对提示（不含「见修改记录」）；随后
+/// `replace_batches` / `replace_batch_detail` 正常返回、不报错，副本列表如实
+/// 为空。装钩子的那一步在专用线程里直调库层入口（见第 9 节说明），其余断言
+/// 全部走真实命令函数
+#[cfg(unix)]
+#[test]
+fn readonly_batch_dir_receipt_reports_unsaved_record_through_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = lock();
+    let (_dir, paths, root, ids, befores, plan_id) = crash_project("副本未落盘·命令层");
+    let target = paths.file_for_id(&ids[1]).unwrap();
+    let external_a = befores[1].replace("旧名二。", "李明月在屋内。");
+    let external_b = befores[1].replace("旧名二。", "柳如烟在廊下。");
+    let batches = root.join(".novelstudio").join("replace").join("batches");
+    let hook_batches = batches.clone();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_hits = hits.clone();
+    let hook_target = target.clone();
+    let hook_a = external_a.clone();
+    let hook_b = external_b.clone();
+    let outcome = execute_with_commit_hook(root.clone(), plan_id, move |path, stage| {
+        if path != hook_target || stage != Stage::BeforeSwap {
+            return;
+        }
+        let n = hook_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let save = |value: &str| {
+            let tmp = hook_target.with_extension("ext");
+            std::fs::write(&tmp, value).unwrap();
+            std::fs::rename(&tmp, &hook_target).unwrap();
+        };
+        if n == 1 {
+            save(&hook_a);
+        } else if n == 2 {
+            // 第 2 次回调时批次目录已建好：整个目录设为只读（保全目录仍可写）
+            let batch_dir = std::fs::read_dir(&hook_batches)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            std::fs::set_permissions(&batch_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            save(&hook_b);
+        }
+    });
+    assert!(
+        hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "环境没有进入换回路径"
+    );
+
+    // 回执的线上形态（命令层回传给前端的 JSON）：batch.recordSaved 为 false
+    let wire = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(wire["status"], "failed");
+    assert_eq!(
+        wire["batch"]["recordSaved"],
+        serde_json::json!(false),
+        "{wire}"
+    );
+    let (summary, message, changed) = expect_failed(outcome);
+    assert_eq!(summary.state, BatchState::RolledBack, "第 1 个片段已回滚");
+    assert!(changed.is_empty(), "全部回滚，净改动为空：{changed:?}");
+    assert!(!summary.record_saved, "副本记录写不进盘上清单");
+    assert_eq!(summary.preserved_copies.len(), 1, "{summary:?}");
+    let copy = &summary.preserved_copies[0];
+    assert_eq!(copy.fragment_id, ids[1]);
+    assert!(copy.note.contains("人工核对"), "{}", copy.note);
+    assert!(message.contains("历史记录保存失败"), "{message}");
+    assert!(message.contains("请立即按下面的位置人工核对"), "{message}");
+    assert!(
+        message.contains(&format!("片段 {}：{}", ids[1], copy.absolute_path)),
+        "回执必须当场写出副本的完整路径：{message}"
+    );
+    assert!(
+        !message.contains("见修改记录"),
+        "不得承诺可在修改记录找回：{message}"
+    );
+    // 盘面：第 1 个已回滚；第 2 个原位置是外部稿甲；回执给出的位置上是外部稿乙
+    assert_eq!(read_frag(&paths, &ids[0]), befores[0]);
+    assert_eq!(read_frag(&paths, &ids[1]), external_a);
+    assert_eq!(read_frag(&paths, &ids[2]), befores[2]);
+    assert_eq!(
+        std::fs::read_to_string(&copy.absolute_path).unwrap(),
+        external_b
+    );
+
+    // 恢复权限后走真实命令：列表与详情正常返回、不报错；副本列表如实为空、
+    // recordSaved 从盘读恒为 true（不输出键）
+    let batch_dir = batches.join(&summary.id);
+    std::fs::set_permissions(&batch_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = std::fs::read_to_string(batch_dir.join("manifest.json")).unwrap();
+    assert!(
+        !manifest.contains("raced/"),
+        "目录只读期间清单不应被改写：{manifest}"
+    );
+    let batches = block(commands::replace_batches(root.display().to_string())).unwrap();
+    let row = batches
+        .iter()
+        .find(|b| b.id == summary.id)
+        .expect("列表里有本批次");
+    assert!(row.preserved_copies.is_empty(), "盘上确实没记上：{row:?}");
+    assert!(row.record_saved);
+    assert!(serde_json::to_value(row)
+        .unwrap()
+        .get("recordSaved")
+        .is_none());
+    let detail = block(commands::replace_batch_detail(
+        root.display().to_string(),
+        summary.id.clone(),
+    ))
+    .unwrap();
+    assert!(detail.summary.preserved_copies.is_empty());
+    assert!(detail.summary.record_saved);
+}
