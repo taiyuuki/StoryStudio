@@ -527,6 +527,12 @@ export interface BatchSummaryDto {
 
     /** 提交窗口被外部保存换稿时保全的副本（旧批次记录没有 → undefined，按无副本处理） */
     preservedCopies?: PreservedCopyDto[]
+
+    /** 这份回执 / 摘要里的 preservedCopies 是否已确认写进盘上的批次清单。确认写入时
+     *  后端不输出该键（undefined 等同 true）；只有「有副本记录」且「最后一次清单写入
+     *  失败」（批次目录只读等）时为 false——副本记录只留在回执里，修改记录里看不到，
+     *  界面须当场列出全部副本位置，不能再指引用户去历史里找 */
+    recordSaved?: boolean
 }
 
 export interface BatchDetailDto {

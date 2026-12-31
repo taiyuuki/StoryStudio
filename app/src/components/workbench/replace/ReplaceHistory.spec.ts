@@ -13,8 +13,9 @@
 // expandId 进入即展开对应批次；批次带 preservedCopies 时行内给出「已保全 N 份
 // 外部稿件副本」提示，展开详情按片段列出副本完整路径与 note（数据优先取详情，
 // 详情未返回前用行数据；路径以当前项目位置为准——绝对路径原样显示、相对路径拼
-// 当前 workspace.root，absolutePath 仅在拿不到工作区根时兜底；数据只来自接口，
-// 重挂 / 重开重拉仍可见；只展示不写回）。
+// 当前 workspace.root，旧记录里的 Windows 反斜杠相对路径先按 `/` 规范化，
+// absolutePath 仅在拿不到工作区根时兜底；数据只来自接口，重挂 / 重开重拉仍可见；
+// 只展示不写回）。
 import { h } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
@@ -855,4 +856,85 @@ it('重挂载（模拟切页 / 重开项目）：重新拉取同样的接口数�
     const li2 = second.area.querySelector('[data-copy="f_2002"]')
     expect(li2).toBeDefined()
     expect(li2!.content).toContain('/tmp/storystudio-raced/f_2002.1.md')
+})
+
+// ── 旧记录里的 Windows 反斜杠相对路径（`.novelstudio\replace\raced\x.md`）：
+//    直接 root + '/' + path 拼出的路径在 macOS 上不存在，展示前按 `/` 规范化 ──────
+
+/** 把 RACED_SAVE_DETAIL 里项目内副本（f_2001）的 path 换成旧记录的反斜杠相对形态 */
+function detailWithWin32RelativePath(): BatchDetailDto {
+    return {
+        ...RACED_SAVE_DETAIL,
+        summary:   {
+            ...RACED_SAVE_DETAIL.summary,
+            preservedCopies: RACED_SAVE_DETAIL.summary.preservedCopies!.map(c =>
+                c.fragmentId === 'f_2001' ? { ...c, path: '.novelstudio\\replace\\raced\\f_2001.1.md' } : c),
+        },
+    }
+}
+
+it('旧记录的反斜杠相对路径：规范化后拼上项目根显示，行文本里不出现反斜杠', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_batch_detail' && (args as { batchId?: string }).batchId === 'b_8') {
+            return Promise.resolve(detailWithWin32RelativePath())
+        }
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area, row } = await mountHistory({ setup: (_r, ws) => { ws.root = '/books/书' } })
+
+    handler(row('b_8')!.querySelector('[data-action="toggle:b_8"]')!, 'onClick')()
+    await flushAsync()
+
+    const li = area.querySelector('[data-copy="f_2001"]')
+    expect(li).toBeDefined()
+    expect(li!.content).toContain('/books/书/.novelstudio/replace/raced/f_2001.1.md')
+
+    // 行列表容器的文本里不得残留反斜杠（验收按容器文本定位路径）
+    expect(area.querySelector('[class="rp-his-rows"]')!.content).not.toContain('\\')
+})
+
+// app 没装 @types/node（tsconfig 的 types 只有 vite/client），直接 import 'node:fs'
+// 过不了 vue-tsc；借 importActual 的泛型给用到的几个函数最小签名（运行时拿到的
+// 是真模块）
+interface NodeFs {
+    mkdtempSync:   (prefix: string) => string
+    mkdirSync:     (path: string, options: { recursive: true }) => unknown
+    writeFileSync: (path: string, data: string) => void
+    readFileSync:  (path: string, encoding: 'utf8') => string
+    rmSync:        (path: string, options: { recursive: true; force: true }) => void
+}
+
+it('按显示出的路径能实际读到副本：临时目录里的项目 + 反斜杠相对路径，显示路径真读得到文件', async() => {
+    const fs = await vi.importActual<NodeFs>('node:fs')
+    const { join } = await vi.importActual<{ join: (...parts: string[]) => string }>('node:path')
+    const { tmpdir } = await vi.importActual<{ tmpdir: () => string }>('node:os')
+
+    // 系统临时目录下建一个「项目」（名字带空格与中文），副本文件落在
+    // .novelstudio/replace/raced/；用例结束清理整个临时目录
+    const dir = fs.mkdtempSync(join(tmpdir(), 'storystudio-replace-'))
+    onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const project = join(dir, '项目搬迁 测试')
+    const raced = join(project, '.novelstudio', 'replace', 'raced')
+    fs.mkdirSync(raced, { recursive: true })
+    const written = '外部稿件：提交窗口内被外部保存覆盖的内容'
+    fs.writeFileSync(join(raced, 'f_2001.1.md'), written)
+
+    // 清单里的 path 是旧记录的反斜杠形态；工作区根指向这个临时项目
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_batch_detail' && (args as { batchId?: string }).batchId === 'b_8') {
+            return Promise.resolve(detailWithWin32RelativePath())
+        }
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area, row } = await mountHistory({ setup: (_r, ws) => { ws.root = project } })
+
+    handler(row('b_8')!.querySelector('[data-action="toggle:b_8"]')!, 'onClick')()
+    await flushAsync()
+
+    // 未规范化时显示的是 root + '/' + '.novelstudio\replace\…'，在 macOS 上不存在
+    const shown = area.querySelector('[data-copy="f_2001"]')!.querySelector('[class="rp-his-copy-path"]')!.content
+    expect(shown).not.toContain('\\')
+    expect(fs.readFileSync(shown, 'utf8')).toBe(written)
 })

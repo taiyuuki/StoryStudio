@@ -7,7 +7,9 @@
 // 「正文未改动」之类的安全承诺：未写入任何内容 / 已写入部分已全部回滚（外部修改
 // 以后端说明为准）/ 批次未完成需人工处理（后者给进入历史恢复的入口）；message
 // 含「需人工处理」时说明行用醒目警示样式；failed 回执的批次带保全副本时，说明
-// 行下追加「副本位置见修改记录」的指引。
+// 行下追加「副本位置见修改记录」的指引——除非副本记录没写进盘上清单
+// （recordSaved === false）：这时修改记录里找不到副本，改为醒目警示并当场逐份
+// 列出完整路径（规则与历史页同一套）；recordSaved 缺省当作已落盘（兼容对照）。
 import { h } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
@@ -30,10 +32,22 @@ vi.hoisted(() => {
 
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import ReplaceResult from './ReplaceResult.vue'
-import { RACED_SAVE_BATCH, REPLACE_BATCHES } from './replace.fixture'
+import { RACED_SAVE_BATCH, REPLACE_BATCHES, UNSAVED_OUTSIDE_COPY, UNSAVED_RECORD_BATCH } from './replace.fixture'
 import { HostNode, descendants, flushAsync, handler, renderer, settle } from './host'
+import type { BatchSummaryDto } from '@/api/backend'
 import { useReplaceStore } from '@/stores/replace'
 import { useWorkspaceStore } from '@/stores/workspace'
+
+/** 结果面板源码（经 Vite 的 ?raw 读入，与 replace.theme.spec 同款）：钉住路径元素的
+ *  可选中样式确实写在 SCSS 里 */
+const SOURCES: Record<string, string> = import.meta.glob('./ReplaceResult.vue', {
+    query:  '?raw',
+    import: 'default',
+    eager:  true,
+})
+
+/** SFC 的 <style> 段 */
+const styleOf = (source: string): string => /<style[^>]*>([\S\s]*?)<\/style>/.exec(source)?.[1] ?? ''
 
 /** 预核对用的批次详情（fr_1 会被撤销写回） */
 const UNDO_DETAIL = {
@@ -308,6 +322,96 @@ it('failed + 批次带保全副本 → 说明行下追加「副本位置见修�
     }
     await settle()
     expect(second.result().querySelector('[data-state="preserved-note"]')).toBeUndefined()
+})
+
+// ── 副本记录没写进盘上清单（recordSaved === false）：历史里找不到副本，不能再
+//    指引用户去修改记录找，当场逐份列出完整路径 ──────────────────────────────
+
+it('recordSaved === false + 1 份副本：不出现「副本位置见修改记录」指引，改为醒目警示并列出片段 ID 与完整路径', async() => {
+    const { replace, result } = await mountResult()
+    replace.lastOutcome = {
+        status:             'failed',
+        batch:              UNSAVED_RECORD_BATCH,
+        message:            UNSAVED_RECORD_BATCH.message!,
+        changedFragmentIds: [],
+    }
+    await settle()
+
+    // 后端 message 原样显示（「历史记录保存失败…」那句由后端拼好，前端不再重复追加）
+    expect(result().content).toContain(UNSAVED_RECORD_BATCH.message!)
+
+    // 历史里找不到这些副本：不能再给「副本位置见修改记录」的指引
+    expect(result().querySelector('[data-state="preserved-note"]')).toBeUndefined()
+
+    const unsaved = result().querySelector('[data-state="preserved-unsaved"]')
+    expect(unsaved, '副本记录未落盘时应给出醒目警示').toBeDefined()
+    expect(unsaved!.content).toContain('历史记录保存失败：以下 1 份外部稿件副本未记入修改记录，请立即按位置人工核对（不会自动写回）')
+
+    // 片段 ID + 按规则算出的完整路径（相对路径是 Windows 反斜杠形态 → 规范化后拼上
+    // workspace.root）+ 处理提示
+    const li = unsaved!.querySelector('[data-copy="f_4001"]')
+    expect(li, '每份副本一行，带片段 ID').toBeDefined()
+    expect(li!.content).toContain('f_4001')
+    expect(li!.content).toContain('/book/.novelstudio/replace/raced/f_4001.1.md')
+    expect(li!.content).not.toContain('\\')
+    expect(li!.content).toContain('请核对后自行合并')
+
+    // 路径元素可选中复制（与历史页一致）：路径落在自己的元素上，该 class 的 SCSS
+    // 声明 user-select: text（宿主没有 CSSOM，样式按源码钉住）
+    const pathEl = li!.querySelector('[class="rp-result-copy-path"]')
+    expect(pathEl, '路径应落在可选中的路径元素上').toBeDefined()
+    expect(pathEl!.content).toBe('/book/.novelstudio/replace/raced/f_4001.1.md')
+    expect(styleOf(SOURCES['./ReplaceResult.vue']!)).toMatch(/\.rp-result-copy-path\s*{[^}]*user-select:\s*text/)
+})
+
+it('recordSaved === false + 2 份副本（项目内相对路径 + 项目外绝对路径）：逐份列出两条路径，顺序与回执一致', async() => {
+    const { replace, result } = await mountResult()
+    const batch: BatchSummaryDto = {
+        ...UNSAVED_RECORD_BATCH,
+        preservedCopies: [...UNSAVED_RECORD_BATCH.preservedCopies!, UNSAVED_OUTSIDE_COPY],
+    }
+    replace.lastOutcome = { status: 'failed', batch, message: UNSAVED_RECORD_BATCH.message!, changedFragmentIds: [] }
+    await settle()
+
+    const unsaved = result().querySelector('[data-state="preserved-unsaved"]')!
+    expect(unsaved.content).toContain('以下 2 份外部稿件副本')
+
+    // 项目内的相对路径拼上项目根；项目外的绝对路径原样显示；顺序同回执
+    const paths = unsaved.querySelectorAll('[class="rp-result-copy-path"]').map(n => n.content)
+    expect(paths).toEqual(['/book/.novelstudio/replace/raced/f_4001.1.md', '/tmp/storystudio-raced/f_4002.1.md'])
+    expect(unsaved.querySelectorAll('[data-copy]').map(n => n.props['data-copy'])).toEqual(['f_4001', 'f_4002'])
+    expect(unsaved.querySelector('[data-copy="f_4002"]')!.content).toContain('请尽快取回核对')
+})
+
+it('recordSaved 缺省（undefined）/ 显式 true + 副本：仍显示「副本位置见修改记录」指引，不显示警示（兼容旧后端 / 旧回执形态）', async() => {
+    const outcomeOf = (batch: BatchSummaryDto) => ({ status: 'failed' as const, batch, message: '外部内容已保全，需人工处理', changedFragmentIds: [] as string[] })
+
+    const omitted = await mountResult()
+    omitted.replace.lastOutcome = outcomeOf(RACED_SAVE_BATCH)
+    await settle()
+    expect(omitted.result().querySelector('[data-state="preserved-note"]')).toBeDefined()
+    expect(omitted.result().querySelector('[data-state="preserved-unsaved"]')).toBeUndefined()
+    expect(omitted.result().content).not.toContain('历史记录保存失败')
+
+    const explicit = await mountResult()
+    explicit.replace.lastOutcome = outcomeOf({ ...RACED_SAVE_BATCH, recordSaved: true })
+    await settle()
+    expect(explicit.result().querySelector('[data-state="preserved-note"]')).toBeDefined()
+    expect(explicit.result().querySelector('[data-state="preserved-unsaved"]')).toBeUndefined()
+})
+
+it('recordSaved === false 但没有副本：既无指引也无警示（没有副本可列）', async() => {
+    const { replace, result } = await mountResult()
+    replace.lastOutcome = {
+        status:             'failed',
+        batch:              { ...REPLACE_BATCHES[5]!, recordSaved: false },
+        message:            REPLACE_BATCHES[5]!.message!,
+        changedFragmentIds: [],
+    }
+    await settle()
+
+    expect(result().querySelector('[data-state="preserved-note"]')).toBeUndefined()
+    expect(result().querySelector('[data-state="preserved-unsaved"]')).toBeUndefined()
 })
 
 it('回执落地就预核对草稿：撤销按钮一开始就禁用并显示原因，点击不进入确认态、不发撤销请求', async() => {
