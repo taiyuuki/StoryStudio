@@ -1114,6 +1114,60 @@ fn retention_keeps_50_terminal_and_never_prunes_unfinished() {
     assert!(list.iter().any(|s| Some(&s.id) == crashed_id.as_ref()));
 }
 
+/// 复审缺口 3：把未完成（Applying）批次做成最旧的一笔再触发清理——
+/// 它必须还在（若清理把 Applying 也算进可淘汰集合，最旧的它会被最先删掉）
+#[test]
+fn retention_never_prunes_oldest_unfinished_batch() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    make_fragment(&paths, &sc, "旧名一。"); // 供最旧的崩溃批次
+    make_fragment(&paths, &sc, "雨夜一。"); // 供后续交替批次
+
+    // 最旧的一笔：Applying（崩溃注入）
+    let crash_plan = build_plan(&paths, &root, "p-ret-crash", "旧名", "新名");
+    let _guard = FaultGuard::single(test_hooks::Fault::CrashAfterWrites { nth: 1 });
+    let outcome = replace_batch::execute(&root, &crash_plan, &Selection::All).unwrap();
+    drop(_guard);
+    let ExecuteOutcome::Failed {
+        batch: Some(crashed),
+        ..
+    } = outcome
+    else {
+        panic!("期望 Failed");
+    };
+    assert_eq!(crashed.state, BatchState::Applying);
+
+    // 再造 52 笔终态批次（交替 雨↔雪，触发清理）
+    for i in 0..52 {
+        let (query, replacement) = if i % 2 == 0 {
+            ("雨", "雪")
+        } else {
+            ("雪", "雨")
+        };
+        let plan = build_plan(&paths, &root, &format!("p-ret-{i}"), query, replacement);
+        let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+        assert!(matches!(outcome, ExecuteOutcome::Applied { .. }));
+    }
+
+    let list = replace_batch::list_batches(&root).unwrap();
+    assert_eq!(
+        list.iter()
+            .filter(|s| s.state == BatchState::Applied)
+            .count(),
+        50
+    );
+    // 最旧的 Applying 仍在列表里，且确实比所有留存批次都老
+    let crashed_summary = list
+        .iter()
+        .find(|s| s.id == crashed.id)
+        .expect("最旧的 Applying 批次不得被清理");
+    assert_eq!(crashed_summary.state, BatchState::Applying);
+    assert!(list
+        .iter()
+        .all(|s| s.created_ms >= crashed_summary.created_ms));
+}
+
 /// 列表对损坏记录的容忍：跳过并在消息里说明
 #[test]
 fn list_batches_skips_corrupt_records_with_note() {
@@ -1377,6 +1431,40 @@ fn entry_validation_checks() {
             "一处不写"
         );
     }
+
+    // (i) 复审缺口 4：未知匹配项是请求合法性错误，必须在盘面状态校验（过期）
+    //     之前拒绝。选择用「合法 ID + 未知 ID」混合、且合法片段已被改动：
+    //     入口检查被删时该场景会退化成 Stale（batch::execute 里的同款检查
+    //     在 staleness 之后才轮到，纯未知 ID 的场景区分不出两层检查）
+    {
+        let (dir, paths) = setup_project();
+        let root = dir.path().to_path_buf();
+        let (_ch, sc) = make_scene(&paths, "第一章");
+        let fa = make_fragment(&paths, &sc, "旧名一。");
+        let fb = make_fragment(&paths, &sc, "旧名二。");
+        let fb_before = read_frag(&paths, &fb);
+        let plan = build_plan(&paths, &root, "pe-i", "旧名", "新名");
+        replace::register_plan(plan.clone());
+
+        mutations::write_fragment_text(&paths, &fa, "旧名被作者改了。").unwrap();
+        let fa_edited = read_frag(&paths, &fa);
+
+        let err = replace::execute(
+            &root,
+            &plan.plan_id,
+            &Selection::Matches {
+                ids: vec![format!("{fa}#0"), "ghost#9".to_string()],
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, story_studio_lib::error::StudioError::Config(ref m) if m.contains("未知匹配项")),
+            "未知匹配项必须先于过期检查被拒: {err}"
+        );
+        // 一处不写
+        assert_eq!(read_frag(&paths, &fa), fa_edited);
+        assert_eq!(read_frag(&paths, &fb), fb_before);
+    }
 }
 
 /// 崩溃现场：3 个片段各 1 处命中，第 2 个写完后进程「崩溃」（盘面停在 Applying）
@@ -1432,4 +1520,343 @@ fn crash_project(plan_tag: &str) -> CrashFixture {
 fn entry_plan_table_and_validations() {
     plan_table_checks();
     entry_validation_checks();
+}
+
+// ============================================================================
+// 复审 P1：撤销闭环的读时推导 + 写时自愈
+// ============================================================================
+
+/// 已完成的替换批次现场：2 个片段各 1 处命中，全部替换成功
+struct AppliedFixture {
+    /// 保留临时目录的所有权：解构时丢弃它等于删掉整个测试项目
+    _dir: tempfile::TempDir,
+    paths: ProjectPaths,
+    root: std::path::PathBuf,
+    frags: [String; 2],
+    befores: Vec<(String, String)>,
+    batch_id: String,
+}
+
+fn applied_replace_project(plan_tag: &str) -> AppliedFixture {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let befores: Vec<(String, String)> = [&f1, &f2]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+    let plan = build_plan(&paths, &root, plan_tag, "旧名", "新名");
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    let ExecuteOutcome::Applied { batch, .. } = outcome else {
+        panic!("期望 Applied，实际: {outcome:?}");
+    };
+    AppliedFixture {
+        _dir: dir,
+        paths,
+        root,
+        frags: [f1, f2],
+        befores,
+        batch_id: batch.id,
+    }
+}
+
+/// P1 (a1)：撤销中途崩溃 → 列表如实反映「撤销未完成」、再次撤销被拒；
+/// recover(Complete) 续做后撤销批次闭环，原批次清单在盘上自愈
+#[test]
+fn undo_crash_reports_unfinished_and_recover_completes_the_original() {
+    let AppliedFixture {
+        _dir,
+        paths,
+        root,
+        frags,
+        befores,
+        batch_id: x_id,
+    } = applied_replace_project("p-u1");
+    let [f1, f2] = &frags;
+    let afters: Vec<(String, String)> = frags
+        .iter()
+        .map(|id| (id.clone(), read_frag(&paths, id)))
+        .collect();
+
+    // 撤销第 1 个片段后崩溃：盘面半回退（f1 已回退，f2 仍是替换后）
+    let _guard = FaultGuard::single(test_hooks::Fault::CrashAfterWrites { nth: 1 });
+    let undo = replace_batch::undo(&root, &x_id).unwrap();
+    drop(_guard);
+    let UndoOutcome::Failed { batch: Some(u), .. } = undo else {
+        panic!("期望 Failed，实际: {undo:?}");
+    };
+    assert_eq!(u.state, BatchState::Applying);
+    assert_eq!(u.kind, BatchKind::Undo);
+    assert_eq!(read_frag(&paths, f1), befores[0].1);
+    assert_eq!(read_frag(&paths, f2), afters[1].1);
+
+    // 列表如实反映：X 提示「撤销未完成」，U 处于 Applying
+    let list = replace_batch::list_batches(&root).unwrap();
+    assert_eq!(list.len(), 2);
+    let x = list.iter().find(|s| s.id == x_id).unwrap();
+    assert_eq!(x.state, BatchState::Applied);
+    let x_msg = x.message.as_deref().unwrap();
+    assert!(x_msg.contains("撤销未完成"), "{x_msg}");
+    assert_eq!(
+        list.iter().find(|s| s.id == u.id).unwrap().state,
+        BatchState::Applying
+    );
+
+    // 再次撤销被拒：撤销尚未完成，不能对半回退的盘面再发起撤销
+    let err = replace_batch::undo(&root, &x_id).unwrap_err();
+    assert!(
+        matches!(err, story_studio_lib::error::StudioError::Config(ref m) if m.contains("撤销尚未完成")),
+        "{err}"
+    );
+    // 拒绝路径不改盘面
+    assert_eq!(read_frag(&paths, f1), befores[0].1);
+    assert_eq!(read_frag(&paths, f2), afters[1].1);
+
+    // recover(Complete)：撤销批次闭环，盘面全部回到替换前，X 清单在盘上自愈
+    let recovered = replace_batch::recover(&root, &u.id, RecoverAction::Complete).unwrap();
+    let RecoverOutcome::Recovered { batch: done_u, .. } = recovered else {
+        panic!("期望 Recovered，实际: {recovered:?}");
+    };
+    assert_eq!(done_u.state, BatchState::Applied);
+    assert_eq!(read_frag(&paths, f1), befores[0].1);
+    assert_eq!(read_frag(&paths, f2), befores[1].1);
+
+    // 盘上清单（不只是读时推导）已闭环
+    let raw =
+        std::fs::read_to_string(batches_root(&root).join(&x_id).join("manifest.json")).unwrap();
+    assert!(
+        raw.contains("\"state\":\"undone\""),
+        "X 清单应自愈为 Undone: {raw}"
+    );
+    assert!(
+        raw.contains(&format!("\"undoneBy\":\"{}\"", done_u.id)),
+        "X 清单应记录 undoneBy: {raw}"
+    );
+    let x_detail = replace_batch::batch_detail(&root, &x_id).unwrap();
+    assert_eq!(x_detail.summary.state, BatchState::Undone);
+    assert_eq!(x_detail.summary.undone_by, Some(done_u.id.clone()));
+}
+
+/// P1 (a2)：撤销中途崩溃后 recover(Rollback)——撤销批次回退、原批次仍
+/// Applied，且可以再次撤销成功
+#[test]
+fn undo_crash_recover_rollback_keeps_original_undoable() {
+    let AppliedFixture {
+        _dir,
+        paths,
+        root,
+        frags,
+        befores,
+        batch_id: x_id,
+    } = applied_replace_project("p-u2");
+    let afters: Vec<(String, String)> = frags
+        .iter()
+        .map(|id| (id.clone(), read_frag(&paths, id)))
+        .collect();
+
+    let _guard = FaultGuard::single(test_hooks::Fault::CrashAfterWrites { nth: 1 });
+    let undo = replace_batch::undo(&root, &x_id).unwrap();
+    drop(_guard);
+    let UndoOutcome::Failed { batch: Some(u), .. } = undo else {
+        panic!("期望 Failed，实际: {undo:?}");
+    };
+
+    // recover(Rollback)：把撤销批次回退掉 = 盘面回到替换后的完整状态
+    let recovered = replace_batch::recover(&root, &u.id, RecoverAction::Rollback).unwrap();
+    let RecoverOutcome::Recovered {
+        batch: rolled_u, ..
+    } = recovered
+    else {
+        panic!("期望 Recovered，实际: {recovered:?}");
+    };
+    assert_eq!(rolled_u.state, BatchState::RolledBack);
+    for (id, after) in &afters {
+        assert_eq!(
+            read_frag(&paths, id),
+            *after,
+            "回退撤销批次后应回到替换后内容"
+        );
+    }
+
+    // X 仍 Applied（没有生效的撤销批次指向它），且可再次撤销成功
+    let x_detail = replace_batch::batch_detail(&root, &x_id).unwrap();
+    assert_eq!(x_detail.summary.state, BatchState::Applied);
+    assert_eq!(x_detail.summary.undone_by, None);
+    let UndoOutcome::Undone { undo_batch_id, .. } = replace_batch::undo(&root, &x_id).unwrap()
+    else {
+        panic!("X 应可再次撤销");
+    };
+    assert_ne!(undo_batch_id, rolled_u.id);
+    for (id, before) in &befores {
+        assert_eq!(read_frag(&paths, id), *before);
+    }
+}
+
+/// P1 (b)：撤销收尾清单写失败（手工把 X 清单改回 Applied）→ 读时推导仍
+/// 显示 Undone（读路径不写盘）；再次 undo(X) 报「已被撤销」并把清单自愈
+#[test]
+fn stale_undo_link_is_derived_on_read_and_healed_on_undo() {
+    let AppliedFixture {
+        _dir,
+        paths,
+        root,
+        befores,
+        batch_id: x_id,
+        ..
+    } = applied_replace_project("p-u3");
+
+    // 一次成功撤销：X 清单 Undone + undoneBy，撤销批次 U Applied
+    let UndoOutcome::Undone {
+        undo_batch_id: u_id,
+        ..
+    } = replace_batch::undo(&root, &x_id).unwrap()
+    else {
+        panic!("期望 Undone");
+    };
+    // 盘面已回到替换前
+    for (id, before) in &befores {
+        assert_eq!(read_frag(&paths, id), *before);
+    }
+
+    // 模拟收尾写失败 / 记录回退：手工把 X 的 manifest 改回 Applied
+    let manifest_path = batches_root(&root).join(&x_id).join("manifest.json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    v["summary"]["state"] = serde_json::json!("applied");
+    v["summary"]["undoneBy"] = serde_json::Value::Null;
+    std::fs::write(&manifest_path, serde_json::to_string(&v).unwrap()).unwrap();
+
+    // 读路径推导：list_batches 仍把 X 显示为 Undone（且未写盘——盘上清单仍是 applied）
+    let list = replace_batch::list_batches(&root).unwrap();
+    let x = list.iter().find(|s| s.id == x_id).unwrap();
+    assert_eq!(
+        x.state,
+        BatchState::Undone,
+        "Applied 的撤销批次指向 X，应推导为 Undone"
+    );
+    assert_eq!(x.undone_by, Some(u_id.clone()));
+    let raw_before = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        raw_before.contains("\"state\":\"applied\""),
+        "读路径不应写盘"
+    );
+
+    // 再次 undo(X)：Config「该批次已被撤销」，且清单在写闸内自愈
+    let err = replace_batch::undo(&root, &x_id).unwrap_err();
+    assert!(
+        matches!(err, story_studio_lib::error::StudioError::Config(ref m) if m.contains("该批次已被撤销")),
+        "{err}"
+    );
+    let raw_after = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        raw_after.contains("\"state\":\"undone\""),
+        "清单应自愈: {raw_after}"
+    );
+    assert!(raw_after.contains(&format!("\"undoneBy\":\"{u_id}\"")));
+    let x_detail = replace_batch::batch_detail(&root, &x_id).unwrap();
+    assert_eq!(x_detail.summary.state, BatchState::Undone);
+    assert_eq!(x_detail.summary.undone_by, Some(u_id));
+}
+
+// ============================================================================
+// 复审测试缺口：事务内写前复核 / 回滚不覆盖别处改动
+// ============================================================================
+
+/// 缺口 1：事务内写前复核——绕过入口指纹校验直接调 batch::execute，
+/// 第 1 个片段在写入前被外部写者改掉 → 中止、零替换写入
+/// （变异：删掉 run_transaction 写前 `盘面 == before` 的核对，此测试失败）
+#[test]
+fn transaction_rechecks_disk_before_each_write() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let befores: Vec<(String, String)> = [&f1, &f2]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+    let plan = build_plan(&paths, &root, "p-recheck", "旧名", "新名");
+    let afters: Vec<(String, String)> = [&f1, &f2]
+        .iter()
+        .map(|id| ((*id).clone(), expected_after(&paths, id, &plan)))
+        .collect();
+
+    let _guard = FaultGuard::single(test_hooks::Fault::TamperBeforeWrite { nth: 1 });
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Failed { batch, message } = outcome else {
+        panic!("写前盘面被改必须中止，实际: {outcome:?}");
+    };
+    let batch = batch.expect("中止必须附带批次状态");
+    assert_eq!(batch.state, BatchState::RolledBack, "事务没有任何成功写入");
+    assert!(message.contains("盘面与计划不一致"), "{message}");
+
+    // 零替换写入：两个片段都不含替换文本；片段 1 保留外部改动（内容以 before 开头
+    // 但被追加过，不等于 before 也不等于 after）
+    assert!(!body_of(&read_frag(&paths, &f1)).contains("新名"));
+    assert!(!body_of(&read_frag(&paths, &f2)).contains("新名"));
+    let tampered = read_frag(&paths, &f1);
+    assert!(tampered.starts_with(&befores[0].1), "外部改动应保留");
+    assert_ne!(tampered, befores[0].1);
+    assert_ne!(tampered, afters[0].1);
+    assert_eq!(read_frag(&paths, &f2), befores[1].1);
+}
+
+/// 缺口 2：回滚不覆盖别处改动——第 1 个片段写入后被外部写者改掉、
+/// 第 2 个片段写入失败 → 回滚必须跳过被改过的片段（保留外部改动），
+/// 批次 FailedPartial，详情里该片段是 Conflict
+/// （变异：删掉回滚前 `盘面 == after` 的核对，此测试失败）
+#[test]
+fn rollback_skips_externally_tampered_fragment() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+
+    let plan = build_plan(&paths, &root, "p-tamper", "旧名", "新名");
+    let afters: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), expected_after(&paths, id, &plan)))
+        .collect();
+    let _guard = FaultGuard::many(vec![
+        test_hooks::Fault::TamperAfterWrite { nth: 1 },
+        test_hooks::Fault::FragmentWrite { nth: 2 },
+    ]);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Failed {
+        batch: Some(batch), ..
+    } = outcome
+    else {
+        panic!("期望 Failed，实际: {outcome:?}");
+    };
+    assert_eq!(batch.state, BatchState::FailedPartial);
+
+    // 被外部改过的片段保持「改后的内容」（不是 before 也不是 after），绝不被回滚覆盖
+    let tampered = read_frag(&paths, &f1);
+    assert!(
+        tampered.starts_with(&afters[0].1),
+        "片段 1 应保留写入结果 + 外部改动"
+    );
+    assert_ne!(tampered, afters[0].1);
+    assert_ne!(tampered, befores[0].1);
+    assert_eq!(read_frag(&paths, &f2), befores[1].1);
+    assert_eq!(read_frag(&paths, &f3), befores[2].1);
+
+    // 详情逐片段如实：被外部改过的片段是 Conflict（盘面既非 before 也非 after）
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.fragments[0].status, FragmentBatchStatus::Conflict);
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Pending);
+    assert_eq!(detail.fragments[2].status, FragmentBatchStatus::Pending);
 }

@@ -1,7 +1,8 @@
 //! 全书查找替换 — 性能回归（独立文件；`-- --nocapture` 查看耗时）。
 //!
 //! 规模：1000 片段 × 每片段约 1000 汉字 × 每片段 10 处命中（100 章）。
-//! 预算：debug 构建下，全书替换执行与撤销各 ≤ 60 秒。
+//! 预算：debug 构建下，全书替换执行与撤销各 ≤ 60 秒；入口对 11000 命中
+//! 全选的过期校验（→ Stale）≤ 3 秒。
 //! 搭建（写 1000 个片段文件与 structure.toml）不计入执行 / 撤销耗时。
 
 use std::collections::HashSet;
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use story_project_format::{init_project, ChapterDef, ProjectPaths, SceneDef, StructureFile};
 use story_studio_lib::replace_batch::{self, ExecuteOutcome, Selection, UndoOutcome};
-use story_studio_lib::{journal, replace_engine};
+use story_studio_lib::{journal, replace, replace_engine};
 
 const QUERY: &str = "青石巷";
 const REPLACEMENT: &str = "梧桐巷";
@@ -242,4 +243,27 @@ fn perf_full_book_execute_and_undo() {
         assert!(body_of(&content).contains(QUERY), "f_{i:04} 应回到替换前");
         assert!(!body_of(&content).contains(REPLACEMENT));
     }
+
+    // —— 入口校验复杂度：11000 命中全选 + 预览后改动一个被选中片段 →
+    //    Stale 的耗时（预算 3 秒，debug 构建）——
+    //    盘面刚被撤销回替换前，计划的指纹仍然成立，可重新登记执行入口校验
+    replace::register_plan(plan.clone());
+    // 把 f_0001 改成不含查找词的内容：指纹失配 → 必须判 Stale
+    let tampered = format!("---\nid: f_0001\n---\n\n{}", body.replace(QUERY, "巷口"));
+    std::fs::write(paths.fragments_dir().join("f_0001.md"), &tampered).unwrap();
+    let stale_started = Instant::now();
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    let stale_elapsed = stale_started.elapsed();
+    let ExecuteOutcome::Stale {
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("改动被选中片段后应判 Stale，实际: {outcome:?}");
+    };
+    assert_eq!(changed_fragment_ids, vec!["f_0001".to_string()]);
+    println!("入口校验（11000 命中全选 → Stale）: {stale_elapsed:.3?}");
+    assert!(
+        stale_elapsed < Duration::from_secs(3),
+        "入口校验超出预算 3 秒: {stale_elapsed:?}"
+    );
 }

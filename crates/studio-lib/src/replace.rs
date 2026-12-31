@@ -103,8 +103,10 @@ pub fn execute(
         return Err(StudioError::Config("书目与预览时不一致，请重新预览".into()));
     }
 
-    // 3. 选中命中必须都在计划里（防前端回传过期的匹配项 ID）
-    let selected_ids: Vec<&str> = match selection {
+    // 3. 选中命中必须都在计划里（防前端回传过期的匹配项 ID）。
+    //    用 HashSet：全选时这一步对每条命中都要查一次，全书的命中量级上万，
+    //    Vec::contains 会退化成 O(n²)
+    let selected_ids: HashSet<&str> = match selection {
         Selection::All => plan.matches.iter().map(|m| m.id.as_str()).collect(),
         Selection::Matches { ids } => {
             if ids.is_empty() {

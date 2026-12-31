@@ -37,6 +37,12 @@
 //! `kind = Undo` 的新批次（原批次 `Undone` + `undoneBy`）。任一片段不一致 →
 //! `Conflict` 列出冲突片段，一处不动。撤销批次本身不可再撤销。
 //!
+//! 「撤销写入完成」与「原批次清单改成 Undone」是两次独立的原子写：中间的
+//! 崩溃 / 写失败会让原批次清单停在 Applied。以撤销批次的终态为权威做两级
+//! 处理——读路径按「存在 Applied 的撤销批次」推导原批次为 Undone（读时
+//! 推导，不写盘；撤销未完成则说明「撤销未完成」且再次撤销被拒）；写路径
+//! （再次 undo / [`recover`] 收尾撤销批次）在写闸内把清单自愈。
+//!
 //! 保留策略：最多保留最近 50 笔处于终态（Applied / RolledBack / Undone）的批次，
 //! 创建新批次时清理更早的；Applying 与 FailedPartial 永不自动清理。
 //!
@@ -226,6 +232,9 @@ pub enum RecoverOutcome {
 
 /// 终态批次（Applied / RolledBack / Undone）保留上限
 const KEEP_BATCHES: usize = 50;
+
+/// 故障注入里外部写者追加的标记（保证内容既 != before 也 != after）
+const TAMPER_MARKER: &str = "（外部写者插的一句）";
 
 /// manifest.json 的落盘结构：摘要 + 逐片段状态（权威状态，每次状态变化原子重写）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,6 +482,12 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
             abort_reason = Some(format!("第 {nth} 个片段 ID 无效（{}）", p.fragment_id));
             break;
         };
+        // 故障点：模拟不守锁的外部写者在「计划之后、写入之前」改了盘面
+        if fault_at(|f| matches!(f, test_hooks::Fault::TamperBeforeWrite { nth: n } if *n == nth)) {
+            let mut tampered = p.before.clone();
+            tampered.push_str(TAMPER_MARKER);
+            let _ = std::fs::write(&frag_path, &tampered);
+        }
         match std::fs::read_to_string(&frag_path) {
             Ok(c) if c == p.before => {}
             Ok(_) => {
@@ -497,6 +512,12 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
         }
         // 片段已落盘：从这一刻起它必须进回滚范围（后续任何一步失败都覆盖它）
         written.push(i);
+        // 故障点：写完立刻被外部写者改成别的内容（模拟不守锁的编辑器与写入竞速）
+        if fault_at(|f| matches!(f, test_hooks::Fault::TamperAfterWrite { nth: n } if *n == nth)) {
+            let mut tampered = p.after.clone();
+            tampered.push_str(TAMPER_MARKER);
+            let _ = std::fs::write(&frag_path, &tampered);
+        }
         if let Err(e) = append_progress(&progress, "written", &p.fragment_id) {
             abort_reason = Some(format!("第 {nth} 个片段写入后记录进度失败: {e}"));
             break;
@@ -772,6 +793,27 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
             state_zh(manifest.summary.state)
         )));
     }
+    // 撤销关系检查：盘面可能已被某笔撤销批次回退而清单没来得及闭环
+    // （收尾写失败 / 崩溃窗口）。写闸内先自愈再拒绝，避免对半回退的盘面
+    // 再发起一次撤销。
+    if let Some(undo_ref) = find_undo_of(root, batch_id) {
+        match undo_ref.state {
+            BatchState::Applied => {
+                // 盘面已回到替换前：闭环原批次清单（失败靠读时推导兜底），拒绝重复撤销
+                self_heal_undone_original(root, batch_id, &undo_ref.id);
+                return Err(StudioError::Config(format!(
+                    "该批次已被撤销（撤销批次 {}）；已自动修正其记录",
+                    undo_ref.id
+                )));
+            }
+            BatchState::Applying | BatchState::FailedPartial => {
+                return Err(StudioError::Config(
+                    "该批次的撤销尚未完成，请先在历史里处理这笔撤销".into(),
+                ));
+            }
+            _ => {} // 回退掉的撤销批次没有生效，原批次仍可正常撤销
+        }
+    }
     let snapshots = load_snapshots(&dir)
         .map_err(|e| StudioError::Config(format!("批次快照记录损坏，无法撤销: {e}")))?;
 
@@ -881,12 +923,14 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
     }
 }
 
-/// 全部批次摘要，按创建时间倒序；Applying 的记录按盘面现状给出进度
+/// 全部批次摘要，按创建时间倒序；Applying 的记录按盘面现状给出进度，
+/// 撤销闭环缺失的批次按撤销关系推导有效状态（读路径不写盘）
 pub fn list_batches(root: &Path) -> Result<Vec<BatchSummary>, StudioError> {
     let entries = match std::fs::read_dir(batches_dir(root)) {
         Ok(e) => e,
         Err(_) => return Ok(Vec::new()), // 还没有任何批次
     };
+    let undo_index = find_undo_index(root);
     let mut summaries = Vec::new();
     let mut skipped = 0usize;
     for entry in entries.flatten() {
@@ -908,6 +952,11 @@ pub fn list_batches(root: &Path) -> Result<Vec<BatchSummary>, StudioError> {
             Err(_) => skipped += 1, // 损坏 / 读不出：跳过，稍后统一说明
         }
     }
+    for summary in &mut summaries {
+        if let Some(undo_ref) = undo_index.effective(&summary.id) {
+            apply_undo_derivation(summary, undo_ref);
+        }
+    }
     summaries.sort_by_key(|s| std::cmp::Reverse(s.created_ms));
     if skipped > 0 {
         // BatchSummary 没有全局消息字段：把说明附在最新一笔的消息里（不整体失败）
@@ -922,7 +971,7 @@ pub fn list_batches(root: &Path) -> Result<Vec<BatchSummary>, StudioError> {
     Ok(summaries)
 }
 
-/// 单笔批次详情（逐片段状态按盘面现状给出）
+/// 单笔批次详情（逐片段状态按盘面现状给出，撤销闭环按撤销关系推导）
 pub fn batch_detail(root: &Path, batch_id: &str) -> Result<BatchDetail, StudioError> {
     if !valid_batch_id(batch_id) {
         return Err(StudioError::Config(format!("无效的批次 ID: {batch_id}")));
@@ -931,6 +980,9 @@ pub fn batch_detail(root: &Path, batch_id: &str) -> Result<BatchDetail, StudioEr
     let mut manifest = load_manifest(&dir)
         .map_err(|_| StudioError::NotFound(format!("批次 '{batch_id}' 不存在或记录损坏")))?;
     recompute_unfinished(root, &dir, &mut manifest);
+    if let Some(undo_ref) = find_undo_of(root, batch_id) {
+        apply_undo_derivation(&mut manifest.summary, &undo_ref);
+    }
     Ok(BatchDetail {
         summary: manifest.summary,
         fragments: manifest.fragments,
@@ -1086,10 +1138,21 @@ pub fn recover(
         };
         manifest.summary.finished_ms = Some(crate::journal::now_ms());
         manifest.summary.message = None;
-        if let Err(e) = write_manifest(root, &dir, &manifest) {
-            fail_message = Some(format!(
-                "恢复已完成，但批次记录收尾失败（{e}）；可再次执行恢复收尾记录"
-            ));
+        match write_manifest(root, &dir, &manifest) {
+            Ok(()) => {
+                // 撤销批次收尾为 Applied：同步闭环它撤销的原批次（best-effort，
+                // 原批次清单写失败时读时推导兜底）
+                if manifest.summary.state == BatchState::Applied {
+                    if let Some(original_id) = manifest.summary.undoes.clone() {
+                        self_heal_undone_original(root, &original_id, &manifest.summary.id);
+                    }
+                }
+            }
+            Err(e) => {
+                fail_message = Some(format!(
+                    "恢复已完成，但批次记录收尾失败（{e}）；可再次执行恢复收尾记录"
+                ));
+            }
         }
     } else {
         let _ = write_manifest(root, &dir, &manifest);
@@ -1173,6 +1236,119 @@ fn recompute_unfinished(root: &Path, dir: &Path, manifest: &mut BatchManifest) {
 }
 
 // ============================================================================
+// 撤销闭环的读时推导与自愈
+// ============================================================================
+//
+// 「撤销写入完成」与「原批次清单改成 Undone」是两次独立的原子写，中间的
+// 崩溃 / 写失败会让原批次的清单永远停在 Applied（而盘面已回到替换前）。
+// 以撤销批次的终态为权威做两级处理：
+// - 读路径（list_batches / batch_detail）：只要存在 Applied 的撤销批次就把
+//   原批次推导为 Undone（撤销中途未完成则给出说明）——不写盘；
+// - 写路径（再次 undo / recover 收尾撤销批次）：在写闸内把原批次清单自愈。
+
+/// 撤销关系索引：原批次 ID → 指向它的全部撤销批次。批次数量受保留策略
+/// 约束，索引重建成本很低；查询时再挑「生效的那笔」——只要存在一笔已
+/// 闭环（Applied）的撤销批次，原批次即视为已撤销（取其中最新的）；一笔
+/// 都没有时取最新的未完成撤销批次（用于「撤销未完成」提示）。
+#[derive(Default)]
+struct UndoIndex {
+    by_original: HashMap<String, Vec<BatchSummary>>,
+}
+
+impl UndoIndex {
+    fn note(&mut self, summary: &BatchSummary) {
+        if summary.kind != BatchKind::Undo {
+            return;
+        }
+        if let Some(original_id) = summary.undoes.clone() {
+            self.by_original
+                .entry(original_id)
+                .or_default()
+                .push(summary.clone());
+        }
+    }
+
+    /// 对原批次生效的撤销批次
+    fn effective(&self, original_id: &str) -> Option<&BatchSummary> {
+        let list = self.by_original.get(original_id)?;
+        let newest_applied = list
+            .iter()
+            .filter(|s| s.state == BatchState::Applied)
+            .max_by_key(|s| s.created_ms);
+        newest_applied.or_else(|| list.iter().max_by_key(|s| s.created_ms))
+    }
+}
+
+/// 扫描全部批次记录，建立撤销关系索引（只读）
+fn find_undo_index(root: &Path) -> UndoIndex {
+    let mut index = UndoIndex::default();
+    let Ok(entries) = std::fs::read_dir(batches_dir(root)) else {
+        return index;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !valid_batch_id(&name) {
+            continue;
+        }
+        if let Ok(m) = load_manifest(&path) {
+            index.note(&m.summary);
+        }
+    }
+    index
+}
+
+/// 在批次记录里找对 `original_id` 生效的撤销批次（无 → None）
+fn find_undo_of(root: &Path, original_id: &str) -> Option<BatchSummary> {
+    find_undo_index(root).effective(original_id).cloned()
+}
+
+/// 读时推导：原批次清单若停在 Applied 而撤销批次已闭环 / 未完成，按撤销
+/// 批次的状态给出有效状态与说明。只改摘要，不写盘。
+fn apply_undo_derivation(summary: &mut BatchSummary, undo_ref: &BatchSummary) {
+    if summary.state != BatchState::Applied {
+        return; // 只有 Applied 可能停留在「撤销已生效但未闭环」的窗口
+    }
+    match undo_ref.state {
+        BatchState::Applied => {
+            summary.state = BatchState::Undone;
+            summary.undone_by = Some(undo_ref.id.clone());
+        }
+        BatchState::Applying | BatchState::FailedPartial => {
+            summary.message = Some(format!(
+                "该批次的撤销未完成（撤销批次 {}）：请先在历史里处理这笔撤销",
+                undo_ref.id
+            ));
+        }
+        _ => {} // 回退掉的撤销批次没有生效，原批次维持 Applied
+    }
+}
+
+/// 写时自愈：把「盘面已被撤销但清单仍是 Applied」的原批次清单闭环为
+/// Undone + undoneBy。best-effort——失败时读时推导兜底；已非 Applied 的
+/// 清单不动（正常闭环过的批次走不到这里）。
+fn self_heal_undone_original(root: &Path, original_id: &str, undo_batch_id: &str) {
+    if !valid_batch_id(original_id) {
+        return;
+    }
+    let dir = batch_dir(root, original_id);
+    let Ok(mut m) = load_manifest(&dir) else {
+        return;
+    };
+    if m.summary.kind != BatchKind::Replace || m.summary.state != BatchState::Applied {
+        return;
+    }
+    m.summary.state = BatchState::Undone;
+    m.summary.undone_by = Some(undo_batch_id.to_string());
+    let _ = write_manifest(root, &dir, &m);
+}
+
+// ============================================================================
 // 保留策略
 // ============================================================================
 
@@ -1242,6 +1418,12 @@ pub mod test_hooks {
         /// 写完第 n 个（1 起）片段后模拟进程崩溃：立即停止、不回滚、
         /// 不更新 manifest（盘面停在 Applying）
         CrashAfterWrites { nth: usize },
+        /// 第 n 个（1 起）片段写入前，先把盘面改成别的内容
+        /// （模拟「计划之后、写入之前」不守锁的外部写者）
+        TamperBeforeWrite { nth: usize },
+        /// 第 n 个（1 起）片段写入后，立刻把它改成别的内容
+        /// （模拟不守锁的外部编辑器与写入竞速）
+        TamperAfterWrite { nth: usize },
     }
 
     thread_local! {
