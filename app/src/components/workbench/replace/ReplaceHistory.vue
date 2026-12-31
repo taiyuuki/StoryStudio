@@ -16,8 +16,9 @@ import { useWorkspaceStore } from '@/stores/workspace'
 // 始就禁用并显示原因，确认态复位。展开态与确认态是视图自己的，重挂重置无妨。
 // 提交窗口被外部保存换稿时保全的外部稿件副本随批次持久返回（行数据与详情的
 // preservedCopies）：行内给「已保全 N 份」的醒目提示，展开详情按片段列出每份
-// 副本的完整路径与人工核对提示（路径优先取详情，详情未返回前用行数据）——
-// 数据只来自接口，切页 / 重开重拉仍可见；只展示，不提供自动写回入口。
+// 副本的完整路径与人工核对提示（数据优先取详情，详情未返回前用行数据；路径以
+// 当前项目位置为准，项目搬迁后按界面路径仍能找到）——数据只来自接口，切页 /
+// 重开重拉仍可见；只展示，不提供自动写回入口。
 const replace = useReplaceStore()
 const workspace = useWorkspaceStore()
 
@@ -130,14 +131,19 @@ function preservedOf(batch: BatchSummaryDto): PreservedCopyDto[] {
     return details.get(batch.id)?.summary.preservedCopies ?? batch.preservedCopies ?? []
 }
 
-/** 副本的展示路径：优先保全时的绝对路径（用户可直接定位）；更早的记录没有时，
- *  项目内的相对路径拼上工作区根显示成完整路径（行数据里已是绝对路径的不拼） */
-function copyDisplayPath(copy: PreservedCopyDto): string {
-    if (copy.absolutePath) return copy.absolutePath
-    if (copy.path.startsWith('/')) return copy.path
-    if (!workspace.root) return copy.path
+/** 跨平台的绝对路径判定：Unix `/…`、Windows 盘符 `C:\` / `C:/`、UNC `\\server\…`（含正斜杠写法） */
+function isAbsolutePath(p: string): boolean {
+    return p.startsWith('/') || p.startsWith('\\') || /^[A-Za-z]:[/\\]/.test(p)
+}
 
-    return `${workspace.root.endsWith('/') ? workspace.root.slice(0, -1) : workspace.root}/${copy.path}`
+/** 副本的展示路径：以当前项目位置为准（项目搬迁后按界面路径仍能找到）。path 是
+ *  绝对路径（项目外的副本，含 Windows 盘符 / UNC）原样显示；相对路径拼上当前的
+ *  workspace.root；absolutePath 是保全时的旧位置，只在拿不到工作区根时兜底 */
+function copyDisplayPath(copy: PreservedCopyDto): string {
+    if (isAbsolutePath(copy.path)) return copy.path
+    if (workspace.root) return `${workspace.root.replace(/[/\\]+$/, '')}/${copy.path}`
+
+    return copy.absolutePath ?? copy.path
 }
 
 // ── 撤销 / 恢复 ───────────────────────────────────────────
