@@ -9,7 +9,8 @@
 //   旧计划不可能被执行；执行只认当前 planId；
 // - 受影响片段在本地有未保存草稿 / 保存中 / 冲突 / 保存失败时阻止提交并说明
 //   （draftStateOf），后端写闸内的指纹复核是第二道防线；撤销 / 恢复对「即将改写
-//   的片段」过同一道防线（batchBlock），不会改写的片段有草稿不拦；
+//   的片段」过同一道防线（batchBlocks，按批次 + 动作记录），不会改写的片段有
+//   草稿不拦；prepareBatchOperations 只查不发，让按钮在点击前就禁用；
 // - 统计与阻断只认「真的会变」的命中：matched 与 replaced 不同才算（忽略大小写
 //   把 alpha 换成 Alpha 时，原文已是 Alpha 的命中不写入）；
 // - 两步确认绑定 selectionKey（计划 ID + 排序后的选中 ID），计划或勾选一变确认
@@ -65,9 +66,14 @@ export interface ReplaceBlock {
     reason: string
 }
 
-/** 撤销 / 恢复被本地草稿阻止的记录：批次 ID + 即将被改写的片段与原因 */
+/** 批次操作的种类：撤销、续做（恢复 complete）、回退（恢复 rollback） */
+export type BatchOperationKind = 'complete' | 'rollback' | 'undo'
+
+/** 撤销 / 恢复被本地草稿阻止的记录：批次 + 动作 + 即将被改写的片段与原因。
+ *  同一批次的不同动作互不影响——回退会被拦不代表续做也会被拦 */
 export interface BatchBlock {
     batchId: string
+    kind:    BatchOperationKind
     ids:     string[]
     states:  Record<string, SaveState>
     reason:  string
@@ -124,9 +130,10 @@ export const useReplaceStore = defineStore('replace', () => {
     /** 正在撤销 / 恢复的批次 ID（null = 空闲） */
     const busyBatchId = ref<string | null>(null)
 
-    /** 撤销 / 恢复被本地草稿阻止的记录（null = 无）。换批次 / 会话切换时清空；
-     *  被阻止的片段草稿处理完（不再有草稿）后也自动解除，按钮不至于永远禁用 */
-    const batchBlock = ref<BatchBlock | null>(null)
+    /** 撤销 / 恢复被本地草稿阻止的记录（键 `${batchId}:${kind}`）。同批次同动作
+     *  重试时重新核对；会话切换时清空；被阻止的片段草稿处理完（不再有草稿）后
+     *  也自动解除，按钮不至于永远禁用 */
+    const batchBlocks = reactive(new Map<string, BatchBlock>())
 
     // ── 历史 ────────────────────────────────────────────────
     const history = shallowRef<BatchSummaryDto[]>([])
@@ -392,16 +399,17 @@ export const useReplaceStore = defineStore('replace', () => {
         historyError.value = ''
         historyLoading.value = false
         busyBatchId.value = null
-        batchBlock.value = null
+        batchBlocks.clear()
         executing.value = false
         previewing.value = false
     })
 
     // 草稿一变就核对阻止记录：被阻止的片段都不再有草稿（已保存 / 已处理）→ 解除
     watch(() => workspace.fragmentSave, () => {
-        const blocked = batchBlock.value
-        if (blocked === null) return
-        if (blocked.ids.every(id => workspace.draftStateOf(id) === null)) batchBlock.value = null
+        if (batchBlocks.size === 0) return
+        for (const [key, blocked] of batchBlocks) {
+            if (blocked.ids.every(id => workspace.draftStateOf(id) === null)) batchBlocks.delete(key)
+        }
     })
 
     // ── 条件动作 ────────────────────────────────────────────
@@ -551,7 +559,7 @@ export const useReplaceStore = defineStore('replace', () => {
         }
     }
 
-    async function loadBatchDetail(batchId: string): Promise<BatchDetailDto | null> {
+    async function loadBatchDetail(batchId: string, silent = false): Promise<BatchDetailDto | null> {
         const project = workspace.root
         if (!project) return null
         const sessionAtCall = epoch
@@ -562,7 +570,7 @@ export const useReplaceStore = defineStore('replace', () => {
             return data
         }
         catch(err) {
-            if (workspace.root === project && sessionAtCall === epoch) ElMessage.error((err as Error).message)
+            if (!silent && workspace.root === project && sessionAtCall === epoch) ElMessage.error((err as Error).message)
 
             return null
         }
@@ -570,11 +578,44 @@ export const useReplaceStore = defineStore('replace', () => {
 
     /** 撤销 / 恢复即将改写的片段：撤销把批次里每个片段都写回 before；恢复
      *  complete 只继续写 pending 的，rollback 只回退 written 的 */
-    function willWriteOf(detail: BatchDetailDto, kind: RecoverActionDto | 'undo'): string[] {
+    function willWriteOf(detail: BatchDetailDto, kind: BatchOperationKind): string[] {
         if (kind === 'undo') return detail.fragments.map(f => f.fragmentId)
         const target = kind === 'complete' ? 'pending' : 'written'
 
         return detail.fragments.filter(f => f.status === target).map(f => f.fragmentId)
+    }
+
+    /** willWrite 片段里处于未落盘状态的草稿（null = 全部干净，可以写） */
+    function draftStatesOf(willWriteIds: string[]): Record<string, SaveState> | null {
+        const states: Record<string, SaveState> = {}
+        for (const id of willWriteIds) {
+            const state = workspace.draftStateOf(id)
+            if (state) states[id] = state
+        }
+
+        return Object.keys(states).length > 0 ? states : null
+    }
+
+    /** 只查不发：取一次批次详情，对每个动作算「即将改写的片段」并核对草稿，命中
+     *  就把阻止记录写进 batchBlocks（不记代、不发请求）。界面用它把按钮提前置为
+     *  禁用；真正发起时 applyBatchOperation 还会再核对一次（点击间隙可能出现草稿） */
+    async function prepareBatchOperations(batchId: string, kinds: BatchOperationKind[]): Promise<void> {
+        const project = workspace.root
+        if (!project || busyBatchId.value || kinds.length === 0) return
+        const sessionAtCall = epoch
+        const detail = await loadBatchDetail(batchId, true)
+        if (!detail || workspace.root !== project || sessionAtCall !== epoch) return
+        for (const kind of kinds) {
+            const states = draftStatesOf(willWriteOf(detail, kind))
+            if (states === null) continue
+            batchBlocks.set(`${batchId}:${kind}`, {
+                batchId,
+                kind,
+                ids:    Object.keys(states),
+                states,
+                reason: blockReasonOf(states),
+            })
+        }
     }
 
     /** 撤销 / 恢复的共同流程：先占住互斥 → 取详情算出「即将改写的片段」→ 草稿
@@ -584,6 +625,7 @@ export const useReplaceStore = defineStore('replace', () => {
      *  并同步；其余撤掉。返回 null 表示这次失败没有批次可查（盘面未动） */
     async function applyBatchOperation<T extends RecoverOutcomeDto | UndoOutcomeDto>(
         batchId: string,
+        kind: BatchOperationKind,
         request: (project: string) => Promise<T>,
         willWrite: (detail: BatchDetailDto) => string[],
         failureDetail: (outcome: T) => string | null,
@@ -591,8 +633,9 @@ export const useReplaceStore = defineStore('replace', () => {
         const project = workspace.root
         if (!project || busyBatchId.value) return null
 
-        // 新一轮操作：上一次的阻止记录作废（换批次或重试同批次都重新核对）
-        batchBlock.value = null
+        // 新一轮操作：同批次同动作的旧阻止记录作废。不同动作互不影响——
+        // 回退被拦不代表续做也会被拦，反过来也一样
+        batchBlocks.delete(`${batchId}:${kind}`)
 
         // busyBatchId 是在途互斥：取详情有 await 窗口，若等详情回来才占锁，
         // 第二次调用能从窗口里溜进去，两笔撤销 / 恢复同时发出（回执互相覆盖）
@@ -606,19 +649,15 @@ export const useReplaceStore = defineStore('replace', () => {
 
             // 草稿防线：即将被这次操作改写的片段还有未落盘的稿子就先不执行——
             // 批量写入会把草稿直接顶掉。无关片段（不会被改写）有草稿不拦
-            const states: Record<string, SaveState> = {}
-            for (const id of willWriteIds) {
-                const state = workspace.draftStateOf(id)
-                if (state) states[id] = state
-            }
-            const blocked = Object.entries(states)
-            if (blocked.length > 0) {
-                batchBlock.value = {
+            const states = draftStatesOf(willWriteIds)
+            if (states !== null) {
+                batchBlocks.set(`${batchId}:${kind}`, {
                     batchId,
-                    ids:    blocked.map(([id]) => id),
+                    kind,
+                    ids:    Object.keys(states),
                     states,
                     reason: blockReasonOf(states),
-                }
+                })
 
                 return null
             }
@@ -671,6 +710,7 @@ export const useReplaceStore = defineStore('replace', () => {
     async function undo(batchId: string): Promise<UndoOutcomeDto | null> {
         return applyBatchOperation(
             batchId,
+            'undo',
             project => api.replaceUndo(project, batchId),
             detail => willWriteOf(detail, 'undo'),
 
@@ -683,6 +723,7 @@ export const useReplaceStore = defineStore('replace', () => {
     async function recover(batchId: string, action: RecoverActionDto): Promise<RecoverOutcomeDto | null> {
         return applyBatchOperation(
             batchId,
+            action,
             project => api.replaceRecover(project, batchId, action),
             detail => willWriteOf(detail, action),
 
@@ -692,6 +733,11 @@ export const useReplaceStore = defineStore('replace', () => {
                 ? outcome.batch.id
                 : outcome.status === 'conflict' ? batchId : null,
         )
+    }
+
+    /** 某批次某动作当前是否被草稿阻止（null = 未阻止） */
+    function batchBlockFor(batchId: string, kind: BatchOperationKind): BatchBlock | null {
+        return batchBlocks.get(`${batchId}:${kind}`) ?? null
     }
 
     return {
@@ -715,7 +761,8 @@ export const useReplaceStore = defineStore('replace', () => {
         executing,
         lastOutcome,
         busyBatchId,
-        batchBlock,
+        batchBlocks,
+        batchBlockFor,
         history,
         historyLoading,
         historyError,
@@ -741,6 +788,7 @@ export const useReplaceStore = defineStore('replace', () => {
         execute,
         loadHistory,
         loadBatchDetail,
+        prepareBatchOperations,
         undo,
         recover,
     }

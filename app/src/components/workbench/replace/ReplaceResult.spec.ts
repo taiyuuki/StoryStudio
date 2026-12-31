@@ -8,11 +8,9 @@
 import { h } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
-vi.mock('@tauri-apps/api/core', () => ({
-    invoke: vi.fn(async(cmd: string) => {
-        throw new Error(`unexpected: ${cmd}`)
-    }),
-}))
+const bridge = vi.hoisted(() => ({ invoke: vi.fn() }))
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }))
 vi.mock('element-plus', () => ({
     ElMessage:    { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
     ElMessageBox: {},
@@ -30,14 +28,27 @@ vi.hoisted(() => {
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import ReplaceResult from './ReplaceResult.vue'
 import { REPLACE_BATCHES } from './replace.fixture'
-import { HostNode, descendants, handler, renderer, settle } from './host'
+import { HostNode, descendants, flushAsync, handler, renderer, settle } from './host'
 import { useReplaceStore } from '@/stores/replace'
+import { useWorkspaceStore } from '@/stores/workspace'
+
+/** 预核对用的批次详情（fr_1 会被撤销写回） */
+const UNDO_DETAIL = {
+    summary:   REPLACE_BATCHES[0]!,
+    fragments: [{ fragmentId: 'fr_1', sceneId: 'sc_1', chapterId: 'ch_1', chapterTitle: '雾起', matchCount: 1, status: 'written' as const }],
+}
 
 async function mountResult() {
     vi.stubGlobal('document', { documentElement: { classList: { remove: vi.fn(), add: vi.fn() } } })
+    bridge.invoke.mockReset()
+    bridge.invoke.mockImplementation(async(cmd: string) => {
+        throw new Error(`unexpected: ${cmd}`)
+    })
     const pinia = createPinia()
     setActivePinia(pinia)
     const replace = useReplaceStore()
+    const workspace = useWorkspaceStore()
+    workspace.root = '/book'
     replace.plan = null
 
     // 包一层宿主组件接住 viewBatch 上抛（直接挂组件时 emit 断言不到）
@@ -55,8 +66,14 @@ async function mountResult() {
     const result = () => descendants(root).find(n => n.props['data-area'] === 'result')!
     const byAction = (action: string) => descendants(root).find(n => n.props['data-action'] === action)
 
-    return { root, replace, result, byAction, onViewBatch }
+    return { replace, workspace, result, byAction, onViewBatch }
 }
+
+const appliedOutcome = () => ({
+    status:             'applied' as const,
+    batch:              REPLACE_BATCHES[0]!,
+    changedFragmentIds: [] as string[],
+})
 
 it('applied：批次统计 + 查看修改记录（上抛批次 ID）+ 撤销本次替换', async() => {
     const { replace, result, byAction, onViewBatch } = await mountResult()
@@ -200,69 +217,109 @@ it('failed + failedPartial →「部分片段已写入，需人工处理」+ 进
     expect(onViewBatch).toHaveBeenCalledWith('b_5')
 })
 
-it('撤销被未保存草稿阻止（batchBlock 命中本批次）：按钮禁用、显示原因、确认态复位', async() => {
-    const { replace, result, byAction } = await mountResult()
-    replace.lastOutcome = {
-        status:             'applied',
-        batch:              REPLACE_BATCHES[0]!,
-        changedFragmentIds: [],
-    }
-    await settle()
+it('回执落地就预核对草稿：撤销按钮一开始就禁用并显示原因，点击不进入确认态、不发撤销请求', async() => {
+    const { replace, workspace, result, byAction } = await mountResult()
 
-    // 先进入撤销确认态
-    handler(byAction('undo-result')!, 'onClick')()
-    await settle()
-    expect(descendants(result()).find(n => n.props['data-state'] === 'undo-confirming')).toBeDefined()
+    // 预核对链路：详情里 fr_1 会被撤销写回，而它有未保存草稿
+    vi.spyOn(workspace, 'draftStateOf').mockReturnValue('dirty')
+    bridge.invoke.mockImplementation(async(cmd: string) => {
+        if (cmd === 'replace_batch_detail') return UNDO_DETAIL
 
-    // store 侧草稿防线命中 b_1（撤销会把片段写回，草稿会被顶掉）
-    replace.batchBlock = {
-        batchId: 'b_1',
-        ids:     ['fr_1'],
-        states:  { fr_1: 'dirty' },
-        reason:  '有 1 个片段存在未保存的修改，请先保存或处理后再替换',
-    }
+        throw new Error(`unexpected: ${cmd}`)
+    })
+    const undo = vi.spyOn(replace, 'undo')
+    replace.lastOutcome = appliedOutcome()
     await settle()
+    await flushAsync() // 等 prepareBatchOperations 的详情链路落地
 
-    // 确认态复位；普通撤销按钮禁用 + 原因可见
-    expect(descendants(result()).some(n => n.props['data-state'] === 'undo-confirming')).toBe(false)
+    // 回执一落地撤销按钮就禁用并给出原因
     expect(byAction('undo-result')!.props.disabled).toBe(true)
     expect(descendants(result()).find(n => n.props['data-state'] === 'blocked')!.content)
         .toContain('未保存的修改')
 
-    // 草稿处理完（store 清空 batchBlock）→ 按钮恢复可用，原因退场
-    replace.batchBlock = null
+    // 点击不进入确认态、不发撤销请求
+    handler(byAction('undo-result')!, 'onClick')()
+    await settle()
+    expect(descendants(result()).some(n => n.props['data-state'] === 'undo-confirming')).toBe(false)
+    expect(undo).not.toHaveBeenCalled()
+    expect(bridge.invoke.mock.calls.some(c => c[0] === 'replace_undo')).toBe(false)
+
+    // 草稿处理完（store 解除记录；解除触发由 store 层用例覆盖）→ 按钮恢复可用
+    replace.batchBlocks.delete('b_1:undo')
     await settle()
     expect(byAction('undo-result')!.props.disabled).toBe(false)
     expect(descendants(result()).some(n => n.props['data-state'] === 'blocked')).toBe(false)
 })
 
-it('冲突草稿阻止给对应文案；阻止只命中对应批次', async() => {
+it('确认态中出现草稿（点击间隙）：第二次点击仍被拦，确认态复位、按钮转禁用', async() => {
+    const { replace, workspace, result, byAction } = await mountResult()
+    let draftState: 'dirty' | null = null
+    vi.spyOn(workspace, 'draftStateOf').mockImplementation(() => draftState)
+    bridge.invoke.mockImplementation(async(cmd: string) => {
+        if (cmd === 'replace_batch_detail') return UNDO_DETAIL
+
+        throw new Error(`unexpected: ${cmd}`)
+    })
+    const undo = vi.spyOn(replace, 'undo')
+    replace.lastOutcome = appliedOutcome()
+    await settle()
+    await flushAsync()
+
+    // 无草稿：预核对放行，第一次点击进入确认态
+    expect(byAction('undo-result')!.props.disabled).toBe(false)
+    handler(byAction('undo-result')!, 'onClick')()
+    await settle()
+    expect(descendants(result()).find(n => n.props['data-state'] === 'undo-confirming')).toBeDefined()
+
+    // 点击间隙用户又改了片段：store 兜底核对拦下第二次点击（撤销请求不发出）
+    draftState = 'dirty'
+    handler(byAction('undo-result-confirm')!, 'onClick')()
+    await flushAsync()
+    expect(undo).toHaveBeenCalledTimes(1) // 点击走到了 store（兜底闸门在 undo 内部核对）
+    expect(bridge.invoke.mock.calls.some(c => c[0] === 'replace_undo')).toBe(false)
+    expect(descendants(result()).some(n => n.props['data-state'] === 'undo-confirming')).toBe(false)
+    expect(byAction('undo-result')!.props.disabled).toBe(true)
+    expect(descendants(result()).find(n => n.props['data-state'] === 'blocked')!.content)
+        .toContain('未保存的修改')
+})
+
+it('阻止按批次 + 动作记：别的批次或别的动作不拦本回执的撤销；冲突给对应文案', async() => {
     const { replace, result, byAction } = await mountResult()
-    replace.lastOutcome = {
-        status:             'applied',
-        batch:              REPLACE_BATCHES[0]!,
-        changedFragmentIds: [],
-    }
+    const undo = vi.spyOn(replace, 'undo')
+    replace.lastOutcome = appliedOutcome()
     await settle()
 
-    replace.batchBlock = {
+    replace.batchBlocks.set('b_1:undo', {
         batchId: 'b_1',
+        kind:    'undo',
         ids:     ['fr_1'],
         states:  { fr_1: 'conflict' },
         reason:  '有 1 个片段存在未解决的修改冲突，请先处理',
-    }
+    })
     await settle()
     expect(byAction('undo-result')!.props.disabled).toBe(true)
     expect(descendants(result()).find(n => n.props['data-state'] === 'blocked')!.content)
         .toContain('冲突')
+    handler(byAction('undo-result')!, 'onClick')()
+    expect(undo).not.toHaveBeenCalled() // 被拦时不进入确认态
+    expect(descendants(result()).some(n => n.props['data-state'] === 'undo-confirming')).toBe(false)
 
-    // batchBlock 指向别的批次：本回执的撤销不受影响
-    replace.batchBlock = {
+    // 清掉本回执的阻止后，同批次不同动作、别的批次的记录都不拦本回执的撤销
+    replace.batchBlocks.delete('b_1:undo')
+    replace.batchBlocks.set('b_1:complete', {
+        batchId: 'b_1',
+        kind:    'complete',
+        ids:     ['fr_1'],
+        states:  { fr_1: 'conflict' },
+        reason:  '有 1 个片段存在未解决的修改冲突，请先处理',
+    })
+    replace.batchBlocks.set('b_9:undo', {
         batchId: 'b_9',
+        kind:    'undo',
         ids:     ['fr_9'],
         states:  { fr_9: 'conflict' },
         reason:  '有 1 个片段存在未解决的修改冲突，请先处理',
-    }
+    })
     await settle()
     expect(byAction('undo-result')!.props.disabled).toBe(false)
     expect(descendants(result()).some(n => n.props['data-state'] === 'blocked')).toBe(false)

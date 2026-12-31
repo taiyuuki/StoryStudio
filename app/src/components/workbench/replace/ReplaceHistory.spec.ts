@@ -46,13 +46,17 @@ function defaultInvoke(cmd: string, args: { batchId?: string } = {}): Promise<un
     return Promise.reject(new Error(`unexpected: ${cmd}`))
 }
 
-async function mountHistory(opts: { expandId?: string | null } = {}) {
+async function mountHistory(opts: {
+    expandId?: string | null
+    setup?:    (replace: ReturnType<typeof useReplaceStore>, workspace: ReturnType<typeof useWorkspaceStore>) => void
+} = {}) {
     vi.stubGlobal('document', { documentElement: { classList: { remove: vi.fn(), add: vi.fn() } } })
     const pinia = createPinia()
     setActivePinia(pinia)
     const replace = useReplaceStore()
     const workspace = useWorkspaceStore()
     workspace.root = '/book'
+    opts.setup?.(replace, workspace)
 
     const root = new HostNode('root')
     const app = renderer.createApp({ render: () => h(ReplaceHistory, { expandId: opts.expandId ?? null }) })
@@ -68,7 +72,7 @@ async function mountHistory(opts: { expandId?: string | null } = {}) {
     const area = descendants(root).find(n => n.props['data-area'] === 'history')!
     const row = (batchId: string) => descendants(area).find(n => n.props['data-batch'] === batchId)
 
-    return { root, area, replace, row }
+    return { area, replace, workspace, row }
 }
 
 function batchIdFromArgs(args: unknown): string {
@@ -304,54 +308,121 @@ it('expandId：进入历史即展开对应批次并拉明细，不自动进入�
     expect(descendants(area).find(n => n.props['data-action'] === 'undo-confirm:b_1')).toBeUndefined()
 })
 
-it('撤销被未保存草稿阻止（batchBlock 命中）：按钮禁用并显示原因，确认态复位', async() => {
+it('列表落地即预核对草稿：撤销按钮一开始就禁用并显示原因，点击不进入确认态、不发撤销请求', async() => {
     bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
-    const { area, replace, row } = await mountHistory()
+    const { area, replace, row } = await mountHistory({
 
-    // 先进入撤销确认态
-    handler(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!, 'onClick')()
+        // b_1 的详情里三个片段都会被撤销写回，全部视为有未保存草稿
+        setup: (_r, ws) => { vi.spyOn(ws, 'draftStateOf').mockReturnValue('dirty') },
+    })
+    await flushAsync() // 等列表落地后的 prepareRow → prepareBatchOperations 链路
+
+    expect(replace.batchBlockFor('b_1', 'undo')).not.toBeNull()
+    const undoBtn = () => descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!
+    expect(undoBtn().props.disabled).toBe(true)
+    expect(descendants(area).find(n => n.props['data-state'] === 'blocked')!.content)
+        .toContain('未保存的修改')
+
+    // 点击不进入确认态、不发撤销请求
+    handler(undoBtn(), 'onClick')()
     await settle()
-    expect(row('b_1')!.content).toContain('确认撤销？')
+    expect(row('b_1')!.content).not.toContain('确认撤销？')
+    expect(bridge.invoke.mock.calls.some(c => c[0] === 'replace_undo')).toBe(false)
+})
 
-    // store 侧草稿防线命中 b_1
-    replace.batchBlock = {
-        batchId: 'b_1',
+it('列表落地后对各行的可用动作预核对，同批次多动作只拉一次详情', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { replace } = await mountHistory({ setup: r => { vi.spyOn(r, 'prepareBatchOperations') } })
+    await flushAsync()
+
+    const prep = vi.mocked(replace.prepareBatchOperations)
+    expect(prep).toHaveBeenCalledWith('b_1', ['undo'])
+    expect(prep).toHaveBeenCalledWith('b_4', ['complete', 'rollback'])
+    expect(prep).toHaveBeenCalledWith('b_5', ['complete', 'rollback'])
+
+    // 无动作入口的批次不核对
+    expect(prep).not.toHaveBeenCalledWith('b_2', expect.anything())
+    expect(prep).not.toHaveBeenCalledWith('b_3', expect.anything())
+    expect(prep).not.toHaveBeenCalledWith('b_6', expect.anything())
+
+    // 每个批次只拉一次详情（b_4 的两个动作共用一次）
+    const detailCalls = bridge.invoke.mock.calls.filter(c => c[0] === 'replace_batch_detail')
+    expect(detailCalls.length).toBe(3)
+})
+
+it('同一批次回退被拦后续做仍可点并发出 recover(complete)：恢复动作互不影响', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { replace, row } = await mountHistory()
+
+    // 未完成批次 b_4：已写入片段（回退会碰）有草稿 → 回退被拦
+    replace.batchBlocks.set('b_4:rollback', {
+        batchId: 'b_4',
+        kind:    'rollback',
         ids:     ['fr_1'],
         states:  { fr_1: 'dirty' },
         reason:  '有 1 个片段存在未保存的修改，请先保存或处理后再替换',
-    }
+    })
     await settle()
 
-    // 确认态复位回普通按钮；按钮禁用 + 原因可见
-    expect(row('b_1')!.content).not.toContain('确认撤销？')
-    const blocked = descendants(area).find(n => n.props['data-state'] === 'blocked')!
-    expect(blocked.content).toContain('未保存的修改')
-    expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!.props.disabled).toBe(true)
+    expect(row('b_4')!.querySelector('[data-action="recover-ask:b_4:rollback"]')!.props.disabled).toBe(true)
+    const completeAsk = row('b_4')!.querySelector('[data-action="recover-ask:b_4:complete"]')!
+    expect(completeAsk.props.disabled).toBe(false) // 续做只写待写片段：不受回退的阻止影响
+    expect(descendants(row('b_4')!).find(n => n.props['data-state'] === 'blocked')!.content)
+        .toContain('未保存的修改')
 
-    // 其他批次（b_4 的恢复入口）不受影响
-    expect(row('b_4')!.querySelector('[data-action="recover-ask:b_4:complete"]')!.props.disabled).toBe(false)
-
-    // 草稿处理完（store 清空）→ 按钮恢复可用
-    replace.batchBlock = null
+    // 续做照常两次点击发出 recover(complete)
+    handler(completeAsk, 'onClick')()
     await settle()
-    expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!.props.disabled).toBe(false)
-    expect(descendants(area).some(n => n.props['data-state'] === 'blocked')).toBe(false)
+    handler(row('b_4')!.querySelector('[data-action="recover:b_4:complete"]')!, 'onClick')()
+    await flushAsync()
+    const call = bridge.invoke.mock.calls.find(c => c[0] === 'replace_recover')
+    expect(call, '回退被拦时续做照常发出').toBeDefined()
+    expect((call![1] as { batchId: string }).batchId).toBe('b_4')
+    expect((call![1] as { action: string }).action).toBe('complete')
 })
 
-it('冲突草稿阻止恢复入口：继续写入 / 回退按钮禁用并显示原因；别的批次照常', async() => {
+it('同一批次续做被拦后回退仍可点并发出 recover(rollback)：互不影响（反向）', async() => {
     bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
-    const { area, replace, row } = await mountHistory()
+    const { replace, row } = await mountHistory()
 
-    replace.batchBlock = {
+    // 待写入片段（续做会碰）有草稿 → 续做被拦
+    replace.batchBlocks.set('b_4:complete', {
         batchId: 'b_4',
-        ids:     ['fr_1'],
-        states:  { fr_1: 'conflict' },
-        reason:  '有 1 个片段存在未解决的修改冲突，请先处理',
-    }
+        kind:    'complete',
+        ids:     ['fr_2'],
+        states:  { fr_2: 'dirty' },
+        reason:  '有 1 个片段存在未保存的修改，请先保存或处理后再替换',
+    })
     await settle()
 
     expect(row('b_4')!.querySelector('[data-action="recover-ask:b_4:complete"]')!.props.disabled).toBe(true)
-    expect(row('b_4')!.querySelector('[data-action="recover-ask:b_4:rollback"]')!.props.disabled).toBe(true)
+    const rollbackAsk = row('b_4')!.querySelector('[data-action="recover-ask:b_4:rollback"]')!
+    expect(rollbackAsk.props.disabled).toBe(false)
+
+    handler(rollbackAsk, 'onClick')()
+    await settle()
+    handler(row('b_4')!.querySelector('[data-action="recover:b_4:rollback"]')!, 'onClick')()
+    await flushAsync()
+    const call = bridge.invoke.mock.calls.find(c => c[0] === 'replace_recover')
+    expect(call, '续做被拦时回退照常发出').toBeDefined()
+    expect((call![1] as { batchId: string }).batchId).toBe('b_4')
+    expect((call![1] as { action: string }).action).toBe('rollback')
+})
+
+it('冲突草稿阻止恢复入口：按钮一开始就禁用并显示原因；别的批次照常', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { area, replace, row } = await mountHistory()
+
+    replace.batchBlocks.set('b_4:complete', {
+        batchId: 'b_4',
+        kind:    'complete',
+        ids:     ['fr_1'],
+        states:  { fr_1: 'conflict' },
+        reason:  '有 1 个片段存在未解决的修改冲突，请先处理',
+    })
+    await settle()
+
+    expect(row('b_4')!.querySelector('[data-action="recover-ask:b_4:complete"]')!.props.disabled).toBe(true)
     const blocked = descendants(row('b_4')!).find(n => n.props['data-state'] === 'blocked')!
     expect(blocked.content).toContain('冲突')
 

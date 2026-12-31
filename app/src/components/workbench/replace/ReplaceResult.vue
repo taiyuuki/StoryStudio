@@ -7,8 +7,10 @@ import { useReplaceStore } from '@/stores/replace'
 // 上抛给根视图切历史并展开该批次；撤销走 store.undo，冲突（片段在撤销前被改动）
 // 时盘面未动，就地展开冲突列表说明。撤销是紧挨着「查看修改记录」的一笔批量写入
 // 且不可再撤销：与历史恢复同款内联二次确认，第一次点击只进入确认态。失败文案按
-// 批次状态分三种：全部回滚 / 部分写入需人工处理 / 未写入任何内容。store.batchBlock
-// 命中本批次（撤销前有未保存草稿）时撤销按钮禁用并显示原因，确认态复位。
+// 批次状态分三种：全部回滚 / 部分写入需人工处理 / 未写入任何内容。回执落地时就
+// 预先核对撤销的草稿（store.prepareBatchOperations 只查不发）：store.batchBlocks
+// 命中本批次的撤销（撤销前有未保存草稿）时按钮从一开始就禁用并显示原因，确认态
+// 复位；点击间隙才出现的草稿由 store 在第二次点击时兜底拦下。
 const emit = defineEmits<{ viewBatch: [batchId: string] }>()
 
 const replace = useReplaceStore()
@@ -31,18 +33,20 @@ const undoMessage = ref('')
 /** 撤销的内联二次确认态（只针对当前回执这一笔） */
 const undoConfirming = ref(false)
 
-// 草稿防线：撤销前有未保存草稿的片段（store.batchBlock 命中本批次）→ 按钮禁用
-// 并给出原因；确认态一并复位
+// 草稿防线：撤销前有未保存草稿的片段（store.batchBlocks 命中本批次的撤销）→
+// 按钮禁用并给出原因；确认态一并复位
 const undoBlocked = computed(() => {
-    const b = replace.batchBlock
-    if (b === null || outcome.value?.status !== 'applied' || b.batchId !== outcome.value.batch.id) return null
+    const o = outcome.value
+    if (o?.status !== 'applied') return null
 
-    return b
+    return replace.batchBlockFor(o.batch.id, 'undo')
 })
 
-// 回执一换（重新执行 / 撤销落地后的新回执），旧的确认态作废
-watch(outcome, () => {
+// 回执一换（重新执行 / 撤销落地后的新回执），旧的确认态作废；applied 回执落地
+// 就预先核对撤销的草稿，命中让撤销按钮一开始就禁用
+watch(outcome, o => {
     undoConfirming.value = false
+    if (o?.status === 'applied') void replace.prepareBatchOperations(o.batch.id, ['undo'])
 })
 
 // 被草稿阻止时确认态退场，不留「确认撤销？」
