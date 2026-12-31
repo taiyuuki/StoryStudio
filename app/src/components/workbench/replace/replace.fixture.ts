@@ -1,7 +1,8 @@
 // 查找替换工作台组件测试夹具 — 一份稳定的 ReplacePlanDto（2 卷 / 3 章 / 3 片段 /
 // 5 处命中 + 1 个无法处理片段）、按需造长清单的构造器与一批不同状态的批次摘要 /
-// 详情。字段完整对齐 backend.ts 的 DTO：组件与 spec 都从这里取数据，避免每份测试
-// 各写一份漂移的计划。match 的 id 是 `<fragmentId>#<ordinal>`（ordinal 0 起）。
+// 详情（含保全了外部稿件副本的批次）。字段完整对齐 backend.ts 的 DTO：组件与
+// spec 都从这里取数据，避免每份测试各写一份漂移的计划。match 的 id 是
+// `<fragmentId>#<ordinal>`（ordinal 0 起）。
 import type {
     BatchDetailDto,
     BatchSummaryDto,
@@ -96,7 +97,9 @@ export const BATCH_MS = 1_760_000_012_345
 
 const batchOptions = { query: '旧城', replacement: '新城', caseSensitive: false, regex: false }
 
-/** 六种状态的批次：applied / undone / 撤销批次 / applying / failedPartial / rolledBack */
+/** 七种形态的批次：applied / undone / 撤销批次 / applying / failedPartial /
+ *  rolledBack / 保全了外部稿件副本的 rolledBack（其余各行缺省 preservedCopies，
+ *  代表旧批次记录的形态） */
 export const REPLACE_BATCHES: BatchSummaryDto[] = [
     {
         id:               'b_1',
@@ -194,7 +197,41 @@ export const REPLACE_BATCHES: BatchSummaryDto[] = [
         undoneBy:         null,
         undoes:           null,
     },
+
+    // 提交窗口被外部保存换稿（竞态）：全部回滚，保全 2 份外部稿件副本。行数据
+    // （replaceBatches）不带 absolutePath——更早的记录形态；详情里才带（见下）
+    {
+        id:               'b_8',
+        kind:             'replace',
+        createdMs:        BATCH_MS + 7000,
+        finishedMs:       BATCH_MS + 7100,
+        state:            'rolledBack',
+        options:          batchOptions,
+        scope:            { kind: 'all' },
+        totalMatches:     3,
+        totalFragments:   2,
+        writtenFragments: 0,
+        chapters:         2,
+        message:          '2 个片段在提交前被外部修改，已全部回滚；外部稿件已保全',
+        undoneBy:         null,
+        undoes:           null,
+        preservedCopies:  [
+            {
+                fragmentId: 'f_2001',
+                path:       '.novelstudio/replace/raced/f_2001.1.md',
+                note:       '提交窗口内被外部保存覆盖，外部稿件保全到这里；请核对后自行合并',
+            },
+            {
+                fragmentId: 'f_2002',
+                path:       '/tmp/storystudio-raced/f_2002.1.md',
+                note:       '保全目录不可用，副本落在项目外的临时目录；请尽快取回核对',
+            },
+        ],
+    },
 ]
+
+/** 保全了外部稿件副本的批次（REPLACE_BATCHES 最后一行），副本详情见 RACED_SAVE_DETAIL */
+export const RACED_SAVE_BATCH: BatchSummaryDto = REPLACE_BATCHES[6]!
 
 /** b_1 的批次详情：3 个片段，逐片段状态（冲突 / 已写入 / 已回滚）。已完成批次
  *  的操作目标只有撤销（全部写回 before） */
@@ -236,4 +273,32 @@ export const PARTIAL_ROLLBACK_DETAIL: BatchDetailDto = {
         { fragmentId: 'f_0003', sceneId: 'sc_3_1', chapterId: 'ch_3', chapterTitle: '灯下旧约', matchCount: 2, status: 'pending' },
     ],
     actionTargets: { undo: [], complete: ['f_0001', 'f_0003'], rollback: ['f_0002'] },
+}
+
+/** 保全副本批次（b_8）的详情：summary.preservedCopies 里 f_2001 带保全时的
+ *  绝对路径 absolutePath（展示路径优先取详情；行数据没有它，只能拼工作区根），
+ *  f_2002 在项目外，path 本身就是绝对路径 */
+export const RACED_SAVE_DETAIL: BatchDetailDto = {
+    summary:   {
+        ...RACED_SAVE_BATCH,
+        preservedCopies: [
+            {
+                fragmentId:   'f_2001',
+                path:         '.novelstudio/replace/raced/f_2001.1.md',
+                absolutePath: '/vault/book-2024/.novelstudio/replace/raced/f_2001.1.md',
+                note:         '提交窗口内被外部保存覆盖，外部稿件保全到这里；请核对后自行合并',
+            },
+            {
+                fragmentId:   'f_2002',
+                path:         '/tmp/storystudio-raced/f_2002.1.md',
+                absolutePath: '/tmp/storystudio-raced/f_2002.1.md',
+                note:         '保全目录不可用，副本落在项目外的临时目录；请尽快取回核对',
+            },
+        ],
+    },
+    fragments: [
+        { fragmentId: 'f_2001', sceneId: 'sc_1_1', chapterId: 'ch_1', chapterTitle: '雾起', matchCount: 2, status: 'rolledBack' },
+        { fragmentId: 'f_2002', sceneId: 'sc_2_1', chapterId: 'ch_2', chapterTitle: '渡口', matchCount: 1, status: 'rolledBack' },
+    ],
+    actionTargets: { undo: [], complete: [], rollback: [] },
 }

@@ -8,7 +8,9 @@ import { useReplaceStore } from '@/stores/replace'
 // 时盘面未动，就地展开冲突列表说明。撤销是紧挨着「查看修改记录」的一笔批量写入
 // 且不可再撤销：与历史恢复同款内联二次确认，第一次点击只进入确认态。失败回执的
 // message（含保全路径与「需人工处理」）全文显示，不截断；固定说明只描述批次本身，
-// 不替盘面下「正文未改动」的安全承诺——外部稿件的下落以后端说明为准。回执落地时
+// 不替盘面下「正文未改动」的安全承诺——外部稿件的下落以后端说明为准。回执的批次
+// 保全了外部稿件副本（preservedCopies）时再给一句「副本位置见修改记录」的指引
+// （副本明细持久在历史里）。回执落地时
 // 就预先核对撤销的草稿（store.prepareBatchOperations 只查不发）：store.batchBlocks
 // 命中本批次的撤销（撤销前有未保存草稿）时按钮从一开始就禁用并显示原因，确认态
 // 复位；点击间隙才出现的草稿由 store 在第二次点击时兜底拦下。
@@ -31,6 +33,11 @@ const failedNote = computed(() => {
 /** 后端说明里点了「需人工处理」→ 说明行换醒目样式（与草稿阻止同款警示色）。
  *  说明行的 data-state 固定是 failed-note（验收脚本按它定位），醒目与否另记 data-manual */
 const needsManual = computed(() => outcome.value?.status === 'failed' && outcome.value.message.includes('需人工处理'))
+
+// failed 回执的批次保全了外部稿件副本 → 指引去修改记录看每份副本的位置与
+// 处理提示（副本明细在历史里，离开结果页也在）
+const preservedCount = computed(() =>
+    outcome.value?.status === 'failed' ? outcome.value.batch?.preservedCopies?.length ?? 0 : 0)
 
 // ── 撤销回执：冲突片段就地展开（成功与普通失败由 store 走历史刷新与全局提示） ──
 const undoConflicts = ref<FragmentConflictDto[] | null>(null)
@@ -174,6 +181,14 @@ async function undoThisBatch(): Promise<void> {
         :data-manual="needsManual ? 'true' : undefined"
       >
         {{ failedNote }}
+      </p>
+      <!-- 批次保全了外部稿件副本：副本明细持久在修改记录里，这里只给指引 -->
+      <p
+        v-if="preservedCount > 0"
+        class="rp-result-note"
+        data-state="preserved-note"
+      >
+        有 {{ preservedCount }} 份外部稿件副本已保全，副本位置见修改记录：展开对应批次可查看完整路径与人工核对提示
       </p>
       <div class="rp-result-actions">
         <button
