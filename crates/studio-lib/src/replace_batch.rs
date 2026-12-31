@@ -148,11 +148,25 @@ pub struct BatchSummary {
     pub undoes: Option<String>,
 }
 
+/// 权威操作目标：按当前盘面算出的「这次动作会改写的片段 ID」
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionTargets {
+    /// 撤销：只对 Applied 的替换批次非空（= 全部片段）
+    pub undo: Vec<String>,
+    /// 续做：当前仍等于替换前内容、会被写成替换后内容的片段
+    pub complete: Vec<String>,
+    /// 回退：当前等于替换后内容、会被写回替换前内容的片段
+    pub rollback: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchDetail {
     pub summary: BatchSummary,
     pub fragments: Vec<BatchFragment>,
+    /// 权威操作目标：按当前盘面算出的「这次动作会改写的片段 ID」
+    pub action_targets: ActionTargets,
 }
 
 /// 执行时的选择：全部匹配项，或明确的匹配项 ID 列表（必须是计划里的 ID）
@@ -197,6 +211,8 @@ pub enum ExecuteOutcome {
     Failed {
         batch: Option<BatchSummary>,
         message: String,
+        /// 本次调用实际造成的净改动：盘面内容与调用前不同的片段
+        changed_fragment_ids: Vec<String>,
     },
 }
 
@@ -216,10 +232,14 @@ pub enum UndoOutcome {
     Conflict {
         conflicts: Vec<FragmentConflict>,
         message: String,
+        /// 本次调用实际造成的净改动：盘面内容与调用前不同的片段
+        changed_fragment_ids: Vec<String>,
     },
     Failed {
         batch: Option<BatchSummary>,
         message: String,
+        /// 本次调用实际造成的净改动：盘面内容与调用前不同的片段
+        changed_fragment_ids: Vec<String>,
     },
 }
 
@@ -246,10 +266,14 @@ pub enum RecoverOutcome {
     Conflict {
         conflicts: Vec<FragmentConflict>,
         message: String,
+        /// 本次调用实际造成的净改动：盘面内容与调用前不同的片段
+        changed_fragment_ids: Vec<String>,
     },
     Failed {
         batch: Option<BatchSummary>,
         message: String,
+        /// 本次调用实际造成的净改动：盘面内容与调用前不同的片段
+        changed_fragment_ids: Vec<String>,
     },
 }
 
@@ -763,6 +787,26 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
 // API
 // ============================================================================
 
+/// 事务失败回执的净改动：当前盘面仍是本事务写入目标（== `pending.after`）的
+/// 片段。替换事务的目标是替换后内容（全部回滚成功 → 盘面 == before → 空；
+/// `FailedPartial` → 已写且未回滚的那些留在目标状态）；撤销事务的目标是原
+/// 批次的替换前内容（undo pendings 的 after 即它）。提交窗口 / 回滚提交前被
+/// 外部换稿的片段盘面既不是 before 也不是 after，不算净改动；读不到的片段
+/// 同样不算（无法确认在目标状态）
+fn targets_still_on_disk(root: &Path, pendings: &[PendingWrite]) -> Vec<String> {
+    let paths = ProjectPaths::new(root);
+    pendings
+        .iter()
+        .filter(|p| {
+            paths
+                .file_for_id(&p.fragment_id)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .is_some_and(|current| current == p.after)
+        })
+        .map(|p| p.fragment_id.clone())
+        .collect()
+}
+
 /// 按计划执行批量替换（调用方持写闸，且已按指纹核对过计划）。
 ///
 /// 只写 `selection` 选中的命中所在的片段；每个片段只应用它被选中的命中，
@@ -912,15 +956,18 @@ pub fn execute(
                 message: format!(
                     "写入在第 {nth} 个片段后中断：已写入 {written} / {total} 个片段，未自动回滚；可用「恢复」续做或回退"
                 ),
+                changed_fragment_ids: targets_still_on_disk(root, &pendings),
             }
         }
         TxEnd::BackupFailed { message } => ExecuteOutcome::Failed {
             batch: None,
             message,
+            changed_fragment_ids: targets_still_on_disk(root, &pendings),
         },
         TxEnd::Aborted { summary, message } => ExecuteOutcome::Failed {
             batch: Some(summary),
             message,
+            changed_fragment_ids: targets_still_on_disk(root, &pendings),
         },
     })
 }
@@ -974,6 +1021,9 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
     // 全有或全无：先核对全部片段当前磁盘 == after，任一不符即一处不动
     let mut currents: Vec<String> = Vec::with_capacity(manifest.fragments.len());
     let mut conflicts = Vec::new();
+    // 冲突回执的净改动：冲突片段里当前已处于替换前状态的（外部已把它退回
+    // 原文）——本次调用一处未写，但前端需要按盘面刷新这些片段
+    let mut reverted = Vec::new();
     for f in &manifest.fragments {
         let Some(snap) = snapshots.get(&f.fragment_id) else {
             return Err(StudioError::Config(format!(
@@ -989,12 +1039,17 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
         };
         match std::fs::read_to_string(&frag_path) {
             Ok(c) if c == snap.after => currents.push(c),
-            Ok(_) => conflicts.push(FragmentConflict {
-                fragment_id: f.fragment_id.clone(),
-                scene_id: f.scene_id.clone(),
-                chapter_title: f.chapter_title.clone(),
-                reason: "已继续编辑，与替换结果不一致".into(),
-            }),
+            Ok(c) => {
+                if c == snap.before {
+                    reverted.push(f.fragment_id.clone());
+                }
+                conflicts.push(FragmentConflict {
+                    fragment_id: f.fragment_id.clone(),
+                    scene_id: f.scene_id.clone(),
+                    chapter_title: f.chapter_title.clone(),
+                    reason: "已继续编辑，与替换结果不一致".into(),
+                });
+            }
             Err(e) => conflicts.push(FragmentConflict {
                 fragment_id: f.fragment_id.clone(),
                 scene_id: f.scene_id.clone(),
@@ -1010,6 +1065,7 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
             message: format!(
                 "{count} 个片段的当前内容与该批次替换结果不一致，未做任何改动；若不一致源于更晚的批次，请先撤销更晚的批次"
             ),
+            changed_fragment_ids: reverted,
         });
     }
 
@@ -1052,6 +1108,8 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
                     message: format!(
                         "撤销写入已完成，但原批次记录更新失败（{e}）；请勿重复撤销，可检查 .novelstudio/replace/batches 中的记录"
                     ),
+                    // 撤销写入已全部落盘：盘面 == 原批次 before，恰是净改动全集
+                    changed_fragment_ids,
                 });
             }
             Ok(UndoOutcome::Undone {
@@ -1065,14 +1123,18 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
             message: format!(
                 "撤销写入在第 {nth} 个片段后中断：未自动回滚；撤销批次处于未完成状态，可用「恢复」续做或回退"
             ),
+            // 已写片段的盘面 == 撤销目标（原批次 before），即本次的净改动
+            changed_fragment_ids: targets_still_on_disk(root, &pendings),
         }),
         TxEnd::BackupFailed { message } => Ok(UndoOutcome::Failed {
             batch: None,
             message,
+            changed_fragment_ids: targets_still_on_disk(root, &pendings),
         }),
         TxEnd::Aborted { summary, message } => Ok(UndoOutcome::Failed {
             batch: Some(summary),
             message,
+            changed_fragment_ids: targets_still_on_disk(root, &pendings),
         }),
     }
 }
@@ -1125,7 +1187,8 @@ pub fn list_batches(root: &Path) -> Result<Vec<BatchSummary>, StudioError> {
     Ok(summaries)
 }
 
-/// 单笔批次详情（逐片段状态按盘面现状给出，撤销闭环按撤销关系推导）
+/// 单笔批次详情（逐片段状态按盘面现状给出，撤销闭环按撤销关系推导；
+/// `action_targets` 由重算后的逐片段状态推出，不再读盘）
 pub fn batch_detail(root: &Path, batch_id: &str) -> Result<BatchDetail, StudioError> {
     if !valid_batch_id(batch_id) {
         return Err(StudioError::Config(format!("无效的批次 ID: {batch_id}")));
@@ -1137,10 +1200,54 @@ pub fn batch_detail(root: &Path, batch_id: &str) -> Result<BatchDetail, StudioEr
     if let Some(undo_ref) = find_undo_of(root, batch_id) {
         apply_undo_derivation(&mut manifest.summary, &undo_ref);
     }
+    let action_targets = action_targets_of(&manifest.summary, &manifest.fragments);
     Ok(BatchDetail {
         summary: manifest.summary,
         fragments: manifest.fragments,
+        action_targets,
     })
+}
+
+/// 由 [`recompute_unfinished`] 重算后的逐片段状态推权威操作目标（复用它的
+/// 盘面核对结果，不再读盘）：
+/// - undo：Applied 的替换批次 = 全部片段，其余为空
+/// - 未完成批次（Applying / FailedPartial）：complete = 盘面仍是替换前内容
+///   的片段（Pending / RolledBack 状态），rollback = 盘面已是替换后内容的
+///   片段（Written 状态）；Conflict 片段不在任何目标里
+/// - 终态批次（Applied / RolledBack / Undone）：complete 与 rollback 为空
+fn action_targets_of(summary: &BatchSummary, fragments: &[BatchFragment]) -> ActionTargets {
+    let undo = match (summary.kind, summary.state) {
+        (BatchKind::Replace, BatchState::Applied) => {
+            fragments.iter().map(|f| f.fragment_id.clone()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let (complete, rollback) = match summary.state {
+        BatchState::Applying | BatchState::FailedPartial => {
+            let complete = fragments
+                .iter()
+                .filter(|f| {
+                    matches!(
+                        f.status,
+                        FragmentBatchStatus::Pending | FragmentBatchStatus::RolledBack
+                    )
+                })
+                .map(|f| f.fragment_id.clone())
+                .collect();
+            let rollback = fragments
+                .iter()
+                .filter(|f| f.status == FragmentBatchStatus::Written)
+                .map(|f| f.fragment_id.clone())
+                .collect();
+            (complete, rollback)
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    ActionTargets {
+        undo,
+        complete,
+        rollback,
+    }
 }
 
 /// 恢复未完成的批次（Applying / FailedPartial）：续做或回退（调用方持写闸）。
@@ -1231,6 +1338,8 @@ pub fn recover(
         return Ok(RecoverOutcome::Conflict {
             conflicts,
             message: format!("{count} 个片段当前内容无法确认，未做任何改动；请先核对内容"),
+            // 分类阶段就停：一处未写，净改动为空
+            changed_fragment_ids: Vec::new(),
         });
     }
 
@@ -1364,6 +1473,9 @@ pub fn recover(
                 "已{action_word} {} 个片段后停止，批次仍未完成，可在历史里再次恢复",
                 changed.len()
             ),
+            // 净改动以分类时记下的盘面为基准：本调用已写成的片段（被外部
+            // 换稿拦下的片段不是我们改的，不算）
+            changed_fragment_ids: changed,
         });
     }
     if fail_message.is_none() {
@@ -1396,6 +1508,8 @@ pub fn recover(
         return Ok(RecoverOutcome::Failed {
             batch: Some(manifest.summary),
             message,
+            // 净改动以分类时记下的盘面为基准：本调用已写成的片段
+            changed_fragment_ids: changed,
         });
     }
     prune_batches(root);

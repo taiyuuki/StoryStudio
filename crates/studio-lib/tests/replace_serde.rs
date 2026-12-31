@@ -4,8 +4,8 @@
 //! `changedFragmentIds` 得到 undefined（集成验收时真实命令回传抓到过）。
 
 use story_studio_lib::replace_batch::{
-    BatchFragment, BatchKind, BatchState, ExecuteOutcome, FragmentBatchStatus, FragmentConflict,
-    RecoverAction, RecoverOutcome, Selection, UndoOutcome,
+    ActionTargets, BatchDetail, BatchFragment, BatchKind, BatchState, ExecuteOutcome,
+    FragmentBatchStatus, FragmentConflict, RecoverAction, RecoverOutcome, Selection, UndoOutcome,
 };
 use story_studio_lib::replace_engine::{
     MatchOptions, ReplacePlan, ReplaceScope, UnreadableFragment, CONTEXT_CHARS,
@@ -75,18 +75,37 @@ fn execute_outcome_json_shape() {
     let failed = serde_json::to_value(ExecuteOutcome::Failed {
         batch: Some(summary(BatchState::RolledBack)),
         message: "写入失败，已自动回滚".into(),
+        changed_fragment_ids: vec![],
     })
     .unwrap();
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["message"], "写入失败，已自动回滚");
     assert_eq!(failed["batch"]["state"], "rolledBack");
+    assert_eq!(
+        keys(&failed),
+        ["batch", "changedFragmentIds", "message", "status"]
+    );
+    assert_eq!(failed["changedFragmentIds"], serde_json::json!([]));
+
+    let failed_partial = serde_json::to_value(ExecuteOutcome::Failed {
+        batch: Some(summary(BatchState::FailedPartial)),
+        message: "需人工恢复".into(),
+        changed_fragment_ids: vec!["f_0001".into(), "f_0002".into()],
+    })
+    .unwrap();
+    assert_eq!(
+        failed_partial["changedFragmentIds"],
+        serde_json::json!(["f_0001", "f_0002"])
+    );
 
     let failed_none = serde_json::to_value(ExecuteOutcome::Failed {
         batch: None,
         message: "未改动任何片段".into(),
+        changed_fragment_ids: vec![],
     })
     .unwrap();
     assert!(failed_none["batch"].is_null());
+    assert_eq!(failed_none["changedFragmentIds"], serde_json::json!([]));
 }
 
 /// 撤销 / 恢复结果的 JSON 形状（含冲突片段的键）
@@ -105,16 +124,62 @@ fn undo_and_recover_outcome_json_shape() {
         ["batch", "changedFragmentIds", "status", "undoBatchId"]
     );
 
-    let conflict = serde_json::to_value(UndoOutcome::Conflict {
+    let undo_conflict = serde_json::to_value(UndoOutcome::Conflict {
         conflicts: vec![conflict()],
         message: "1 个片段的当前内容与该批次替换结果不一致".into(),
+        changed_fragment_ids: vec!["f_0002".into()],
     })
     .unwrap();
-    assert_eq!(conflict["status"], "conflict");
+    assert_eq!(undo_conflict["status"], "conflict");
     assert_eq!(
-        keys(&conflict["conflicts"][0]),
+        keys(&undo_conflict),
+        ["changedFragmentIds", "conflicts", "message", "status"]
+    );
+    assert_eq!(
+        undo_conflict["changedFragmentIds"],
+        serde_json::json!(["f_0002"])
+    );
+    assert_eq!(
+        keys(&undo_conflict["conflicts"][0]),
         ["chapterTitle", "fragmentId", "reason", "sceneId"]
     );
+
+    // 失败 / 冲突回执一律带 changedFragmentIds（本次调用实际造成的净改动）
+    let undo_failed = serde_json::to_value(UndoOutcome::Failed {
+        batch: Some(summary(BatchState::Applying)),
+        message: "撤销写入中断".into(),
+        changed_fragment_ids: vec!["f_0003".into()],
+    })
+    .unwrap();
+    assert_eq!(undo_failed["status"], "failed");
+    assert_eq!(
+        undo_failed["changedFragmentIds"],
+        serde_json::json!(["f_0003"])
+    );
+
+    let recover_conflict = serde_json::to_value(RecoverOutcome::Conflict {
+        conflicts: vec![conflict()],
+        message: "已回退 1 个片段后停止".into(),
+        changed_fragment_ids: vec!["f_0001".into()],
+    })
+    .unwrap();
+    assert_eq!(recover_conflict["status"], "conflict");
+    assert_eq!(
+        keys(&recover_conflict),
+        ["changedFragmentIds", "conflicts", "message", "status"]
+    );
+    assert_eq!(
+        recover_conflict["changedFragmentIds"],
+        serde_json::json!(["f_0001"])
+    );
+
+    let recover_failed = serde_json::to_value(RecoverOutcome::Failed {
+        batch: Some(summary(BatchState::Applying)),
+        message: "恢复中止".into(),
+        changed_fragment_ids: vec![],
+    })
+    .unwrap();
+    assert_eq!(recover_failed["changedFragmentIds"], serde_json::json!([]));
 
     let recovered = serde_json::to_value(RecoverOutcome::Recovered {
         batch: summary(BatchState::Applied),
@@ -123,6 +188,35 @@ fn undo_and_recover_outcome_json_shape() {
     .unwrap();
     assert_eq!(recovered["status"], "recovered");
     assert!(recovered["changedFragmentIds"].is_array());
+}
+
+/// 批次详情的键与前端 BatchDetailDto 对应：`actionTargets` 是权威操作目标
+/// （undo / complete / rollback 三个列表，camelCase 键）
+#[test]
+fn batch_detail_json_shape_pins_action_targets() {
+    let detail = BatchDetail {
+        summary: summary(BatchState::Applying),
+        fragments: vec![],
+        action_targets: ActionTargets {
+            undo: vec![],
+            complete: vec!["f_0001".into(), "f_0003".into()],
+            rollback: vec!["f_0002".into()],
+        },
+    };
+    let v = serde_json::to_value(&detail).unwrap();
+    assert_eq!(keys(&v), ["actionTargets", "fragments", "summary"]);
+    assert_eq!(keys(&v["actionTargets"]), ["complete", "rollback", "undo"]);
+    assert_eq!(
+        v["actionTargets"],
+        serde_json::json!({
+            "undo": [],
+            "complete": ["f_0001", "f_0003"],
+            "rollback": ["f_0002"],
+        })
+    );
+    // 命令层回传给前端的形态能原样反序列化
+    let back: BatchDetail = serde_json::from_value(v).unwrap();
+    assert_eq!(back, detail);
 }
 
 /// 撤销 / 恢复动作与批次状态、片段状态的字符串形态

@@ -22,7 +22,7 @@ use crate::replace_batch::{
     list_batches as list_batches_inner, recover as recover_batch, undo as undo_batch,
 };
 pub use crate::replace_batch::{
-    BatchDetail, BatchFragment, BatchKind, BatchState, BatchSummary, ExecuteOutcome,
+    ActionTargets, BatchDetail, BatchFragment, BatchKind, BatchState, BatchSummary, ExecuteOutcome,
     FragmentBatchStatus, FragmentConflict, RecoverAction, RecoverOutcome, Selection, UndoOutcome,
 };
 pub use crate::replace_engine::{
