@@ -9,16 +9,33 @@
 //!   的最后一道防线），执行必须报 `Err` 且一处不写
 //!
 //! chapters.toml / structure.toml 直接改写以模拟用户的移动操作。计划表
-//! （`replace::MAX_PLANS` = 16）是进程级共享：本文件全部用例合计登记 10 份
-//! 计划（命中原文用例的基线计划走引擎级 preview，不登记），不会触发淘汰。
+//! （`replace::MAX_PLANS` = 8）是进程级共享：本文件全部用例先取文件级锁
+//! 串行执行，避免并行互相淘汰对方的计划；合计登记 10 份计划，超出上限
+//! 淘汰的只会是早已执行完的最早计划，不影响后续用例（命中原文用例的基线
+//! 计划走引擎级 preview，不登记）。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use replace::{BatchState, ExecuteOutcome, MatchOptions, ReplacePlan, ReplaceScope, Selection};
 use story_project_format::{init_project, ProjectPaths, StructureFile};
 use story_studio_lib::error::StudioError;
 use story_studio_lib::{history, mutations, replace, replace_engine};
+
+// ============================================================================
+// 串行
+// ============================================================================
+
+/// 全部用例串行：进程内计划表只保留最近 8 份计划（`MAX_PLANS` = 8），并行
+/// 测试互相淘汰会让别人的 execute 撞上「预览已失效」；串行后每个用例紧挨着
+/// 预览就执行，被淘汰的计划早已用完。锁毒化不做级联（取内层守卫继续）
+fn lock() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 // ============================================================================
 // 夹具
@@ -179,6 +196,7 @@ fn expected_after(paths: &ProjectPaths, id: &str, plan: &ReplacePlan) -> String 
 /// 逐字节不变，无版本快照，无批次记录
 #[test]
 fn chapter_moved_to_another_volume_makes_volume_plan_stale() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     write_volume_outline(&paths);
@@ -227,6 +245,7 @@ fn chapter_moved_to_another_volume_makes_volume_plan_stale() {
 /// Stale 且只有第一章的片段过期；零写入
 #[test]
 fn chapter_removed_from_reading_order_makes_whole_book_plan_stale() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     let (ch1, sc1) = make_scene(&paths, "第一章");
@@ -267,6 +286,7 @@ fn chapter_removed_from_reading_order_makes_whole_book_plan_stale() {
 /// 只改第二章片段，第一章逐字节不变、无新快照
 #[test]
 fn unselected_chapter_moved_does_not_block_selected_fragments() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     write_volume_outline(&paths);
@@ -399,6 +419,7 @@ fn setup_alpha_scenario() -> AlphaScenario {
 /// 字节不变、无新快照
 #[test]
 fn selected_no_change_hits_do_not_block_write_scope() {
+    let _serial = lock();
     let s = setup_alpha_scenario();
     let ids = vec![s.f1_same.clone(), s.f2_change.clone()];
 
@@ -448,6 +469,7 @@ fn selected_no_change_hits_do_not_block_write_scope() {
 /// 再换稿片段一 → 仍 `Stale` 且恰为片段一；零写入
 #[test]
 fn selected_changing_hit_of_tampered_fragment_is_stale() {
+    let _serial = lock();
     let s = setup_alpha_scenario();
     let ids = vec![s.f1_change.clone(), s.f2_change.clone()];
 
@@ -477,6 +499,7 @@ fn selected_changing_hit_of_tampered_fragment_is_stale() {
 /// （mutations 没有移动片段的 API，structure.toml 直接改写）→ Stale，零写入
 #[test]
 fn fragment_moved_to_another_scene_is_stale() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     let ch = mutations::create_chapter(&paths, "第一章").unwrap();
@@ -532,6 +555,7 @@ fn fragment_moved_to_another_scene_is_stale() {
 /// 计划章节下」这一条能拦——挪走后必须 Stale，零写入
 #[test]
 fn scene_moved_to_another_chapter_is_stale() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     let (ch1, sc1) = make_scene(&paths, "第一章");
@@ -586,6 +610,7 @@ fn scene_moved_to_another_chapter_is_stale() {
 /// 挂着这个场景，阅读序核对必须拦下，否则会按第一卷的旧归属继续改写
 #[test]
 fn scene_moved_into_other_volume_volume_plan_is_stale() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     write_volume_outline(&paths);
@@ -647,6 +672,7 @@ fn scene_moved_into_other_volume_volume_plan_is_stale() {
 /// 磁盘逐字节不变、无批次记录。指纹核对之外这是执行前的最后一道防线
 #[test]
 fn plan_with_stale_matched_text_is_rejected_without_writes() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     let (ch, sc) = make_scene(&paths, "第一章");

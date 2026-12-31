@@ -30,12 +30,8 @@ pub use crate::replace_engine::{
     PlanMatch, PlanSummary, ReplacePlan, ReplaceScope, UnreadableFragment, CONTEXT_CHARS,
 };
 
-/// 进程内计划表最多保留的计划数（更早的淘汰）。
-///
-/// 淘汰只是内存安全阀，不是正确性机制（取不到计划报「预览已失效，请重新
-/// 预览」）。数值留出余量：计划表是进程级共享，同一进程里并行的测试会互相
-/// 登记计划，贴着用例数上限会让别人的计划在执行前被淘汰
-pub const MAX_PLANS: usize = 16;
+/// 进程内计划表最多保留的计划数（更早的淘汰）
+pub const MAX_PLANS: usize = 8;
 
 /// 进程内计划表：登记顺序保存，超出 [`MAX_PLANS`] 淘汰最早登记的计划
 static PLANS: OnceLock<Mutex<Vec<ReplacePlan>>> = OnceLock::new();
