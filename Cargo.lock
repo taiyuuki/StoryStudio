@@ -4228,6 +4228,7 @@ dependencies = [
 name = "story-project-format"
 version = "0.3.0"
 dependencies = [
+ "libc",
  "pinyin",
  "serde",
  "serde_yaml",
