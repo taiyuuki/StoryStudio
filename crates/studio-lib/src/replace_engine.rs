@@ -146,7 +146,7 @@ pub struct UnreadableFragment {
 }
 
 /// 替换计划：一次预览的完整结果。只含计划，不含任何改写后的完整正文——
-/// 执行阶段由后端按指纹核对后用 [`render_body`] 重新生成
+/// 执行阶段由后端按指纹核对后用 [`apply_matches`] 重新生成
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplacePlan {
@@ -206,19 +206,40 @@ pub fn plan_with_id(
 }
 
 /// 内容指纹：两个不同种子的 FNV-1a 64 位拼成 128 位小写十六进制
+/// （算法同 `diagnostic_ignore::entry_id`）。只用于判断「内容是否变过」，
+/// 不作安全用途
 pub fn content_fingerprint(content: &str) -> String {
-    let _ = content;
-    String::new()
+    let bytes = content.as_bytes();
+    format!(
+        "{:016x}{:016x}",
+        crate::diagnostic_ignore::fnv1a(0xcbf29ce484222325, bytes),
+        crate::diagnostic_ignore::fnv1a(0x9e3779b97f4a7c15, bytes)
+    )
 }
 
-/// 对一条片段正文应用计划中该片段被选中的命中（按 `ordinal` 升序给出），
-/// 返回新正文。只做区间替换，不重新扫描；`ordinals` 为空返回原文。
-/// 片段不在计划里或 `ordinal` 越界 → `StudioError::NotFound`
-pub fn render_body(
-    plan: &ReplacePlan,
-    fragment_id: &str,
-    ordinals: &[usize],
-) -> Result<String, StudioError> {
-    let _ = (plan, fragment_id, ordinals);
-    Err(StudioError::Config("契约桩：待任务 A 实现".into()))
+/// 对一条片段正文应用一组命中（同一片段、按正文顺序、互不重叠），返回新正文。
+///
+/// 只做区间替换，不重新扫描：替换结果里再次出现查找文本不会被重复替换。
+/// 空切片返回原文。区间越界、落在字符边界之外、乱序或重叠 → `Config`
+/// （计划由引擎产出，正常不会触发；这是执行前的最后一道防线）。
+pub fn apply_matches(body: &str, matches: &[&PlanMatch]) -> Result<String, StudioError> {
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0usize;
+    for m in matches {
+        if m.start < cursor
+            || m.end < m.start
+            || !body.is_char_boundary(m.start)
+            || !body.is_char_boundary(m.end)
+        {
+            return Err(StudioError::Config(format!(
+                "匹配区间无效（片段 {} 第 {} 处命中：{}..{}）",
+                m.fragment_id, m.ordinal, m.start, m.end
+            )));
+        }
+        out.push_str(&body[cursor..m.start]);
+        out.push_str(&m.replaced);
+        cursor = m.end;
+    }
+    out.push_str(&body[cursor..]);
+    Ok(out)
 }

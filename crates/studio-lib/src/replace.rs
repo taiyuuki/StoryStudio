@@ -22,8 +22,8 @@ pub use crate::replace_batch::{
     FragmentBatchStatus, FragmentConflict, RecoverAction, RecoverOutcome, Selection, UndoOutcome,
 };
 pub use crate::replace_engine::{
-    content_fingerprint, preview as compute_plan, MatchOptions, PlanFragment, PlanMatch,
-    PlanSummary, ReplacePlan, ReplaceScope, UnreadableFragment, CONTEXT_CHARS,
+    apply_matches, content_fingerprint, preview as compute_plan, MatchOptions, PlanFragment,
+    PlanMatch, PlanSummary, ReplacePlan, ReplaceScope, UnreadableFragment, CONTEXT_CHARS,
 };
 
 /// 进程内计划表最多保留的计划数（更早的淘汰）
