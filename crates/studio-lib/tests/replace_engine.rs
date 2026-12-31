@@ -18,6 +18,7 @@
 //! 15. plan_hash / plan_id → `plan_hash_is_deterministic` 与 `preview_ids_unique`
 //!
 //! 性能（用例 16）见 `replace_engine_perf.rs`。
+//! 17. 空白只判空、首尾空格参与匹配 → `query_keeps_leading_and_trailing_whitespace`
 
 use story_project_format::init::init_project;
 use story_project_format::ProjectPaths;
@@ -778,4 +779,64 @@ fragments = ["f_0001", "f_0002"]
     sorted.sort_unstable();
     sorted.dedup();
     assert_eq!(ids.len(), sorted.len(), "匹配 ID 不得重复：{ids:?}");
+}
+
+// ============================================================================
+// 17. 空白只用于判空：查找串的首尾空格参与匹配，不参与判空
+// ============================================================================
+
+/// 回归（P1-4）：` cat ` → ` dog `，原文 ` a cat catches a cat.` 只有第一处
+/// 带空格包围的「 cat 」命中。把查找串 trim 后再编译会把三处 cat 全部命中，
+/// 还会把正文改坏成空格错位的「 a  dog   dog ches a  dog .」
+#[test]
+fn query_keeps_leading_and_trailing_whitespace() {
+    let body = " a cat catches a cat.";
+    // create_fragment 会剥掉正文首部空白（strip_leading_frontmatter），
+    // 直接覆写片段文件以控制逐字节内容：正文以空格起笔
+    let (tmp, paths) = setup();
+    let ch = mutations::create_chapter(&paths, "第一章").unwrap();
+    let sc = mutations::create_scene(&paths, &ch, "渡口", None).unwrap();
+    let fid = mutations::create_fragment(&paths, &sc, "占位").unwrap();
+    let content = format!("---\nid: {fid}\n---\n\n{body}");
+    std::fs::write(paths.file_for_id(&fid).unwrap(), &content).unwrap();
+
+    // 普通文本：恰好 1 处命中，区间覆盖的原文是 ` cat `（含首尾空格）
+    let plan = preview(tmp.path(), &opts(" cat ", " dog "), &ReplaceScope::All).unwrap();
+    assert_eq!(plan.summary.total_matches, 1, "首尾空格必须参与匹配");
+    let m = &plan.matches[0];
+    assert_eq!(m.matched, " cat ");
+    assert_eq!(&body[m.start..m.end], " cat ");
+    // 替换内容的首尾空格原样保留（本来就没有 trim，钉住这个口径）
+    assert_eq!(m.replaced, " dog ");
+    let refs: Vec<&_> = plan.matches.iter().collect();
+    let applied = story_studio_lib::replace_engine::apply_matches(body, &refs).unwrap();
+    assert_eq!(applied, " a dog catches a cat.");
+
+    // 正则模式：首尾空白同样保留，` cat ` 作为正则也只命中那一处
+    let plan = preview(
+        tmp.path(),
+        &regex_opts(" cat ", " dog "),
+        &ReplaceScope::All,
+    )
+    .unwrap();
+    assert_eq!(plan.summary.total_matches, 1);
+    let m = &plan.matches[0];
+    assert_eq!(m.matched, " cat ");
+    assert_eq!(&body[m.start..m.end], " cat ");
+    let refs: Vec<&_> = plan.matches.iter().collect();
+    assert_eq!(
+        story_studio_lib::replace_engine::apply_matches(body, &refs).unwrap(),
+        " a dog catches a cat."
+    );
+
+    // 纯空白查找仍然报「查找内容不能为空」（空白只用于判空，普通文本与正则
+    // 两种模式口径一致）
+    let msg = expect_config(preview(tmp.path(), &opts("   ", "x"), &ReplaceScope::All));
+    assert!(msg.contains("不能为空"), "msg={msg}");
+    let msg = expect_config(preview(
+        tmp.path(),
+        &regex_opts(" \t\n ", "x"),
+        &ReplaceScope::All,
+    ));
+    assert!(msg.contains("不能为空"), "msg={msg}");
 }

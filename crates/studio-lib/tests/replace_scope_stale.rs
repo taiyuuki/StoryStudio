@@ -1,0 +1,442 @@
+//! 全书查找替换 — 入口范围校验与命中原文核对的验收测试。
+//!
+//! 针对独立验收抓到的三类问题（真实临时项目，绝不碰用户稿件）：
+//! - P1-1：预览后用户把章节移卷 / 移出阅读序（chapters.toml / structure.toml
+//!   被改），旧计划不得按旧范围继续改写——`replace::execute` 必须判 `Stale`
+//!   且一处不写；未被选中的片段怎么变都不影响会写入的片段
+//! - 命中原文核对：计划的命中原文 / 区间与盘面正文对不上（指纹核对被绕过时
+//!   的最后一道防线），执行必须报 `Err` 且一处不写
+//!
+//! chapters.toml / structure.toml 直接改写以模拟用户的移动操作。计划表
+//! （`replace::MAX_PLANS` = 8）是进程级共享：本文件全部用例合计登记 6 份计划，
+//! 不会触发淘汰。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use replace::{BatchState, ExecuteOutcome, MatchOptions, ReplacePlan, ReplaceScope, Selection};
+use story_project_format::{init_project, ProjectPaths, StructureFile};
+use story_studio_lib::error::StudioError;
+use story_studio_lib::{history, mutations, replace, replace_engine};
+
+// ============================================================================
+// 夹具
+// ============================================================================
+
+/// 普通文本条件（默认不区分大小写）
+fn opts(query: &str, replacement: &str) -> MatchOptions {
+    MatchOptions {
+        query: query.into(),
+        replacement: replacement.into(),
+        case_sensitive: false,
+        regex: false,
+    }
+}
+
+fn setup_project() -> (tempfile::TempDir, ProjectPaths) {
+    let dir = tempfile::tempdir().unwrap();
+    init_project(dir.path(), "replace-scope-stale").unwrap();
+    let paths = ProjectPaths::new(dir.path());
+    (dir, paths)
+}
+
+/// 一章一场
+fn make_scene(paths: &ProjectPaths, title: &str) -> (String, String) {
+    let chapter = mutations::create_chapter(paths, title).unwrap();
+    let scene = mutations::create_scene(paths, &chapter, title, None).unwrap();
+    (chapter, scene)
+}
+
+/// outline.toml 登记两卷（卷序号按数组位置，1 起）
+fn write_volume_outline(paths: &ProjectPaths) {
+    std::fs::write(
+        paths.outline_toml(),
+        "[[volumes]]\nname = \"第一卷\"\n\n[[volumes]]\nname = \"第二卷\"\n",
+    )
+    .unwrap();
+}
+
+/// chapters.toml 直接改写：模拟用户在章节脉络里调整两章的卷归属
+fn write_chapters_toml(paths: &ProjectPaths, ch1: &str, ch1_order: u32, ch2: &str, ch2_order: u32) {
+    std::fs::write(
+        paths.chapters_toml(),
+        format!(
+            "[[chapters]]\nchapter_id = \"{ch1}\"\ntitle = \"第一章\"\nvolume_order = {ch1_order}\n\n[[chapters]]\nchapter_id = \"{ch2}\"\ntitle = \"第二章\"\nvolume_order = {ch2_order}\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn frag_path(paths: &ProjectPaths, id: &str) -> PathBuf {
+    paths.fragments_dir().join(format!("{id}.md"))
+}
+
+fn read_frag(paths: &ProjectPaths, id: &str) -> String {
+    std::fs::read_to_string(frag_path(paths, id)).unwrap()
+}
+
+fn read_structure(paths: &ProjectPaths) -> StructureFile {
+    StructureFile::from_toml_str(&std::fs::read_to_string(paths.structure_toml()).unwrap()).unwrap()
+}
+
+fn save_structure(paths: &ProjectPaths, structure: &StructureFile) {
+    std::fs::write(paths.structure_toml(), structure.to_toml_string().unwrap()).unwrap();
+}
+
+// ============================================================================
+// 断言辅助
+// ============================================================================
+
+/// 项目全树的字节快照（相对路径 → 字节）：「一处不写」的逐字节核对
+fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut map = BTreeMap::new();
+    walk_tree(root, root, &mut map);
+    map
+}
+
+fn walk_tree(root: &Path, dir: &Path, map: &mut BTreeMap<String, Vec<u8>>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            walk_tree(root, &path, map);
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            map.insert(rel, std::fs::read(&path).unwrap());
+        }
+    }
+}
+
+fn assert_tree_unchanged(root: &Path, expected: &BTreeMap<String, Vec<u8>>) {
+    let after = snapshot_tree(root);
+    assert_eq!(after, *expected, "磁盘必须逐字节不变（左侧为执行后的盘面）");
+}
+
+/// `.novelstudio/replace/batches/` 下的批次目录名
+fn batch_dir_names(root: &Path) -> Vec<String> {
+    let dir = root.join(".novelstudio").join("replace").join("batches");
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// `history` 模块可读的版本快照数
+fn version_count(paths: &ProjectPaths, fragment_id: &str) -> usize {
+    history::list_versions(paths, fragment_id).unwrap().len()
+}
+
+fn expect_stale(outcome: ExecuteOutcome) -> Vec<String> {
+    match outcome {
+        ExecuteOutcome::Stale {
+            changed_fragment_ids,
+        } => changed_fragment_ids,
+        other => panic!("期望 Stale，实际：{other:?}"),
+    }
+}
+
+/// 剥 frontmatter（与 `fragment::fragment_body` 同逻辑；pub(crate) 拿不到）
+fn body_of(content: &str) -> &str {
+    let Some(rest) = content.strip_prefix("---") else {
+        return content;
+    };
+    let Some(end) = rest.find("\n---") else {
+        return content;
+    };
+    let after = &rest[end + 4..];
+    after.trim_start_matches(['\r', '\n'])
+}
+
+/// 计划里某片段的预期新内容（frontmatter 前缀分毫不动 + 应用计划命中后的正文）
+fn expected_after(paths: &ProjectPaths, id: &str, plan: &ReplacePlan) -> String {
+    let before = read_frag(paths, id);
+    let body = body_of(&before);
+    let offset = before.len() - body.len();
+    let refs: Vec<&_> = plan
+        .matches
+        .iter()
+        .filter(|m| m.fragment_id == id)
+        .collect();
+    let after_body = replace_engine::apply_matches(body, &refs).unwrap();
+    format!("{}{}", &before[..offset], after_body)
+}
+
+// ============================================================================
+// P1-1：预览后章节移卷 → 卷计划过期
+// ============================================================================
+
+/// 第一卷预览命中第一章 3 处 → 通过 chapters.toml 把第一章移入第二卷 →
+/// 旧范围重新核对：Stale，`changed_fragment_ids` 恰为该章片段；全部文件
+/// 逐字节不变，无版本快照，无批次记录
+#[test]
+fn chapter_moved_to_another_volume_makes_volume_plan_stale() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    write_volume_outline(&paths);
+    let (ch1, sc1) = make_scene(&paths, "第一章");
+    let f1 = mutations::create_fragment(&paths, &sc1, "目标在开头。中间也有目标，结尾又是目标。")
+        .unwrap();
+    let (ch2, sc2) = make_scene(&paths, "第二章");
+    let _f2 = mutations::create_fragment(&paths, &sc2, "第二章里也有一个目标。").unwrap();
+    write_chapters_toml(&paths, &ch1, 1, &ch2, 2);
+
+    // 预览：卷 1 的计划，命中第一章的片段 3 处
+    let plan = replace::preview(
+        &root,
+        &opts("目标", "改写"),
+        &ReplaceScope::Volume { order: 1 },
+    )
+    .unwrap();
+    assert_eq!(plan.summary.total_matches, 3);
+    assert_eq!(plan.fragments.len(), 1);
+    assert_eq!(plan.fragments[0].fragment_id, f1);
+    assert_eq!(plan.fragments[0].chapter_id, ch1);
+    assert_eq!(plan.fragments[0].volume_order, 1);
+
+    // 用户把第一章移入第二卷（chapters.toml 直接改写）；移动后的盘面就是
+    // 执行必须保持的原样
+    write_chapters_toml(&paths, &ch1, 2, &ch2, 2);
+    let expected_tree = snapshot_tree(&root);
+    let f1_versions = version_count(&paths, &f1);
+    assert!(batch_dir_names(&root).is_empty());
+
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    let stale = expect_stale(outcome);
+    assert_eq!(stale, vec![f1.clone()], "过期的必须是第一章的片段");
+
+    // 一处不写：磁盘逐字节不变、无新版本快照、无批次记录
+    assert_tree_unchanged(&root, &expected_tree);
+    assert_eq!(version_count(&paths, &f1), f1_versions);
+    assert!(batch_dir_names(&root).is_empty(), "不得产生批次记录");
+}
+
+// ============================================================================
+// P1-1：预览后章节移出阅读序 → 全书计划过期
+// ============================================================================
+
+/// 全书预览命中两章 → 把第一章移出 `book.chapters`（章 / 场景定义保留）→
+/// Stale 且只有第一章的片段过期；零写入
+#[test]
+fn chapter_removed_from_reading_order_makes_whole_book_plan_stale() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (ch1, sc1) = make_scene(&paths, "第一章");
+    let f1 = mutations::create_fragment(&paths, &sc1, "目标在第一章。目标再来一次。").unwrap();
+    let (_ch2, sc2) = make_scene(&paths, "第二章");
+    let _f2 = mutations::create_fragment(&paths, &sc2, "第二章有目标。").unwrap();
+
+    let plan = replace::preview(&root, &opts("目标", "改写"), &ReplaceScope::All).unwrap();
+    assert_eq!(plan.summary.total_matches, 3);
+    assert_eq!(plan.fragments.len(), 2);
+
+    // 用户把第一章移出阅读序：book.chapters 里去掉 ch1，章节与场景定义保留
+    let mut structure = read_structure(&paths);
+    structure.book.chapters.retain(|c| c != &ch1);
+    save_structure(&paths, &structure);
+    // 定义还在，只是不在阅读序里——预览时的「范围归属」已不成立
+    let structure_after = read_structure(&paths);
+    assert!(structure_after.chapter.contains_key(&ch1));
+    assert!(!structure_after.book.chapters.contains(&ch1));
+
+    let expected_tree = snapshot_tree(&root);
+    let f1_versions = version_count(&paths, &f1);
+
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    let stale = expect_stale(outcome);
+    assert_eq!(stale, vec![f1.clone()], "过期的必须是第一章的片段");
+
+    assert_tree_unchanged(&root, &expected_tree);
+    assert_eq!(version_count(&paths, &f1), f1_versions);
+    assert!(batch_dir_names(&root).is_empty());
+}
+
+// ============================================================================
+// P1-1：未选中的片段移卷不阻塞选中的片段
+// ============================================================================
+
+/// 选中片段在第二章、未选中的命中在第一章；把第一章移卷 → 仍 `Applied`，
+/// 只改第二章片段，第一章逐字节不变、无新快照
+#[test]
+fn unselected_chapter_moved_does_not_block_selected_fragments() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    write_volume_outline(&paths);
+    let (ch1, sc1) = make_scene(&paths, "第一章");
+    let f1 = mutations::create_fragment(&paths, &sc1, "第一章有目标，不选它。").unwrap();
+    let (ch2, sc2) = make_scene(&paths, "第二章");
+    let f2 =
+        mutations::create_fragment(&paths, &sc2, "第二章选中的目标，另一处目标也选。").unwrap();
+    write_chapters_toml(&paths, &ch1, 1, &ch2, 2);
+
+    let plan = replace::preview(&root, &opts("目标", "改写"), &ReplaceScope::All).unwrap();
+    assert_eq!(plan.summary.total_matches, 3, "第一章 1 处 + 第二章 2 处");
+    // 只选中第二章的两处命中
+    let ids: Vec<String> = plan
+        .matches
+        .iter()
+        .filter(|m| m.fragment_id == f2)
+        .map(|m| m.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    let f1_before = read_frag(&paths, &f1);
+    let f2_before = read_frag(&paths, &f2);
+    // 预期的写入结果在执行前算好（执行后盘面已是 after，不能再按盘面算）
+    let expected_f2 = expected_after(&paths, &f2, &plan);
+    let f1_versions = version_count(&paths, &f1);
+    let f2_versions = version_count(&paths, &f2);
+
+    // 用户把第一章移入第二卷（未选中的命中所在章）
+    write_chapters_toml(&paths, &ch1, 2, &ch2, 2);
+
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::Matches { ids }).unwrap();
+    let ExecuteOutcome::Applied {
+        batch,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Applied，实际：{outcome:?}");
+    };
+    assert_eq!(batch.state, BatchState::Applied);
+    assert_eq!(changed_fragment_ids, vec![f2.clone()], "只写第二章片段");
+
+    // 第一章逐字节不变、无新快照；第二章恰有一份新快照 == 写入前内容
+    assert_eq!(read_frag(&paths, &f1), f1_before);
+    assert_eq!(version_count(&paths, &f1), f1_versions);
+    assert_eq!(version_count(&paths, &f2), f2_versions + 1);
+    let versions = history::list_versions(&paths, &f2).unwrap();
+    let latest = history::read_version(&paths, &f2, versions[0].timestamp).unwrap();
+    assert_eq!(latest, f2_before);
+
+    // 第二章片段的新内容 = frontmatter 前缀 + 应用计划命中后的正文
+    assert_eq!(read_frag(&paths, &f2), expected_f2);
+
+    // 批次记录：恰好新增一笔，状态 Applied
+    let names = batch_dir_names(&root);
+    assert_eq!(names.len(), 1);
+    let detail = replace::batch_detail(&root, &names[0]).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applied);
+    assert_eq!(detail.summary.total_fragments, 1);
+}
+
+// ============================================================================
+// P1-1：预览后片段挪到另一场 → Stale
+// ============================================================================
+
+/// 场景范围预览命中前一场的片段 2 处 → 把片段移到同章的另一场
+/// （mutations 没有移动片段的 API，structure.toml 直接改写）→ Stale，零写入
+#[test]
+fn fragment_moved_to_another_scene_is_stale() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let ch = mutations::create_chapter(&paths, "第一章").unwrap();
+    let sc_a = mutations::create_scene(&paths, &ch, "前一场", None).unwrap();
+    let f = mutations::create_fragment(&paths, &sc_a, "目标在开头。目标在后面。").unwrap();
+    let sc_b = mutations::create_scene(&paths, &ch, "后一场", None).unwrap();
+
+    let plan = replace::preview(
+        &root,
+        &opts("目标", "改写"),
+        &ReplaceScope::Scene { id: sc_a.clone() },
+    )
+    .unwrap();
+    assert_eq!(plan.summary.total_matches, 2);
+    assert_eq!(plan.fragments.len(), 1);
+    assert_eq!(plan.fragments[0].scene_id, sc_a);
+    assert_eq!(plan.fragments[0].fragment_id, f);
+
+    // 用户把片段从前一场移到后一场
+    let mut structure = read_structure(&paths);
+    structure
+        .scene
+        .get_mut(&sc_a)
+        .unwrap()
+        .fragments
+        .retain(|x| x != &f);
+    structure
+        .scene
+        .get_mut(&sc_b)
+        .unwrap()
+        .fragments
+        .push(f.clone());
+    save_structure(&paths, &structure);
+
+    let expected_tree = snapshot_tree(&root);
+    let versions = version_count(&paths, &f);
+
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    let stale = expect_stale(outcome);
+    assert_eq!(stale, vec![f.clone()]);
+
+    assert_tree_unchanged(&root, &expected_tree);
+    assert_eq!(version_count(&paths, &f), versions);
+    assert!(batch_dir_names(&root).is_empty());
+}
+
+// ============================================================================
+// 命中原文核对：计划 matched / 区间与正文对不上 → Err，零写入
+// ============================================================================
+
+/// 用 `replace::register_plan` 登记指纹与盘面一致、但命中原文 / 区间与正文
+/// 对不上的计划：`replace::execute` 返回 `Err`（带片段 ID 与「计划已过期」），
+/// 磁盘逐字节不变、无批次记录。指纹核对之外这是执行前的最后一道防线
+#[test]
+fn plan_with_stale_matched_text_is_rejected_without_writes() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (ch, sc) = make_scene(&paths, "第一章");
+    let f = mutations::create_fragment(&paths, &sc, "目标在开头。").unwrap();
+
+    // 真实引擎算一份计划（指纹与盘面一致），再登记两份「改坏」的变体
+    let plan = replace::preview(&root, &opts("目标", "改写"), &ReplaceScope::All).unwrap();
+    assert_eq!(plan.summary.total_matches, 1);
+
+    // 变体 1：matched 与正文区间不一致（正文对应区间仍是「目标」）
+    let mut bad_matched = plan.clone();
+    bad_matched.plan_id = "p-bad-matched".into();
+    bad_matched.matches[0].matched = "别的内容".into();
+    replace::register_plan(bad_matched);
+
+    // 变体 2：区间指到别处（仍是合法区间、字符边界，但原文不再是「目标」）
+    // 正文「目标在开头。\n」：在 占 6..9
+    let mut bad_range = plan.clone();
+    bad_range.plan_id = "p-bad-range".into();
+    bad_range.matches[0].start = 6;
+    bad_range.matches[0].end = 9;
+    replace::register_plan(bad_range);
+
+    let expected_tree = snapshot_tree(&root);
+    let versions = version_count(&paths, &f);
+    assert!(batch_dir_names(&root).is_empty());
+
+    let err = replace::execute(&root, "p-bad-matched", &Selection::All).unwrap_err();
+    match &err {
+        StudioError::Config(msg) => {
+            assert!(msg.contains(&f), "错误要带片段 ID：{msg}");
+            assert!(msg.contains("计划已过期"), "错误要说明计划过期：{msg}");
+        }
+        other => panic!("期望 Config 错误，实际：{other:?}"),
+    }
+
+    let err = replace::execute(&root, "p-bad-range", &Selection::All).unwrap_err();
+    match &err {
+        StudioError::Config(msg) => {
+            assert!(msg.contains("计划已过期"), "错误要说明计划过期：{msg}");
+        }
+        other => panic!("期望 Config 错误，实际：{other:?}"),
+    }
+
+    assert_tree_unchanged(&root, &expected_tree);
+    assert_eq!(version_count(&paths, &f), versions);
+    assert!(batch_dir_names(&root).is_empty());
+    // 章节定义仍在（借用确认结构未被改动影响断言本身）
+    assert!(read_structure(&paths).chapter.contains_key(&ch));
+}
