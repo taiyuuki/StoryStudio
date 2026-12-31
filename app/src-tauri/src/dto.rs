@@ -12,7 +12,7 @@ use story_project_format::threads_file::{ObserverDef, ThreadDef};
 use story_project_format::worldview_file::{ConceptDef, SystemDef};
 use story_project_format::{
     ChapterDef, ChapterOutlineDef, ChaptersFile, ConceptsFile, EntityFile, FragmentFile,
-    OutlineFile, RelationsFile, SystemsFile, ThreadsFile, TimelineFile, VolumeGroupDef,
+    RelationsFile, SystemsFile, ThreadsFile, TimelineFile, VolumeGroupDef,
 };
 
 // ============================================================================
@@ -1362,38 +1362,15 @@ pub fn build_workspace(
     })
 }
 
-/// 章节 → 卷序号映射。与替换引擎（`replace_engine` 经 `scene_index::load_volumes`）
-/// 同一口径：`chapters.toml` 的 `volume_order`，遗留卷副本按 `outline.toml` 在内存里
-/// 统一（不落盘）；文件缺失 / 损坏按空处理（章节即 0 = 未分卷）。
-/// 同一 chapter_id 出现多次（多行脉络绑到一章）时取首行。
-/// （`load_volumes` 是 studio-lib 的 `pub(crate)`，这里镜像它的读取逻辑。）
-fn load_chapter_volumes(paths: &story_project_format::ProjectPaths) -> BTreeMap<String, u32> {
-    let mut chapters = std::fs::read_to_string(paths.chapters_toml())
-        .ok()
-        .and_then(|c| ChaptersFile::from_toml_str(&c).ok())
-        .unwrap_or_default();
-    let mut outline = std::fs::read_to_string(paths.outline_toml())
-        .ok()
-        .and_then(|c| OutlineFile::from_toml_str(&c).ok())
-        .unwrap_or_default();
-    let _remap = story_project_format::unify_volumes(&mut outline, &mut chapters);
-
-    let mut by_chapter: BTreeMap<String, u32> = BTreeMap::new();
-    for c in &chapters.chapters {
-        if let Some(id) = &c.chapter_id {
-            by_chapter.entry(id.clone()).or_insert(c.volume_order);
-        }
-    }
-    by_chapter
-}
-
 /// 加载章节结构（Book → Chapter → Scene），计算每场景字数
 pub fn load_chapter_dtos(root: &Path) -> Result<Vec<ChapterDto>, String> {
     let paths = story_project_format::ProjectPaths::new(root);
     let structure =
         story_project_format::StructureFile::from_toml_str(&read_file(&paths.structure_toml())?)
             .map_err(|e| format!("structure.toml 解析失败: {e}"))?;
-    let volume_by_chapter = load_chapter_volumes(&paths);
+    // 卷归属与替换引擎同口径（scene_index::load_volumes）；缺失 / 损坏按 0 = 未分卷
+    let (_volumes, volume_by_chapter) =
+        story_studio_lib::scene_index::load_volumes(&paths, &mut Vec::new());
 
     let mut chapters = Vec::new();
     for ch_id in &structure.book.chapters {
