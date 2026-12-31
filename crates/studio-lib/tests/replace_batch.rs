@@ -5549,6 +5549,7 @@ const RECORD_FAILED_NOTE: &str = "历史记录保存失败";
 /// 回执说明的收尾断言：原说明仍在（追加而非替换），其后是「历史记录保存
 /// 失败 … 请立即按下面的位置人工核对」与逐份副本的绝对路径；不承诺
 /// 「见修改记录」
+#[cfg(unix)] // 只被 unix 权限位的用例调用
 fn assert_unsaved_record_note(message: &str, base: &str, copies: &[(String, std::path::PathBuf)]) {
     assert!(message.contains(base), "原说明应保留：{message}");
     let note_at = message
@@ -5599,6 +5600,7 @@ fn only_batch_dir(root: &Path) -> std::path::PathBuf {
 /// 盘上清单与历史（从盘读）共同断言：清单 JSON 不含副本路径与 recordSaved
 /// 键，列表行与详情的副本列表为空且 record_saved 恒为 true（读路径不报错、
 /// 不丢批次）
+#[cfg(unix)] // 只被 unix 权限位的用例调用
 fn assert_history_reflects_disk_without_copies(root: &Path, batch_id: &str, copy_rel_prefix: &str) {
     let raw =
         std::fs::read_to_string(batches_root(root).join(batch_id).join("manifest.json")).unwrap();
@@ -6109,6 +6111,7 @@ fn recover_complete_conflict_readonly_batch_dir_appends_copy_paths_to_message() 
 }
 
 /// raced 目录里恰好一份内容 == `content` 的副本，返回其路径
+#[cfg(unix)] // 只被 unix 权限位的用例调用
 fn assert_single_raced_copy_with(root: &Path, content: &str) -> std::path::PathBuf {
     let raced_dir = root.join(".novelstudio").join("replace").join("raced");
     let entries: Vec<_> = std::fs::read_dir(&raced_dir)

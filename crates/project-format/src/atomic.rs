@@ -647,15 +647,31 @@ mod tests {
         test_hooks::set_swap_backend(None);
     }
 
-    /// 交换式提交不留临时文件残渣（unix：成功后 displaced 由调用方删；
-    /// 这里验证 commit_swapped 自身不产生 .tmp 之外的额外落盘物）
+    /// 交换原语对缺失路径不得报成功：有交换原语的平台上路径不存在是系统调用
+    /// 失败 → Err（不是 Ok(false)：不支持与失败是两回事）；没有交换原语的平台
+    /// （Windows 走 ReplaceFileW、不经过这里；其它 unix 暂无封装）原语一律报
+    /// 「不支持」→ Ok(false)，同样不是成功。盘面都不动
     #[test]
     fn exchange_of_missing_path_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("ghost-a.md");
         let b = dir.path().join("ghost-b.md");
         std::fs::write(&b, "存在").unwrap();
-        // 任一路径不存在 → Err（不是 Ok(false)：不支持与失败是两回事）
-        assert!(exchange(&a, &b).is_err());
+        // 本平台有没有交换原语：用一对存在的文件探一次（与上面用例同一口径）
+        let probe_a = dir.path().join("probe-a.md");
+        let probe_b = dir.path().join("probe-b.md");
+        std::fs::write(&probe_a, "1").unwrap();
+        std::fs::write(&probe_b, "2").unwrap();
+        let supported = exchange(&probe_a, &probe_b).unwrap();
+        if supported {
+            assert!(exchange(&a, &b).is_err(), "缺失路径必须是失败，不是不支持");
+        } else {
+            assert!(
+                !exchange(&a, &b).unwrap(),
+                "没有交换原语的平台：缺失路径也只能报不支持，不得报成功"
+            );
+        }
+        assert!(!a.exists(), "盘面不动");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "存在");
     }
 }

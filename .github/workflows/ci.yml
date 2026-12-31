@@ -20,8 +20,12 @@ jobs:
       # 桌面壳（story-studio-app）在前端 job 编译检查：tauri 的
       # generate_context! 编译期读取 frontendDist，必须先产出前端 dist
       - name: 运行库 crate 测试
+        # --no-fail-fast：任一测试二进制失败仍整体失败，但会把其余二进制也跑完，
+        # 一次报出全部失败（否则 cargo 在第一个失败的 crate 就停，后面的 crate——
+        # 尤其是只在某个平台才会失败的用例——要修一轮推一轮才看得到）
         run: >
-          cargo test -p story-ir -p story-project-format -p story-parser
+          cargo test --no-fail-fast
+          -p story-ir -p story-project-format -p story-parser
           -p story-compiler -p story-knowledge -p story-exporter
           -p story-ai-runtime -p story-studio-lib -p story-mcp -p story-studio
 
