@@ -276,8 +276,9 @@ export const PARTIAL_ROLLBACK_DETAIL: BatchDetailDto = {
 }
 
 /** 保全副本批次（b_8）的详情：summary.preservedCopies 里 f_2001 带保全时的
- *  绝对路径 absolutePath（展示路径优先取详情；行数据没有它，只能拼工作区根），
- *  f_2002 在项目外，path 本身就是绝对路径 */
+ *  绝对路径 absolutePath（= 项目还在 /vault/book-2024 时的旧位置；展示路径以
+ *  当前项目位置为准，它只在拿不到工作区根时兜底），f_2002 在项目外，path 本身
+ *  就是绝对路径 */
 export const RACED_SAVE_DETAIL: BatchDetailDto = {
     summary:   {
         ...RACED_SAVE_BATCH,

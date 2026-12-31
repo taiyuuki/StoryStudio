@@ -11,8 +11,10 @@
 // 就地展开冲突片段（章节 + 原因）；撤销 / 恢复返回 failed 就地展开失败说明全文
 // （含保全路径与「需人工处理」）并重拉明细；historyError 显示错误与重试；
 // expandId 进入即展开对应批次；批次带 preservedCopies 时行内给出「已保全 N 份
-// 外部稿件副本」提示，展开详情按片段列出副本完整路径与 note（路径优先取详情，
-// 详情未返回前用行数据；数据只来自接口，重挂 / 重开重拉仍可见；只展示不写回）。
+// 外部稿件副本」提示，展开详情按片段列出副本完整路径与 note（数据优先取详情，
+// 详情未返回前用行数据；路径以当前项目位置为准——绝对路径原样显示、相对路径拼
+// 当前 workspace.root，absolutePath 仅在拿不到工作区根时兜底；数据只来自接口，
+// 重挂 / 重开重拉仍可见；只展示不写回）。
 import { h } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
@@ -35,7 +37,7 @@ vi.hoisted(() => {
 
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import ReplaceHistory from './ReplaceHistory.vue'
-import { PARTIAL_ROLLBACK_BATCH, PARTIAL_ROLLBACK_DETAIL, RACED_SAVE_DETAIL, REPLACE_BATCHES, REPLACE_BATCH_DETAIL } from './replace.fixture'
+import { PARTIAL_ROLLBACK_BATCH, PARTIAL_ROLLBACK_DETAIL, RACED_SAVE_BATCH, RACED_SAVE_DETAIL, REPLACE_BATCHES, REPLACE_BATCH_DETAIL } from './replace.fixture'
 import { HostNode, descendants, flushAsync, handler, pending, renderer, settle } from './host'
 import type { BatchDetailDto } from '@/api/backend'
 import type { SaveState } from '@/stores/fragmentSaves'
@@ -654,7 +656,9 @@ it('草稿处理后阻止解除：续做按钮恢复可用', async() => {
 // 后端把副本记录持久化进批次清单：行数据（replace_batches 每行）与详情
 // （replace_batch_detail 的 summary）都带 preservedCopies，旧批次记录没有该
 // 字段（undefined）。展示只读接口数据：切页 / 重挂 / 重开项目后重拉仍可见；
-// 只展示，不提供自动写回入口。
+// 只展示，不提供自动写回入口。路径以当前项目位置为准：path 是绝对路径（项目
+// 外，含 Windows 盘符 / UNC）原样显示，相对路径拼当前 workspace.root，
+// absolutePath（保全时的旧位置）只在拿不到工作区根时兜底。
 
 it('行提示：批次保全 2 份副本 → 行内出现「已保全 2 份外部稿件副本」与「需人工核对」', async() => {
     bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
@@ -681,7 +685,7 @@ it('旧批次（preservedCopies 缺失）：行内无副本提示，展开详情
     expect(area.querySelector('[data-frag="fr_1"]'), '既有片段明细照旧渲染').toBeDefined()
 })
 
-it('展开详情：副本按片段列出，路径优先取详情数据，全文不截断、note 可见', async() => {
+it('展开详情：路径以当前项目位置为准——项目挪走后显示新位置的完整路径，旧 absolutePath 不再显示', async() => {
     bridge.invoke.mockImplementation((cmd, args) => {
         if (cmd === 'replace_batch_detail' && (args as { batchId?: string }).batchId === 'b_8') {
             return Promise.resolve(RACED_SAVE_DETAIL)
@@ -689,7 +693,12 @@ it('展开详情：副本按片段列出，路径优先取详情数据，全文�
 
         return defaultInvoke(cmd as string, args as { batchId?: string })
     })
-    const { area, row } = await mountHistory()
+    const { area, row } = await mountHistory({
+
+        // 项目已从保全时的 /vault/book-2024 挪到 /moved/book-2024（详情里的
+        // absolutePath 是搬迁前的旧位置）
+        setup: (_r, ws) => { ws.root = '/moved/book-2024' },
+    })
 
     handler(row('b_8')!.querySelector('[data-action="toggle:b_8"]')!, 'onClick')()
     await flushAsync()
@@ -697,25 +706,101 @@ it('展开详情：副本按片段列出，路径优先取详情数据，全文�
     const copies = area.querySelector('[data-preserved-copies]')
     expect(copies, '展开详情应有副本列表').toBeDefined()
 
-    // f_2001：详情带保全时的绝对路径 → 优先显示它，而不是行数据拼工作区根的路径
+    // f_2001：path 是相对路径 → 拼当前项目位置，不显示保全时的旧绝对路径
     const li1 = copies!.querySelector('[data-copy="f_2001"]')
     expect(li1, '每份副本一行，带片段 ID').toBeDefined()
     expect(li1!.content).toContain('f_2001')
-    expect(li1!.content).toContain('/vault/book-2024/.novelstudio/replace/raced/f_2001.1.md')
-    expect(li1!.content).not.toContain('/book/.novelstudio/replace/raced/f_2001.1.md')
+    expect(li1!.content).toContain('/moved/book-2024/.novelstudio/replace/raced/f_2001.1.md')
     expect(li1!.content).toContain('请核对后自行合并')
 
-    // f_2002：项目外的副本，完整路径照常显示
+    // f_2002：项目外的副本，path 本身是绝对路径 → 原样显示，不与项目根拼接
     const li2 = copies!.querySelector('[data-copy="f_2002"]')
     expect(li2).toBeDefined()
     expect(li2!.content).toContain('/tmp/storystudio-raced/f_2002.1.md')
     expect(li2!.content).toContain('请尽快取回核对')
 
-    // 路径全文落在 .rp-his-rows 容器内（验收按容器 innerText 断言文件名可见）
+    // 路径全文落在 .rp-his-rows 容器内（验收按容器 innerText 断言文件名可见）；
+    // 旧位置字符串不得出现
     const rows = area.querySelector('[class="rp-his-rows"]')
     expect(rows, '行列表容器应存在').toBeDefined()
     expect(rows!.content).toContain('f_2001.1.md')
     expect(rows!.content).toContain('f_2002.1.md')
+    expect(rows!.content).not.toContain('/vault/book-2024')
+})
+
+it('Windows 盘符 / UNC 绝对路径不拼项目根；项目根末尾带分隔符时拼接只有一个 /', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_batch_detail' && (args as { batchId?: string }).batchId === 'b_8') {
+            return Promise.resolve({
+                summary:   {
+                    ...RACED_SAVE_BATCH,
+                    preservedCopies: [
+                        { fragmentId: 'f_3001', path: 'C:\\Users\\x\\.tmp\\f.md', note: 'Windows 盘符绝对路径' },
+                        { fragmentId: 'f_3002', path: '\\\\server\\share\\f.md', note: 'UNC 绝对路径' },
+                        { fragmentId: 'f_3003', path: '.novelstudio/replace/raced/f_3003.md', note: '项目内相对路径' },
+                    ],
+                },
+                fragments:     [],
+                actionTargets: { undo: [], complete: [], rollback: [] },
+            })
+        }
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area, row } = await mountHistory({
+
+        // 项目根末尾带分隔符（Windows 项目常见写法）
+        setup: (_r, ws) => { ws.root = '/moved/book-2024/' },
+    })
+
+    handler(row('b_8')!.querySelector('[data-action="toggle:b_8"]')!, 'onClick')()
+    await flushAsync()
+
+    const li1 = area.querySelector('[data-copy="f_3001"]')
+    expect(li1, 'Windows 盘符绝对路径原样显示').toBeDefined()
+    expect(li1!.content).toContain('C:\\Users\\x\\.tmp\\f.md')
+    expect(li1!.content).not.toContain('/moved/book-2024/C:')
+
+    const li2 = area.querySelector('[data-copy="f_3002"]')
+    expect(li2, 'UNC 绝对路径原样显示').toBeDefined()
+    expect(li2!.content).toContain('\\\\server\\share\\f.md')
+    expect(li2!.content).not.toContain('/moved/book-2024/\\')
+
+    const li3 = area.querySelector('[data-copy="f_3003"]')
+    expect(li3, '相对路径拼上项目根，末尾分隔符去重后只有一个 /').toBeDefined()
+    expect(li3!.content).toContain('/moved/book-2024/.novelstudio/replace/raced/f_3003.md')
+    expect(li3!.content).not.toContain('/moved/book-2024//')
+})
+
+it('workspace.root 拿不到（空）时兜底显示保全时的 absolutePath', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_batch_detail' && (args as { batchId?: string }).batchId === 'b_8') {
+            return Promise.resolve(RACED_SAVE_DETAIL)
+        }
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area, replace, workspace, row } = await mountHistory()
+
+    // 先展开并缓存详情（detail 里的 absolutePath 是保全时的旧位置）
+    handler(row('b_8')!.querySelector('[data-action="toggle:b_8"]')!, 'onClick')()
+    await flushAsync()
+    expect(area.querySelector('[data-copy="f_2001"]')).toBeDefined()
+
+    // 项目根拿不到（理论边界）：换根会触发 store 的会话重置清空历史，先把列表
+    // 按接口同款数据补回；组件的展开态与详情缓存仍在
+    workspace.root = ''
+    await flushAsync()
+    replace.history = REPLACE_BATCHES
+    await settle()
+    await settle()
+
+    const li1 = area.querySelector('[data-copy="f_2001"]')
+    expect(li1, 'root 为空时仍渲染副本列表').toBeDefined()
+    expect(li1!.content).toContain('/vault/book-2024/.novelstudio/replace/raced/f_2001.1.md')
+    const li2 = area.querySelector('[data-copy="f_2002"]')
+    expect(li2).toBeDefined()
+    expect(li2!.content).toContain('/tmp/storystudio-raced/f_2002.1.md')
 })
 
 it('详情未返回前先用行数据：项目内相对路径拼上 workspace.root 显示完整路径', async() => {
@@ -765,8 +850,8 @@ it('重挂载（模拟切页 / 重开项目）：重新拉取同样的接口数�
     expect(hint, '重挂后行提示仍在').toBeDefined()
     expect(hint!.content).toContain('已保全 2 份外部稿件副本')
     const li1 = second.area.querySelector('[data-copy="f_2001"]')
-    expect(li1, '重挂后详情路径仍在').toBeDefined()
-    expect(li1!.content).toContain('/vault/book-2024/.novelstudio/replace/raced/f_2001.1.md')
+    expect(li1, '重挂后详情路径仍在（相对路径拼当前项目根）').toBeDefined()
+    expect(li1!.content).toContain('/book/.novelstudio/replace/raced/f_2001.1.md')
     const li2 = second.area.querySelector('[data-copy="f_2002"]')
     expect(li2).toBeDefined()
     expect(li2!.content).toContain('/tmp/storystudio-raced/f_2002.1.md')
