@@ -211,7 +211,9 @@ pub enum CommitOutcome {
 ///    是 `expected_old` → 删除，提交成功；是外部写者换进来的新稿 → 换回
 ///    目标（外部内容一字不丢），我们的内容不落盘，报告冲突。极端情况下
 ///    换不干净的外部版本会先存进 `.novelstudio/replace/raced/`，绝不删除
-///    任何未知版本。
+///    任何未知版本。核对之后目标被外部移除 → `Conflict { found: None }`，
+///    同样不覆盖。`Conflict.found` 报告的是核对 / 换回时目标位置上的外部
+///    内容（不是我们暂存的内容）。
 ///
 /// 平台 / 文件系统没有交换原语时退回「硬链接留底 + 核对 + rename」：
 /// 硬链接之后、rename 之前仍有极短窗口可能覆盖外部写入（macOS APFS 与
@@ -250,57 +252,94 @@ pub fn commit_verified(
     match story_project_format::atomic::commit_swapped(&staged, target) {
         Ok(story_project_format::atomic::Swapped::Exchanged { displaced }) => {
             // 交换瞬间目标位置上的内容落在 displaced：核对它是谁写的
-            let mut displaced_content = std::fs::read_to_string(&displaced).ok();
+            let displaced_content = std::fs::read_to_string(&displaced).ok();
             if displaced_content.as_deref() == Some(expected_old) {
                 // 被换下的正是预期旧版本：清理，提交成功
                 let _ = std::fs::remove_file(&displaced);
                 record(root, op, target, bytes, true, None);
                 return Ok(CommitOutcome::Committed);
             }
-            // 外部写者在第 2 步核对与交换之间落盘：把外部版本换回目标，
-            // 换回后 displaced 上应是我们暂存的内容；期间又有外部写入则
-            // 再换一次，最多 3 次
+            // 外部写者在第 2 步核对与交换之间落盘：把外部版本换回目标。
+            // `found` 如实报告核对 / 换回时目标位置上的（外部）内容
+            let first_external = displaced_content;
+            let mut restored_cleanly = false;
             for _attempt in 0..3 {
                 test_hooks::call(target, test_hooks::Stage::BeforeSwap);
-                if let Err(e) = story_project_format::atomic::restore_swapped(&displaced, target) {
-                    let _ = std::fs::remove_file(&staged);
-                    record(root, op, target, bytes, false, Some(&e.to_string()));
-                    return Err(StudioError::Io(format!(
-                        "写入 {} 失败: {e}",
-                        target.display()
-                    )));
-                }
-                displaced_content = std::fs::read_to_string(&displaced).ok();
-                if displaced_content.as_deref() == Some(content) {
-                    // 外部版本已回到目标、我们的内容在 displaced 上：冲突结束
-                    let _ = std::fs::remove_file(&displaced);
-                    record(
-                        root,
-                        op,
-                        target,
-                        bytes,
-                        false,
-                        Some("提交前目标已被外部修改，未覆盖；外部版本已换回目标位置"),
-                    );
-                    return Ok(CommitOutcome::Conflict {
-                        found: displaced_content,
-                    });
+                let restored =
+                    match story_project_format::atomic::restore_swapped(&displaced, target) {
+                        Ok(outcome) => outcome,
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&staged);
+                            record(root, op, target, bytes, false, Some(&e.to_string()));
+                            return Err(StudioError::Io(format!(
+                                "写入 {} 失败: {e}",
+                                target.display()
+                            )));
+                        }
+                    };
+                match restored {
+                    // Windows：ReplaceFileW 已消耗备份文件，外部版本已在
+                    // target 上——换回完成（不再读 displaced）
+                    story_project_format::atomic::RestoreOutcome::Restored => {
+                        restored_cleanly = true;
+                        break;
+                    }
+                    // unix：displaced 现在持有 target 换回前的内容
+                    story_project_format::atomic::RestoreOutcome::Swapped => {
+                        if !displaced.exists() {
+                            // 防御：交换成功后 displaced 不应消失；视为已换回
+                            restored_cleanly = true;
+                            break;
+                        }
+                        match std::fs::read_to_string(&displaced) {
+                            // 外部版本已回到目标、我们的内容在 displaced 上
+                            Ok(c) if c == content => {
+                                let _ = std::fs::remove_file(&displaced);
+                                restored_cleanly = true;
+                                break;
+                            }
+                            // 期间又有外部写入落在 target：再换一次把它送回
+                            Ok(_) => {}
+                            // 存在但读不到：同样再换；耗尽后走竞写保存
+                            Err(_) => {}
+                        }
+                    }
                 }
             }
+            if restored_cleanly {
+                record(
+                    root,
+                    op,
+                    target,
+                    bytes,
+                    false,
+                    Some("提交前目标已被外部修改，未覆盖；外部版本已换回目标位置"),
+                );
+                return Ok(CommitOutcome::Conflict {
+                    found: first_external,
+                });
+            }
             // 3 次仍未把 displaced 上的未知版本换干净：先把竞写版本存到
-            // .novelstudio/replace/raced/（绝不删除未知版本），再清理暂存
-            let raced = save_raced_copy(root, target, displaced_content.as_deref());
-            let note = match &raced {
-                Some(path) => format!(
+            // .novelstudio/replace/raced/（绝不删除未知版本——只有妥善保存
+            // 之后才清理 displaced）
+            let raced_content = std::fs::read_to_string(&displaced).ok();
+            let raced = save_raced_copy(root, target, raced_content.as_deref());
+            let note = match (&raced, &raced_content) {
+                (Some(path), _) => format!(
                     "提交前目标已被外部修改，未覆盖；竞写版本已保存到 {}",
                     path.display()
                 ),
-                None => "提交前目标已被外部修改，未覆盖；竞写版本保存失败".to_string(),
+                (None, Some(_)) => "提交前目标已被外部修改，未覆盖；竞写版本保存失败".to_string(),
+                (None, None) => {
+                    "提交前目标已被外部修改，未覆盖；竞写版本内容不可读，已保留在原位置".to_string()
+                }
             };
             record(root, op, target, bytes, false, Some(&note));
-            let _ = std::fs::remove_file(&displaced);
+            if raced.is_some() {
+                let _ = std::fs::remove_file(&displaced);
+            }
             Ok(CommitOutcome::Conflict {
-                found: displaced_content,
+                found: raced_content.or(first_external),
             })
         }
         Ok(story_project_format::atomic::Swapped::Unsupported) => {
@@ -310,6 +349,18 @@ pub fn commit_verified(
             let preserve = preserve_path(target);
             if let Err(e) = std::fs::hard_link(target, &preserve) {
                 let _ = std::fs::remove_file(&staged);
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    // 目标在第 2 步核对之后被外部移除：未覆盖
+                    record(
+                        root,
+                        op,
+                        target,
+                        bytes,
+                        false,
+                        Some("提交前目标已被外部移除，未覆盖"),
+                    );
+                    return Ok(CommitOutcome::Conflict { found: None });
+                }
                 record(root, op, target, bytes, false, Some(&e.to_string()));
                 return Err(StudioError::Io(format!(
                     "写入 {} 失败: {e}",
@@ -347,6 +398,19 @@ pub fn commit_verified(
         }
         Err(e) => {
             let _ = std::fs::remove_file(&staged);
+            if e.kind() == std::io::ErrorKind::NotFound {
+                // 目标在第 2 步核对之后被外部移除（staged 刚校验过必然存在，
+                // NotFound 只能是 target 没了）：未覆盖
+                record(
+                    root,
+                    op,
+                    target,
+                    bytes,
+                    false,
+                    Some("提交前目标已被外部移除，未覆盖"),
+                );
+                return Ok(CommitOutcome::Conflict { found: None });
+            }
             record(root, op, target, bytes, false, Some(&e.to_string()));
             Err(StudioError::Io(format!(
                 "写入 {} 失败: {e}",
@@ -432,5 +496,153 @@ mod tests {
         assert!(log.contains("fragments/f_0002.md"));
         let line = log.trim_end_matches('\n');
         assert!(!line.contains('\n'), "note 中的换行必须被压平: {log}");
+    }
+
+    // =========================================================================
+    // commit_verified：提交窗口的竞写保护
+    // =========================================================================
+
+    struct HookGuard;
+
+    impl HookGuard {
+        fn install(hook: test_hooks::BeforeCommitHook) -> Self {
+            test_hooks::set_before_commit(Some(hook));
+            HookGuard
+        }
+    }
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            test_hooks::set_before_commit(None);
+        }
+    }
+
+    /// 目录下没有任何暂存 / 留底残渣
+    fn assert_no_leftovers(dir: &Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name();
+                let n = name.to_string_lossy();
+                n.ends_with(".tmp") || n.contains(".replace-preserve") || n.ends_with(".displaced")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+    }
+
+    /// 探测当前文件系统是否支持交换原语（决定「交换前换稿」用例能否运行）
+    fn exchange_supported_here() -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, "1").unwrap();
+        std::fs::write(&b, "2").unwrap();
+        matches!(story_project_format::atomic::exchange(&a, &b), Ok(true))
+    }
+
+    #[test]
+    fn commit_verified_commits_when_target_is_expected_old() {
+        let (_dir, root) = temp_root();
+        let target = root.join("frag.md");
+        std::fs::write(&target, "旧稿").unwrap();
+
+        let outcome = commit_verified(&root, "cw_write", &target, "新稿", "旧稿").unwrap();
+        assert_eq!(outcome, CommitOutcome::Committed);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "新稿");
+        assert_no_leftovers(&root);
+        let log = std::fs::read_to_string(journal_path(&root)).unwrap();
+        assert!(log.contains("cw_write") && log.contains("ok"), "{log}");
+    }
+
+    #[test]
+    fn commit_verified_conflicts_when_swapped_after_staged_verify() {
+        let (_dir, root) = temp_root();
+        let target = root.join("frag.md");
+        std::fs::write(&target, "旧稿").unwrap();
+        let hooked = target.clone();
+
+        // 暂存回读校验之后、核对目标之前：外部编辑器换入新稿
+        let _guard = HookGuard::install(Box::new(move |_t, stage| {
+            if stage == test_hooks::Stage::AfterStagedVerify {
+                let _ = std::fs::write(&hooked, "外部新稿");
+            }
+        }));
+        let outcome = commit_verified(&root, "cw_write", &target, "新稿", "旧稿").unwrap();
+        drop(_guard);
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Conflict {
+                found: Some("外部新稿".to_string())
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "外部新稿");
+        assert_no_leftovers(&root);
+        let log = std::fs::read_to_string(journal_path(&root)).unwrap();
+        assert!(log.contains("未覆盖"), "{log}");
+    }
+
+    /// 交换前换稿（关键用例）：外部版本被换回目标、我们的内容不落盘，
+    /// `found` 是外部内容（不是我们暂存的新稿）。平台语义自洽——unix 交换
+    /// 后 displaced 被调用方清理；Windows 换回后备份文件被消耗（两条路都
+    /// 走到同一个 Conflict 结果）
+    #[test]
+    fn commit_verified_conflicts_before_swap_and_restores_external() {
+        if !exchange_supported_here() {
+            println!("跳过：当前文件系统不支持交换原语（退路的硬链接窗口会覆盖外部写入）");
+            return;
+        }
+        let (_dir, root) = temp_root();
+        let target = root.join("frag.md");
+        std::fs::write(&target, "旧稿").unwrap();
+        let hooked = target.clone();
+
+        // 核对目标之后、交换之前：外部编辑器换入新稿
+        let _guard = HookGuard::install(Box::new(move |_t, stage| {
+            if stage == test_hooks::Stage::BeforeSwap {
+                let _ = std::fs::write(&hooked, "外部新稿");
+            }
+        }));
+        let outcome = commit_verified(&root, "cw_write", &target, "新稿", "旧稿").unwrap();
+        drop(_guard);
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Conflict {
+                found: Some("外部新稿".to_string())
+            },
+            "found 必须是换回时的外部内容，而不是我们暂存的新稿"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "外部新稿",
+            "外部版本应被换回目标位置"
+        );
+        assert_no_leftovers(&root);
+    }
+
+    /// 核对通过之后、交换之前目标被外部移除 → Conflict { found: None }，
+    /// 不报写入失败、不留残渣
+    #[test]
+    fn commit_verified_conflicts_when_target_removed_before_swap() {
+        let (_dir, root) = temp_root();
+        let target = root.join("frag.md");
+        std::fs::write(&target, "旧稿").unwrap();
+        let hooked = target.clone();
+
+        let _guard = HookGuard::install(Box::new(move |_t, stage| {
+            if stage == test_hooks::Stage::BeforeSwap {
+                let _ = std::fs::remove_file(&hooked);
+            }
+        }));
+        let outcome = commit_verified(&root, "cw_write", &target, "新稿", "旧稿").unwrap();
+        drop(_guard);
+
+        assert_eq!(outcome, CommitOutcome::Conflict { found: None });
+        assert!(!target.exists(), "没有任何内容被写回去");
+        assert_no_leftovers(&root);
+        let log = std::fs::read_to_string(journal_path(&root)).unwrap();
+        assert!(log.contains("已被外部移除，未覆盖"), "{log}");
     }
 }

@@ -121,11 +121,26 @@ pub fn commit_swapped(staged: &Path, target: &Path) -> std::io::Result<Swapped> 
     commit_swapped_raw(staged, target)
 }
 
+/// [`RestoreOutcome`]：[`restore_swapped`] 的结局
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// 已换回，且 displaced 已被消耗（Windows `ReplaceFileW` 不留备份）：
+    /// 外部内容已在 target 上，调用方无需再清理 displaced
+    Restored,
+    /// 已换回，且 displaced 上换成了 target 换回前的内容（unix 交换路径）：
+    /// 可能是我们暂存的内容（换回干净），也可能又是一次外部写入（期间
+    /// target 被再次覆盖）——调用方须核对 displaced 后自行清理
+    Swapped,
+}
+
 /// 把 `displaced` 上的内容换回 `target`（撤销一次 [`commit_swapped`]）。
 ///
-/// unix = 再交换一次（换回后 `displaced` 上是原 target 内容，需调用方清理）；
-/// Windows = `ReplaceFileW(target, displaced, null)`（换回后 backup 被消耗）。
-pub fn restore_swapped(displaced: &Path, target: &Path) -> std::io::Result<()> {
+/// 平台语义差异由 [`RestoreOutcome`] 表达，调用方无需关心平台：
+/// - unix = 再交换一次 → [`RestoreOutcome::Swapped`]（displaced 上是原
+///   target 内容，需调用方核对并清理）；
+/// - Windows = `ReplaceFileW(target, displaced, null)` →
+///   [`RestoreOutcome::Restored`]（换回后 backup 文件被消耗，不存在了）。
+pub fn restore_swapped(displaced: &Path, target: &Path) -> std::io::Result<RestoreOutcome> {
     restore_swapped_raw(displaced, target)
 }
 
@@ -230,11 +245,12 @@ fn commit_swapped_raw(_staged: &Path, _target: &Path) -> std::io::Result<Swapped
 }
 
 #[cfg(unix)]
-fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<()> {
+fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<RestoreOutcome> {
     match exchange_raw(displaced, target)? {
         true => {
             sync_parent_dir(target);
-            Ok(())
+            // displaced 上现在是 target 换回前的内容，由调用方核对并清理
+            Ok(RestoreOutcome::Swapped)
         }
         // 首次交换成功过、恢复却报不支持：同一文件系统上不应发生，如实报错
         false => Err(std::io::Error::new(
@@ -245,7 +261,7 @@ fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn restore_swapped_raw(_displaced: &Path, _target: &Path) -> std::io::Result<()> {
+fn restore_swapped_raw(_displaced: &Path, _target: &Path) -> std::io::Result<RestoreOutcome> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "当前平台不支持交换式恢复",
@@ -305,7 +321,7 @@ fn commit_swapped_raw(staged: &Path, target: &Path) -> std::io::Result<Swapped> 
 }
 
 #[cfg(windows)]
-fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<()> {
+fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<RestoreOutcome> {
     let ok = unsafe {
         ReplaceFileW(
             wide(target).as_ptr(),
@@ -318,7 +334,8 @@ fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<()> {
     };
     if ok != 0 {
         sync_parent_dir(target);
-        Ok(())
+        // backup 文件已被 ReplaceFileW 消耗，不再存在
+        Ok(RestoreOutcome::Restored)
     } else {
         Err(std::io::Error::last_os_error())
     }
@@ -421,15 +438,22 @@ mod tests {
                     "被替换版本必须完整落在 displaced 上"
                 );
                 // 撤销：displaced 内容换回 target
-                restore_swapped(&displaced, &target).unwrap();
+                let outcome = restore_swapped(&displaced, &target).unwrap();
                 assert_eq!(std::fs::read_to_string(&target).unwrap(), "磁盘上的旧版本");
-                // unix：displaced（= staged 路径）此刻持有我们的新内容，由调用方清理
-                if displaced.exists() {
-                    assert_eq!(
-                        std::fs::read_to_string(&displaced).unwrap(),
-                        "要提交的新内容"
-                    );
-                    std::fs::remove_file(&displaced).unwrap();
+                // 平台语义自洽：unix 交换 → displaced 持有我们的新内容（调用
+                // 方清理）；Windows ReplaceFileW → 备份文件被消耗、不存在
+                match outcome {
+                    RestoreOutcome::Swapped => {
+                        assert!(displaced.exists(), "unix 交换后 displaced 应仍在");
+                        assert_eq!(
+                            std::fs::read_to_string(&displaced).unwrap(),
+                            "要提交的新内容"
+                        );
+                        std::fs::remove_file(&displaced).unwrap();
+                    }
+                    RestoreOutcome::Restored => {
+                        assert!(!displaced.exists(), "Windows 换回后备份应已被消耗");
+                    }
                 }
             }
             Swapped::Unsupported => {
