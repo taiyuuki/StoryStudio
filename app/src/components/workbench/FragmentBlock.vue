@@ -66,7 +66,7 @@ watch(revealPending, req => {
     }
     const v = view.value
     if (!v) return
-    if (!revealQuote(v, req.quote, req.occurrence)) {
+    if (!revealQuote(v, req.quote, req.occurrence, req.range)) {
 
         // 引文已改写匹配不上：退回段首定位
         v.dispatch({ selection: { anchor: 0 }, effects: EditorView.scrollIntoView(0, { y: 'center' }) })

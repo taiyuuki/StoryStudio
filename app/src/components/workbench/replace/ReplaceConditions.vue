@@ -22,30 +22,51 @@ function onQueryEnter(): void {
 }
 
 // ── 范围选项：全书之外，后三项按当前场景在 workspace 里的归属解析。
-//    章节 ID 从 ws.chapters 找；卷序号在 ChapterDto 里没有（解析不到的项不显示） ──
+//    章节 ID 从 ws.chapters 找；卷序号用 ChapterDto.volumeOrder（0 / 缺失 = 未分卷，
+//    不显示）。store 里已选的 scope 指向的场景 / 章节 / 卷若不在上面这些「按当前
+//    路由推导」的选项里（例如选了「当前场景」后又切了场景），追加一个标出其标题
+//    的显式选项，让 select 的显示与 store 实际请求的范围一致 ──
 interface ScopeOption {
     key:   string
     label: string
     scope: ReplaceScopeDto
 }
 
+const sameScope = (a: ReplaceScopeDto, b: ReplaceScopeDto): boolean =>
+    JSON.stringify(a) === JSON.stringify(b)
+
 const scopeOptions = computed<ScopeOption[]>(() => {
     const options: ScopeOption[] = [{ key: 'all', label: '全书', scope: { kind: 'all' } }]
     const scene = workspace.scene
-    if (!scene) return options
-
-    options.push({ key: 'scene', label: '当前场景', scope: { kind: 'scene', id: scene.id } })
-    const chapter = workspace.ws?.chapters.find(c => c.id === scene.chapterId)
-    if (chapter) {
-        options.push({ key: 'chapter', label: '当前章节', scope: { kind: 'chapter', id: chapter.id } })
-        const order = (chapter as typeof chapter & { volumeOrder?: number }).volumeOrder
-        if (order !== undefined) {
-            options.push({
-                key:   'volume',
-                label: order === 0 ? '所在卷（未分卷）' : `所在卷（第${order}卷）`,
-                scope: { kind: 'volume', order },
-            })
+    if (scene) {
+        options.push({ key: 'scene', label: '当前场景', scope: { kind: 'scene', id: scene.id } })
+        const chapter = workspace.ws?.chapters.find(c => c.id === scene.chapterId)
+        if (chapter) {
+            options.push({ key: 'chapter', label: '当前章节', scope: { kind: 'chapter', id: chapter.id } })
+            const { volumeOrder } = chapter
+            if (typeof volumeOrder === 'number' && volumeOrder > 0) {
+                options.push({
+                    key:   'volume',
+                    label: `所在卷（第${volumeOrder}卷）`,
+                    scope: { kind: 'volume', order: volumeOrder },
+                })
+            }
         }
+    }
+
+    const cur = replace.scope
+    if (cur.kind === 'scene' && !options.some(o => sameScope(o.scope, cur))) {
+        const title = workspace.ws?.chapters
+            .flatMap(c => c.scenes)
+            .find(s => s.id === cur.id)?.title
+        options.push({ key: 'held-scene', label: `场景：${title ?? cur.id}`, scope: cur })
+    }
+    else if (cur.kind === 'chapter' && !options.some(o => sameScope(o.scope, cur))) {
+        const title = workspace.ws?.chapters.find(c => c.id === cur.id)?.title
+        options.push({ key: 'held-chapter', label: `章节：${title ?? cur.id}`, scope: cur })
+    }
+    else if (cur.kind === 'volume' && !options.some(o => sameScope(o.scope, cur))) {
+        options.push({ key: 'held-volume', label: `卷：第${cur.order}卷`, scope: cur })
     }
 
     return options

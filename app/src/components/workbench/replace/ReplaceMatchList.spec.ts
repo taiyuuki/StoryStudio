@@ -6,7 +6,8 @@
 // replaced 的卡片「替换后无变化」且勾选禁用；首批 60 条 + 「显示更多」（剩余数
 // 正确，长清单不整树渲染）；↑ / ↓ 移动当前条并把未渲染的目标扩页滚到位；Space
 // 切换当前条勾选；Enter 收起工作台 → selectScene → requestFragmentReveal（matched
-// 作引文）；staleFragmentIds 命中的卡片标「预览后有变化」；勾选单条不重建卡片
+// 作引文，带该条的 start/end 精确区间）；staleFragmentIds 命中的卡片标「预览后有
+// 变化」；勾选单条不重建卡片
 // 节点（keyed 复用）。
 import { expect, it, onTestFinished, vi } from 'vitest'
 
@@ -165,7 +166,7 @@ it('Space 切换当前条勾选；点击卡片移动当前条', async() => {
     expect(String(card('fr_3#0')!.props.class).split(/\s+/)).toContain('is-current')
 })
 
-it('Enter 定位正文：收起工作台 → selectScene → 引文高亮（matched 作引文）', async() => {
+it('Enter 定位正文：收起工作台 → selectScene → 按命中区间精确高亮（matched 作引文）', async() => {
     const { listEl, replace, ui, workspace } = await mountList()
 
     const selectScene = vi.spyOn(workspace, 'selectScene')
@@ -175,7 +176,10 @@ it('Enter 定位正文：收起工作台 → selectScene → 引文高亮（matc
     await settle()
 
     expect(selectScene).toHaveBeenCalledWith('sc_1_1')
-    expect(reveal.requestFragmentReveal).toHaveBeenCalledWith('fr_1', '旧城')
+
+    // 直接定位同片段第 3 个相同命中：请求携带该条的精确区间（字节偏移）
+    const m = replace.plan!.matches.find(x => x.id === 'fr_1#1')!
+    expect(reveal.requestFragmentReveal).toHaveBeenCalledWith('fr_1', '旧城', { start: m.start, end: m.end })
     expect(ui.replaceOpen).toBe(false)
 })
 
