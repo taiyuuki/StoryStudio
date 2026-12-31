@@ -21,8 +21,13 @@ const ui = useUiStore()
 // 正文独立于场景镜像，草稿随输入交给 store 管理，切回时取回最新版本
 const doc = ref(store.draftFor(props.fragment.id)?.local ?? props.fragment.text)
 
+// 全书替换 / 撤销批量落盘后的外部重置代数：代数一变，外部文本重置撤销栈，
+// Ctrl/Cmd+Z 不会把替换前的正文写回去（妙笔改写等代数不变的外部写入不受影响）
+const externalReset = computed(() => store.externalEpochOf(props.fragment.id))
+
 const { container, view, create } = useCodeMirror({
     doc,
+    externalReset,
     onChange: text => {
         doc.value = text
         store.editFragment(props.fragment.id, text)

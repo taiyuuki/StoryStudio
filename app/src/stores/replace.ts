@@ -335,6 +335,7 @@ export const useReplaceStore = defineStore('replace', () => {
         scope.value = { kind: 'all' }
         history.value = []
         historyError.value = ''
+        historyLoading.value = false
         busyBatchId.value = null
         executing.value = false
         previewing.value = false
@@ -504,21 +505,25 @@ export const useReplaceStore = defineStore('replace', () => {
         }
     }
 
-    /** 撤销 / 恢复的共同流程：先取详情拿到受影响片段 → 记外部重置代数 → 发请求
-     *  → 成功后主动刷新。冲突与失败时盘面未变，撤掉标记 */
+    /** 撤销 / 恢复的共同流程：先占住互斥 → 取详情拿到受影响片段 → 记外部重置
+     *  代数 → 发请求 → 成功后主动刷新。冲突与失败时盘面未变，撤掉标记 */
     async function applyBatchOperation<T extends RecoverOutcomeDto | UndoOutcomeDto>(
         batchId: string,
         request: (project: string) => Promise<T>,
     ): Promise<T | null> {
         const project = workspace.root
         if (!project || busyBatchId.value) return null
-        const sessionAtCall = epoch
-        const detail = await loadBatchDetail(batchId)
-        if (!detail || workspace.root !== project || sessionAtCall !== epoch) return null
-        const affected = detail.fragments.map(f => f.fragmentId)
+
+        // busyBatchId 是在途互斥：取详情有 await 窗口，若等详情回来才占锁，
+        // 第二次调用能从窗口里溜进去，两笔撤销 / 恢复同时发出（回执互相覆盖）
         busyBatchId.value = batchId
-        workspace.armExternalReset(affected)
+        const sessionAtCall = epoch
+        let affected: string[] = []
         try {
+            const detail = await loadBatchDetail(batchId)
+            if (!detail || workspace.root !== project || sessionAtCall !== epoch) return null
+            affected = detail.fragments.map(f => f.fragmentId)
+            workspace.armExternalReset(affected)
             const outcome = await request(project)
             if (workspace.root !== project || sessionAtCall !== epoch) return null
             if (outcome.status === 'undone' || outcome.status === 'recovered') {

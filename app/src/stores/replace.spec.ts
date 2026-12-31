@@ -1,0 +1,767 @@
+// 全书查找替换状态仓库 — 条件 / 预览 / 选择 / 执行 / 撤销恢复的编排回归
+//
+// 真实 Pinia（workspace + replace + ui，走真实 openRoot），在 Tauri 边界
+// mock invoke，预览 / 执行 / 撤销 / 详情用可手动放行的 promise 控制回执时序
+// （写法同 stores/review.spec.ts）。每个用例结束销毁 Pinia：store 的
+// watcher 不随用例结束停止，留着会串场。
+import { createPinia, disposePinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const bridge = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }))
+
+// ui store 在模块加载期就读 localStorage（persist 配置）：必须先于 import 打桩
+const stubs = vi.hoisted(() => {
+    const storage = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+        getItem:    (key: string) => storage.get(key) ?? null,
+        setItem:    (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+        clear:      () => storage.clear(),
+    })
+
+    return storage
+})
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: bridge.listen }))
+vi.mock('element-plus', () => ({
+    ElMessage:    { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
+    ElMessageBox: {},
+}))
+vi.mock('./book', () => ({ useBookStore: () => ({ running: false }) }))
+
+import { useReplaceStore } from './replace'
+import { useWorkspaceStore } from './workspace'
+import type {
+    BatchFragmentDto,
+    BatchSummaryDto,
+    PlanFragmentDto,
+    PlanMatchDto,
+    PlanSummaryDto,
+    ReplacePlanDto,
+    WorkspaceDto,
+} from '@/api/backend'
+
+let pinia: ReturnType<typeof createPinia>
+
+// ── 数据构造 ────────────────────────────────────────────
+
+const OPTS = { query: '旧', replacement: '新', caseSensitive: false, regex: false }
+
+function frag(o: Partial<PlanFragmentDto> = {}): PlanFragmentDto {
+    return {
+        fragmentId:   'f_01',
+        sceneId:      'sc_01',
+        sceneTitle:   '甲',
+        sceneNo:      1,
+        chapterId:    'ch_01',
+        chapterTitle: '一章',
+        chapterNo:    1,
+        volumeOrder:  1,
+        volumeName:   '一卷',
+        fingerprint:  `fp_${o.fragmentId ?? 'f_01'}`,
+        matchCount:   1,
+        changes:      true,
+        ...o,
+    }
+}
+
+function hit(fragmentId: string, ordinal: number, o: Partial<PlanMatchDto> = {}): PlanMatchDto {
+    return {
+        id:            `${fragmentId}#${ordinal}`,
+        fragmentId,
+        ordinal,
+        start:         ordinal,
+        end:           ordinal + 1,
+        matched:       '旧',
+        replaced:      '新',
+        contextBefore: '前',
+        contextAfter:  '后',
+        ...o,
+    }
+}
+
+function plan(fragments: PlanFragmentDto[], matches: PlanMatchDto[], o: Partial<ReplacePlanDto> = {}): ReplacePlanDto {
+    const summary: PlanSummaryDto = {
+        totalMatches:        matches.length,
+        matchedFragments:    fragments.length,
+        changedFragments:    fragments.filter(f => f.changes).length,
+        scenes:              new Set(fragments.map(f => f.sceneId)).size,
+        chapters:            new Set(fragments.map(f => f.chapterId)).size,
+        volumes:             new Set(fragments.map(f => f.volumeOrder).filter(v => v > 0)).size,
+        unchangedFragments:  fragments.filter(f => !f.changes).length,
+        unreadableFragments: 0,
+    }
+
+    return {
+        planId:      'p_1',
+        projectRoot: '/book',
+        bookId:      'b',
+        createdMs:   1,
+        options:     { ...OPTS },
+        scope:       { kind: 'all' },
+        summary,
+        fragments,
+        matches,
+        unreadable:  [],
+        planHash:    'hash',
+        ...o,
+    }
+}
+
+function batch(o: Partial<BatchSummaryDto> = {}): BatchSummaryDto {
+    return {
+        id:               'b_1',
+        kind:             'replace',
+        createdMs:        1,
+        finishedMs:       2,
+        state:            'applied',
+        options:          { ...OPTS },
+        scope:            { kind: 'all' },
+        totalMatches:     1,
+        totalFragments:   1,
+        writtenFragments: 1,
+        chapters:         1,
+        message:          null,
+        undoneBy:         null,
+        undoes:           null,
+        ...o,
+    }
+}
+
+const batchFragment = (fragmentId: string, o: Partial<BatchFragmentDto> = {}): BatchFragmentDto => ({
+    fragmentId,
+    sceneId:      'sc_01',
+    chapterId:    'ch_01',
+    chapterTitle: '一章',
+    matchCount:   1,
+    status:       'written',
+    ...o,
+})
+
+// ── 桥接：预览 / 执行 / 撤销恢复 / 详情手动放行，其余按 openRoot 真实路径 ──
+
+interface Gate { resolve: (v: unknown) => void, reject: (e: unknown) => void }
+
+let previews: Gate[] = []
+let executes: Gate[] = []
+let ops: Gate[] = []
+let details: Gate[] = []
+let writes: Gate[] = []
+
+const pend = (queue: Gate[]): Promise<unknown> =>
+    new Promise((resolve, reject) => { queue.push({ resolve, reject }) })
+
+const workspaceDto = (root: string): WorkspaceDto => ({
+    root,
+    name:           '书',
+    author:         null,
+    language:       null,
+    bookId:         'b',
+    bookTitle:      '书',
+    chapters:       [{ id: 'ch_01', title: '一章', scenes: [{ id: 'sc_01', chapterId: 'ch_01', title: '甲', pov: null, mood: null, summary: null, fragmentCount: 2, wordCount: 2 }] }],
+    entities:       [],
+    relations:      [],
+    threads:        [],
+    unresolvedRefs: [],
+    totalWords:     2,
+})
+
+const sceneDto = (sceneId: string) => ({
+    id:                  sceneId,
+    chapterId:           'ch_01',
+    chapterTitle:        '一章',
+    title:               '甲',
+    pov:                 null,
+    mood:                null,
+    function:            null,
+    summary:             null,
+    storyTime:           null,
+    unreadableFragments: [],
+    fragments:           [
+        { id: 'f_01', text: 'A\n', anchors: [], wordCount: 1 },
+        { id: 'f_02', text: 'B\n', anchors: [], wordCount: 1 },
+    ],
+})
+
+const invokeCalls = (cmd: string) => bridge.invoke.mock.calls.filter(([c]) => c === cmd)
+
+/** 新会话：走真实 openRoot（正文片段 f_01 / f_02，章节树 sc_01 一幕） */
+async function boot(root = '/book') {
+    pinia = createPinia()
+    setActivePinia(pinia)
+    previews = []
+    executes = []
+    ops = []
+    details = []
+    writes = []
+    bridge.invoke.mockReset()
+    bridge.invoke.mockImplementation((cmd: string, args: Record<string, any> = {}) => {
+        switch (cmd) {
+            case 'open_project':
+            case 'refresh_workspace':
+                return Promise.resolve(workspaceDto(args.root ?? root))
+            case 'get_scene':
+                return Promise.resolve(sceneDto(args.sceneId))
+            case 'compile_project':
+                return new Promise(() => {}) // 挂起：编译回执与本仓库无关
+            case 'list_ignored_diagnostics':
+                return Promise.resolve({ entries: [], suppressedCount: 0 })
+            case 'mcp_server_status':
+                return Promise.resolve({ running: false })
+            case 'watch_start':
+                return Promise.resolve({ state: 'running', root: args.root, attempt: 0, reason: null })
+            case 'watch_stop':
+            case 'stats_sync_clock':
+                return Promise.resolve(undefined)
+            case 'deleted_fragments':
+                return Promise.resolve([])
+            case 'stats_summary':
+                return Promise.resolve({ dailyGoal: 0, today: { manual: 0, ai: 0 }, streakDays: 0, recentDays: [], total: { manual: 0, ai: 0 } })
+            case 'scene_words_for_fragments':
+                return Promise.resolve({ scenes: [], unknownFragmentIds: [], unreadableFragmentIds: [] })
+            case 'write_fragment':
+                return pend(writes)
+            case 'replace_preview':
+                return pend(previews)
+            case 'replace_execute':
+                return pend(executes)
+            case 'replace_undo':
+            case 'replace_recover':
+                return pend(ops)
+            case 'replace_batch_detail':
+                return pend(details)
+            case 'replace_batches':
+                return Promise.resolve([])
+            default:
+                return Promise.reject(new Error(`unexpected command: ${cmd}`))
+        }
+    })
+    await useWorkspaceStore().openRoot(root)
+    await vi.advanceTimersByTimeAsync(0)
+
+    return { ws: useWorkspaceStore(), r: useReplaceStore() }
+}
+
+/** 预览一发落地：条件设好后走防抖自动预览，回执用给定计划放行 */
+async function previewLand(
+    r: ReturnType<typeof useReplaceStore>,
+    p: ReplacePlanDto,
+    conditions?: Parameters<typeof useReplaceStore.prototype.setConditions>[0],
+) {
+    r.setConditions(conditions ?? { query: '旧', replacement: '新' })
+    await vi.advanceTimersByTimeAsync(400)
+    previews[previews.length - 1]!.resolve(p)
+    await vi.advanceTimersByTimeAsync(0)
+}
+
+beforeEach(() => {
+    vi.useFakeTimers()
+    stubs.clear()
+    vi.stubGlobal('localStorage', {
+        getItem:    (key: string) => stubs.get(key) ?? null,
+        setItem:    (key: string, value: string) => stubs.set(key, value),
+        removeItem: (key: string) => stubs.delete(key),
+        clear:      () => stubs.clear(),
+    })
+    vi.stubGlobal('document', { documentElement: { classList: { remove: vi.fn(), add: vi.fn() } } })
+})
+
+afterEach(() => {
+    disposePinia(pinia)
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+})
+
+// ── 条件与预览 ──────────────────────────────────────────
+
+describe('条件变化与预览', () => {
+    it('条件一变立即失效（计划 / 勾选清空、过期复位），防抖后自动重预览恰一次', async() => {
+        const { r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+        expect(r.plan?.planId).toBe('p_1')
+        expect(r.selectedIds.has('f_01#0')).toBe(true)
+        expect(r.currentId).toBe('f_01#0')
+
+        r.setConditions({ query: '旧二' })
+        expect(r.plan).toBeNull()
+        expect(r.selectedIds.size).toBe(0)
+        expect(r.stale).toBe(false)
+        expect(r.currentId).toBeNull()
+
+        await vi.advanceTimersByTimeAsync(400)
+        expect(previews.length).toBe(2) // 恰一次
+        expect(r.previewing).toBe(true)
+        previews[1]!.resolve(plan([frag()], [hit('f_01', 0)], { planId: 'p_2' }))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.plan?.planId).toBe('p_2')
+        expect(r.previewError).toBe('')
+        await vi.advanceTimersByTimeAsync(1000)
+        expect(previews.length).toBe(2) // 不再多发
+    })
+
+    it('预览参数与条件、范围逐字段对应', async() => {
+        const { r } = await boot()
+        r.setConditions({ query: '龙', replacement: '凤', caseSensitive: true, regex: true })
+        r.setScope({ kind: 'chapter', id: 'ch_01' })
+        await vi.advanceTimersByTimeAsync(400)
+        expect(bridge.invoke).toHaveBeenCalledWith('replace_preview', {
+            root:    '/book',
+            options: { query: '龙', replacement: '凤', caseSensitive: true, regex: true },
+            scope:   { kind: 'chapter', id: 'ch_01' },
+        })
+    })
+
+    it('查找内容为空不预览（防抖后也不发）', async() => {
+        const { r } = await boot()
+        r.setConditions({ query: '   ' })
+        await vi.advanceTimersByTimeAsync(1000)
+        expect(previews.length).toBe(0)
+        expect(r.previewing).toBe(false)
+        await r.runPreview() // 手动触发同样不查空内容
+        expect(previews.length).toBe(0)
+    })
+
+    it('预览失败：错误落地、计划为空；等待期间条件又变则旧回执丢弃', async() => {
+        const { r } = await boot()
+        r.setConditions({ query: '(' })
+        await vi.advanceTimersByTimeAsync(400)
+        previews[0]!.reject(new Error('正则表达式无效：缺少右括号'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.previewError).toContain('缺少右括号')
+        expect(r.plan).toBeNull()
+        expect(r.previewing).toBe(false)
+
+        // 逆序回执：先发 A 后改条件发 B，A 的回执不落地
+        r.setConditions({ query: 'A' })
+        await vi.advanceTimersByTimeAsync(400)
+        r.setConditions({ query: 'B' })
+        await vi.advanceTimersByTimeAsync(400)
+        previews[2]!.resolve(plan([frag()], [hit('f_01', 0)], { planId: 'p_b' })) // B 先回
+        await vi.advanceTimersByTimeAsync(0)
+        previews[1]!.resolve(plan([frag()], [hit('f_01', 0)], { planId: 'p_a' })) // A 后回
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.plan?.planId).toBe('p_b')
+        expect(r.previewError).toBe('')
+    })
+})
+
+// ── 会话切换（真实 openRoot：换项目 / 同路径重开） ─────────
+
+describe('会话切换', () => {
+    it('同路径重开：条件、范围、计划、勾选、历史全部重置', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)], { planId: 'p_1' }))
+        r.setScope({ kind: 'chapter', id: 'ch_01' })
+        await r.loadHistory()
+        void invokeCalls('replace_batches') // 只发不记，重置断言看 history 本身
+
+        await ws.openRoot('/book') // 同一路径重开
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.query).toBe('')
+        expect(r.replacement).toBe('')
+        expect(r.scope).toEqual({ kind: 'all' })
+        expect(r.plan).toBeNull()
+        expect(r.selectedIds.size).toBe(0)
+        expect(r.history).toEqual([])
+        expect(r.canExecute).toBe(false)
+    })
+
+    it('换项目：条件重置；在途预览 / 执行的回执不落地', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)], { planId: 'p_1' }))
+        const ex = r.execute() // 执行在途
+        expect(executes.length).toBe(1)
+        r.setConditions({ query: 'B' })
+        await vi.advanceTimersByTimeAsync(400) // 预览 2 在途（换书前发起）
+
+        const opening = ws.openRoot('/book2')
+        await opening
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.query).toBe('')
+
+        executes[0]!.resolve({ status: 'applied', batch: batch(), changedFragmentIds: ['f_01'] })
+        previews[previews.length - 1]!.resolve(plan([frag()], [hit('f_01', 0)], { planId: 'p_old' }))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await ex).toBeNull() // 执行回执丢弃
+        expect(r.lastOutcome).toBeNull()
+        expect(r.plan).toBeNull() // 预览回执同样不落地
+        expect(ws.externalEpochOf('f_01')).toBe(0) // 批量写入标记随会话清掉
+    })
+
+    it('在途撤销（详情还没回来）：换会话后详情回执不再发撤销请求', async() => {
+        const { ws, r } = await boot()
+        const undoing = r.undo('b_1')
+        expect(r.busyBatchId).toBe('b_1')
+
+        await ws.openRoot('/book2')
+        details[0]!.resolve({ summary: batch(), fragments: [batchFragment('f_01')] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await undoing).toBeNull()
+        expect(ops.length).toBe(0) // 没有发出撤销请求
+        expect(r.busyBatchId).toBeNull()
+    })
+})
+
+// ── 草稿阻止 ────────────────────────────────────────────
+
+describe('本地草稿阻止执行', () => {
+    it('未保存草稿阻止：block 有值、canExecute false、文案正确', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+        expect(r.canExecute).toBe(true)
+
+        ws.editFragment('f_01', '改过的草稿')
+        expect(r.block?.ids).toEqual(['f_01'])
+        expect(r.block?.states.f_01).toBe('dirty')
+        expect(r.blockReason).toContain('未保存的修改')
+        expect(r.canExecute).toBe(false)
+    })
+
+    it('保存中 / 冲突分别给出对应文案', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+
+        ws.editFragment('f_01', '保存中')
+        await vi.advanceTimersByTimeAsync(800) // 防抖到点提交，写回执挂起
+        expect(r.block?.states.f_01).toBe('saving')
+        expect(r.blockReason).toContain('正在保存')
+
+        writes[0]!.resolve({ status: 'conflict', disk: '盘面被改过' })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.block?.states.f_01).toBe('conflict')
+        expect(r.blockReason).toContain('冲突')
+    })
+
+    it('保存失败（error）同样阻止并给出未保存文案', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+
+        ws.editFragment('f_01', '保存失败的稿')
+        await vi.advanceTimersByTimeAsync(800)
+        writes[0]!.reject(new Error('磁盘写失败'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.block?.states.f_01).toBe('error')
+        expect(r.blockReason).toContain('未保存的修改')
+    })
+
+    it('不受影响的片段有草稿不阻止；取消勾选该片段后不再阻止', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+
+        ws.editFragment('f_02', '计划外片段的草稿') // f_02 不在计划里
+        expect(r.block).toBeNull()
+        expect(r.canExecute).toBe(true)
+
+        await previewLand(r, plan([frag(), frag({ fragmentId: 'f_02' })], [hit('f_01', 0), hit('f_02', 0)], { planId: 'p_2' }))
+        expect(r.block?.ids).toEqual(['f_02']) // 只有计划内且有草稿的片段阻止
+        r.toggleMatch('f_02#0', false)
+        expect(r.block).toBeNull()
+        expect(r.canExecute).toBe(true)
+    })
+
+    it('组词期间受影响片段被阻止；结束（未改动）后草稿消失不再阻止', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+
+        const finish = ws.beginComposition('f_01', 'A\n')
+        expect(r.block?.ids).toEqual(['f_01'])
+        expect(r.canExecute).toBe(false)
+
+        finish('A\n') // 组词结束，文本与基线相同 → 草稿撤销
+        expect(r.block).toBeNull()
+        expect(r.canExecute).toBe(true)
+    })
+})
+
+// ── 执行 ────────────────────────────────────────────────
+
+describe('执行批量替换', () => {
+    it('不可执行时直接返回 null 且不发请求', async() => {
+        const { r } = await boot()
+        expect(await r.execute()).toBeNull()
+        expect(executes.length).toBe(0)
+
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+        r.selectNone()
+        expect(await r.execute()).toBeNull()
+        expect(executes.length).toBe(0)
+    })
+
+    it('全选传 matchIds null；发起前记代；成功后清计划、发字数同步、重拉历史', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+        const batchesCalls = () => invokeCalls('replace_batches').length
+        const before = batchesCalls()
+
+        const executing = r.execute()
+        expect(ws.externalEpochOf('f_01')).toBe(1) // 发起前已记代
+        expect(executes.length).toBe(1)
+        expect(bridge.invoke).toHaveBeenCalledWith('replace_execute', { root: '/book', planId: 'p_1', matchIds: null })
+
+        executes[0]!.resolve({ status: 'applied', batch: batch(), changedFragmentIds: ['f_01'] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await executing).toMatchObject({ status: 'applied' })
+        expect(r.lastOutcome?.status).toBe('applied')
+        expect(r.plan).toBeNull() // 计划已消耗
+        expect(r.selectedIds.size).toBe(0)
+        expect(ws.externalEpochOf('f_01')).toBe(1) // 已写片段的代数保留，等编辑器消耗
+
+        // afterExternalBatchWrite → routeFsBatch：受影响场景重读 + 定向字数同步
+        expect(bridge.invoke).toHaveBeenCalledWith('scene_words_for_fragments', { root: '/book', fragmentIds: ['f_01'] })
+        expect(bridge.invoke).toHaveBeenCalledWith('get_scene', expect.objectContaining({ sceneId: 'sc_01' }))
+        expect(batchesCalls()).toBe(before + 1) // 历史重拉
+        expect(r.executing).toBe(false)
+    })
+
+    it('部分勾选传 ID 列表（全选标记失效）', async() => {
+        const { r } = await boot()
+        await previewLand(r, plan([frag(), frag({ fragmentId: 'f_02' })], [hit('f_01', 0), hit('f_02', 0)]))
+        r.toggleMatch('f_02#0', false)
+
+        const executing = r.execute()
+        expect(bridge.invoke).toHaveBeenCalledWith('replace_execute', { root: '/book', planId: 'p_1', matchIds: ['f_01#0'] })
+        executes[0]!.resolve({ status: 'applied', batch: batch(), changedFragmentIds: ['f_01'] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await executing).not.toBeNull()
+        expect(r.lastOutcome?.status).toBe('applied')
+    })
+
+    it('stale：标记过期与片段、撤掉代数、不可执行；条件一变即复位', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+
+        const executing = r.execute()
+        executes[0]!.resolve({ status: 'stale', changedFragmentIds: ['f_01'] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await executing).toMatchObject({ status: 'stale' })
+        expect(r.stale).toBe(true)
+        expect(r.staleFragmentIds).toEqual(['f_01'])
+        expect(r.canExecute).toBe(false)
+        expect(ws.externalEpochOf('f_01')).toBe(0) // 一处未写，代数撤回
+
+        r.setConditions({ query: '再次' }) // 重新预览即复位
+        expect(r.stale).toBe(false)
+        expect(r.staleFragmentIds).toEqual([])
+    })
+
+    it('failed（已全部回滚）：盘面未变，撤掉代数并重拉历史', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+        const batchesCalls = () => invokeCalls('replace_batches').length
+        const before = batchesCalls()
+
+        const executing = r.execute()
+        executes[0]!.resolve({ status: 'failed', batch: batch({ state: 'rolledBack' }), message: '写入失败' })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await executing).toMatchObject({ status: 'failed' })
+        expect(r.lastOutcome?.status).toBe('failed')
+        expect(r.stale).toBe(false)
+        expect(ws.externalEpochOf('f_01')).toBe(0)
+        expect(batchesCalls()).toBe(before + 1)
+    })
+
+    it('failed（需人工恢复）：已写片段的代数保留给监听到的正文变化去消耗', async() => {
+        const { ws, r } = await boot()
+        await previewLand(r, plan([frag()], [hit('f_01', 0)]))
+
+        const executing = r.execute()
+        executes[0]!.resolve({ status: 'failed', batch: batch({ state: 'failedPartial' }), message: '第 2 个片段失败' })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await executing).toMatchObject({ status: 'failed' })
+        expect(r.lastOutcome?.status).toBe('failed')
+        expect(ws.externalEpochOf('f_01')).toBe(1) // f_01 已写入，标记保留
+    })
+})
+
+// ── 撤销 / 恢复 ─────────────────────────────────────────
+
+describe('撤销与恢复', () => {
+    const detail = { summary: batch(), fragments: [batchFragment('f_01'), batchFragment('f_02')] }
+
+    it('撤销成功：先取详情 → 记代 → 请求；回执后同步已写片段、撤未写片段、清结果、重拉历史', async() => {
+        const { ws, r } = await boot()
+        const batchesCalls = () => invokeCalls('replace_batches').length
+        const before = batchesCalls()
+
+        const undoing = r.undo('b_1')
+        expect(r.busyBatchId).toBe('b_1')
+        details[0]!.resolve(detail)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(ws.externalEpochOf('f_01')).toBe(1) // 详情回来后才记代
+        expect(bridge.invoke).toHaveBeenCalledWith('replace_undo', { root: '/book', batchId: 'b_1' })
+
+        ops[0]!.resolve({ status: 'undone', batch: batch({ kind: 'undo' }), undoBatchId: 'b_2', changedFragmentIds: ['f_01'] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await undoing).toMatchObject({ status: 'undone' })
+        expect(ws.externalEpochOf('f_01')).toBe(1) // 已回写片段保留
+        expect(ws.externalEpochOf('f_02')).toBe(0) // 未动片段撤回
+        expect(r.lastOutcome).toBeNull()
+        expect(r.busyBatchId).toBeNull()
+        expect(bridge.invoke).toHaveBeenCalledWith('scene_words_for_fragments', { root: '/book', fragmentIds: ['f_01'] })
+        expect(batchesCalls()).toBe(before + 1)
+    })
+
+    it('撤销冲突 / 失败：代数全部撤掉、历史重拉、结果不落地', async() => {
+        const { ws, r } = await boot()
+        const undoing = r.undo('b_1')
+        details[0]!.resolve(detail)
+        await vi.advanceTimersByTimeAsync(0)
+        ops[0]!.resolve({ status: 'conflict', conflicts: [{ fragmentId: 'f_01', sceneId: 'sc_01', chapterTitle: '一章', reason: '内容已被修改' }], message: '盘面不一致' })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await undoing).toMatchObject({ status: 'conflict' })
+        expect(ws.externalEpochOf('f_01')).toBe(0)
+        expect(ws.externalEpochOf('f_02')).toBe(0)
+        expect(r.lastOutcome).toBeNull()
+        expect(r.busyBatchId).toBeNull()
+    })
+
+    it('恢复：action 透传，成功回执走与撤销相同的同步路径', async() => {
+        const { ws, r } = await boot()
+        const recovering = r.recover('b_1', 'rollback')
+        expect(bridge.invoke).toHaveBeenCalledWith('replace_batch_detail', { root: '/book', batchId: 'b_1' })
+        details[0]!.resolve(detail)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(bridge.invoke).toHaveBeenCalledWith('replace_recover', { root: '/book', batchId: 'b_1', action: 'rollback' })
+        ops[0]!.resolve({ status: 'recovered', batch: batch({ state: 'rolledBack' }), changedFragmentIds: ['f_01'] })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await recovering).toMatchObject({ status: 'recovered' })
+        expect(ws.externalEpochOf('f_01')).toBe(1)
+        expect(ws.externalEpochOf('f_02')).toBe(0)
+    })
+
+    it('在途互斥：详情在途或请求在途时第二次调用返回 null', async() => {
+        const { r } = await boot()
+        const first = r.undo('b_1') // 详情在途
+        expect(await r.undo('b_1')).toBeNull()
+
+        details[0]!.resolve(detail)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await r.undo('b_1')).toBeNull() // 请求在途
+        expect(ops.length).toBe(1)
+
+        ops[0]!.resolve({ status: 'undone', batch: batch(), undoBatchId: 'b_2', changedFragmentIds: ['f_01'] })
+        await vi.advanceTimersByTimeAsync(0)
+        await first
+        expect(r.busyBatchId).toBeNull()
+    })
+})
+
+// ── 选择 / 游标 / 分布树 / 影响范围 ────────────────────────
+
+describe('选择、游标与分布树', () => {
+    const frags = [
+        frag({ fragmentId: 'f_1', sceneId: 'sc_a', sceneNo: 1, chapterId: 'c_1', chapterTitle: '一章', chapterNo: 2, volumeOrder: 1, volumeName: '一卷', matchCount: 2 }),
+        frag({ fragmentId: 'f_2', sceneId: 'sc_b', sceneNo: 1, chapterId: 'c_2', chapterTitle: '二章', chapterNo: 1, volumeOrder: 2, volumeName: '二卷', matchCount: 1, changes: false }),
+        frag({ fragmentId: 'f_3', sceneId: 'sc_c', sceneNo: 1, chapterId: 'c_3', chapterTitle: '三章', chapterNo: 3, volumeOrder: 0, volumeName: null, matchCount: 1 }),
+    ]
+    const ms = [hit('f_1', 0), hit('f_1', 1), hit('f_2', 0), hit('f_3', 0)]
+
+    it('groups：卷序号升序、未分卷殿后，卷 → 章 → 片段的计数正确', async() => {
+        const { r } = await boot()
+        await previewLand(r, plan(frags, ms))
+
+        const g = r.groups
+        expect(g.map(v => v.label)).toEqual(['一卷', '二卷', '未分卷'])
+        expect(g.map(v => v.order)).toEqual([1, 2, 0])
+        expect(g[0]!.total).toBe(2)
+        expect(g[0]!.selected).toBe(2)
+        expect(g[0]!.changes).toBe(2)
+        expect(g[0]!.children[0]!.label).toBe('第2章 一章')
+        expect(g[0]!.children[0]!.children[0]!.label).toBe('甲 · 第1场')
+        expect(g[0]!.children[0]!.children[0]!.selected).toBe(2)
+        expect(g[1]!.children[0]!.children[0]!.changes).toBe(0) // changes=false 片段不进写入范围
+        expect(g[2]!.label).toBe('未分卷')
+    })
+
+    it('impact：只计被选中且 changes = true 的命中 / 片段 / 章', async() => {
+        const { r } = await boot()
+        await previewLand(r, plan(frags, ms))
+        expect(r.impact).toEqual({ matches: 3, fragments: 2, chapters: 2 })
+
+        r.toggleMatch('f_1#0', false)
+        expect(r.impact).toEqual({ matches: 2, fragments: 2, chapters: 2 })
+        r.selectNone()
+        r.toggleMatch('f_2#0') // 只勾 changes=false 的片段 → 无法执行
+        expect(r.impact.matches).toBe(0)
+        expect(r.canExecute).toBe(false)
+    })
+
+    it('toggleMatch / selectAll / selectNone / selectGroup 三级勾选', async() => {
+        const { r } = await boot()
+        await previewLand(r, plan(frags, ms))
+        expect(r.allSelected).toBe(true)
+        expect(r.selectedFragmentIds).toEqual(['f_1', 'f_2', 'f_3'])
+
+        r.toggleMatch('f_1#1')
+        expect(r.selectedIds.has('f_1#1')).toBe(false) // 已选 → 取消
+        r.toggleMatch('f_1#1', true)
+        expect(r.selectedIds.has('f_1#1')).toBe(true)
+
+        r.selectGroup('chapter', 'c_1', false)
+        expect(r.selectedFragmentIds).toEqual(['f_2', 'f_3'])
+        r.selectGroup('volume', '2', false)
+        r.selectGroup('volume', '2', true)
+        r.selectGroup('fragment', 'f_3', false)
+        expect(r.selectedFragmentIds).toEqual(['f_2'])
+        expect(r.selectedIds.has('f_2#0')).toBe(true)
+
+        r.selectAll()
+        expect(r.allSelected).toBe(true)
+        r.selectNone()
+        expect(r.selectedCount).toBe(0)
+    })
+
+    it('next / prev 端点语义：到头返回 false 且游标不动', async() => {
+        const { r } = await boot()
+        await previewLand(r, plan(frags, ms))
+        expect(r.currentId).toBe('f_1#0')
+        expect(r.currentIndex).toBe(0)
+
+        expect(r.prev()).toBe(false) // 已在第一条
+        expect(r.currentId).toBe('f_1#0')
+        expect(r.next()).toBe(true)
+        expect(r.currentId).toBe('f_1#1')
+        r.setCurrent(null)
+        expect(r.currentIndex).toBe(-1)
+        expect(r.next()).toBe(false) // 没有游标不动
+        r.setCurrent('f_3#0')
+        expect(r.next()).toBe(false) // 已在末条
+        expect(r.currentId).toBe('f_3#0')
+        expect(r.prev()).toBe(true)
+        expect(r.currentId).toBe('f_2#0')
+    })
+})
+
+// ── 性能护栏 ────────────────────────────────────────────
+
+describe('性能护栏', () => {
+    it('一万条匹配：groups / impact 计算与一次 toggleMatch 在 100ms 内完成', async() => {
+        const { r } = await boot()
+        const frags: PlanFragmentDto[] = []
+        const ms: PlanMatchDto[] = []
+        for (let fi = 0; fi < 100; fi++) {
+            frags.push(frag({
+                fragmentId:  `f_${fi}`,
+                sceneId:     `sc_${fi}`,
+                chapterId:   `c_${fi}`,
+                chapterNo:   fi + 1,
+                sceneNo:     1,
+                fingerprint: `fp_${fi}`,
+                matchCount:  100,
+            }))
+            for (let i = 0; i < 100; i++) ms.push(hit(`f_${fi}`, i))
+        }
+        await previewLand(r, plan(frags, ms))
+        expect(r.selectedCount).toBe(10000)
+
+        const t0 = performance.now()
+        void r.groups // 卷 → 章 → 片段整棵树
+        void r.impact
+        r.toggleMatch('f_50#7')
+        void r.groups
+        void r.impact
+        const elapsed = performance.now() - t0
+        expect(elapsed).toBeLessThan(100)
+    })
+})
