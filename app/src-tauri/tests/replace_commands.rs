@@ -1180,7 +1180,11 @@ fn recover_rollback_stops_on_external_swap_through_commands() {
         summary.id.clone(),
     ))
     .unwrap();
-    assert_eq!(detail.summary.state, BatchState::Applying, "不得报告整批成功");
+    assert_eq!(
+        detail.summary.state,
+        BatchState::Applying,
+        "不得报告整批成功"
+    );
     // 已回退到替换前内容的片段在 Applying 批次里按盘面推导为「未写入」（与从未写过
     // 不可区分，对续做 / 回退的判定也等价）；被换稿的那一个如实标为冲突
     assert_eq!(detail.fragments[0].status, FragmentBatchStatus::Pending);
