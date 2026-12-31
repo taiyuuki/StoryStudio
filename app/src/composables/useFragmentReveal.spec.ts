@@ -1,7 +1,11 @@
 // 审校报告/锚定待审命中定位 — 引文匹配纯逻辑单测
 import { describe, expect, it } from 'vitest'
-import type { EditorView } from '@codemirror/view'
+import { EditorState } from '@codemirror/state'
+import { Decoration, EditorView } from '@codemirror/view'
 import {
+    type RevealRange,
+    hitDecorations,
+    hitFlash,
     quoteRange,
     quoteRanges,
     requestFragmentFocus,
@@ -142,6 +146,73 @@ describe('revealQuote 带 range 的精确定位', () => {
         dispatched.length = 0
         expect(revealQuote(view, '摆的人', 0, { start: 999, end: 1100 })).toBe(true)
         expect(flashOf(dispatched[0]!).current).toEqual([0, 3])
+    })
+})
+
+// ── 高亮装饰（真实 EditorState 驱动 hitFlash 字段，替身 dispatch 与
+//    EditorView 形状兼容，写法同 useCodeMirror.reset.spec.ts 的台架） ──────
+
+interface MarkRow { from: number; to: number; cls: string }
+
+/** 驱动 revealQuote 并返回 dispatch 后落在文档上的高亮装饰（按文档序） */
+function revealMarks(text: string, quote: string, occurrence: number, range?: RevealRange): MarkRow[] {
+    let cur = EditorState.create({ doc: text, extensions: hitFlash })
+    const view = {
+        get state() { return cur },
+        dispatch: (spec: { selection?: { anchor: number }; effects?: unknown[] }) => {
+            cur = cur.update(spec as never).state
+        },
+    } as unknown as EditorView
+
+    expect(revealQuote(view, quote, occurrence, range)).toBe(true)
+    const marks: MarkRow[] = []
+    for (const set of cur.facet(EditorView.decorations)) {
+        if (typeof set === 'function') continue // 动态装饰来源：本字段 provide 的是静态 DecorationSet
+        set.between(0, text.length, (from, to, value) => {
+            marks.push({ from, to, cls: value.spec.class as string })
+        })
+    }
+
+    return marks
+}
+
+describe('高亮装饰：当前命中闪 flash、其余淡色 dim', () => {
+    const TEXT = '🌊雾夜🌙他推开门。他推开门。'
+
+    it('range 精确定位：精确区间带 cm-hit-flash，其余命中带 cm-hit-dim', () => {
+
+        // 修引用比较回退的用例：range 路径的 current 是新建数组，按引用比
+        // 永不相等 → 全部 dim、无 flash；按值比较后第二处必须闪
+        expect(revealMarks(TEXT, '他推开门', 0, { start: 29, end: 41 })).toEqual([
+            { from: 6, to: 10, cls: 'cm-hit-dim' },
+            { from: 11, to: 15, cls: 'cm-hit-flash' },
+        ])
+    })
+
+    it('不带 range 的 occurrence 路径行为不变：当前处 flash、其余 dim', () => {
+        expect(revealMarks(TEXT, '他推开门', 1)).toEqual([
+            { from: 6, to: 10, cls: 'cm-hit-dim' },
+            { from: 11, to: 15, cls: 'cm-hit-flash' },
+        ])
+    })
+
+    it('hitDecorations：current 与 hits 引用不同但值相等 → 该处 flash', () => {
+        const marks = hitDecorations([[6, 10], [11, 15]], [11, 15])
+        expect(marks.map(m => [m.from, m.to, m.value.spec.class])).toEqual([
+            [6, 10, 'cm-hit-dim'],
+            [11, 15, 'cm-hit-flash'],
+        ])
+    })
+
+    it('hitDecorations：current 不在 hits（防御路径）→ 挤掉重叠淡色项补 flash', () => {
+        const marks = hitDecorations([[0, 3], [6, 9]], [2, 5])
+        expect(marks.map(m => [m.from, m.to, m.value.spec.class])).toEqual([
+            [6, 9, 'cm-hit-dim'],
+            [2, 5, 'cm-hit-flash'],
+        ])
+
+        // 挤掉重叠后无冲突项：Decoration.set 按 sort 去重可正常收下
+        expect(() => Decoration.set(marks, true)).not.toThrow()
     })
 })
 
