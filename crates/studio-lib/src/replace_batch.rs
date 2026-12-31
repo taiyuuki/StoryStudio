@@ -359,6 +359,12 @@ struct BatchManifest {
     /// 旧清单无该字段 → 空
     #[serde(default)]
     preserved: Vec<PreservedCopy>,
+    /// 已确认写入盘上清单的副本（键：片段 ID + 路径）。不序列化：读入时就是
+    /// 盘上已有的全部副本，每次清单写成功后并入内存里的全部副本。写失败时
+    /// 只有「还有副本不在这里」才算记录未落盘——副本早已全部落盘、只是收尾
+    /// 写失败的批次，不得被说成「修改记录里看不到这些副本」
+    #[serde(skip)]
+    saved_copies: HashSet<(String, String)>,
 }
 
 /// snapshots.json 的单个片段条目：整份原文件与新文件（含 frontmatter）
@@ -428,6 +434,7 @@ fn load_manifest(dir: &Path) -> Result<BatchManifest, StudioError> {
     manifest.summary.preserved_copies = manifest.preserved.clone();
     // 记录就是从盘上读出来的：副本清单确实已落盘（清单里残留的 false 不作数）
     manifest.summary.record_saved = true;
+    manifest.saved_copies = copy_keys(&manifest.preserved).collect();
     Ok(manifest)
 }
 
@@ -462,10 +469,28 @@ fn write_manifest(
                 &json,
             )
         });
-    if result.is_err() && !manifest.preserved.is_empty() {
-        manifest.summary.record_saved = false;
+    match result {
+        Ok(()) => manifest.saved_copies.extend(copy_keys(&manifest.preserved)),
+        Err(e) => {
+            if has_unsaved_copies(manifest) {
+                manifest.summary.record_saved = false;
+            }
+            return Err(e);
+        }
     }
-    result
+    Ok(())
+}
+
+/// 副本记录的键：片段 ID + 路径（与去重口径一致）
+fn copy_keys(copies: &[PreservedCopy]) -> impl Iterator<Item = (String, String)> + '_ {
+    copies
+        .iter()
+        .map(|c| (c.fragment_id.clone(), c.path.clone()))
+}
+
+/// 是否还有副本记录没写进盘上清单
+fn has_unsaved_copies(manifest: &BatchManifest) -> bool {
+    copy_keys(&manifest.preserved).any(|k| !manifest.saved_copies.contains(&k))
 }
 
 /// 回执说明的收尾：批次有副本记录、且最后一次清单写入失败（`record_saved`
@@ -477,12 +502,17 @@ fn receipt_message(
     record_error: Option<&str>,
     message: String,
 ) -> String {
-    if manifest.summary.record_saved || manifest.preserved.is_empty() {
+    if manifest.summary.record_saved || !has_unsaved_copies(manifest) {
         return message;
     }
     let copies = manifest
         .preserved
         .iter()
+        .filter(|c| {
+            !manifest
+                .saved_copies
+                .contains(&(c.fragment_id.clone(), c.path.clone()))
+        })
         .map(|c| format!("片段 {}：{}", c.fragment_id, c.absolute_path))
         .collect::<Vec<_>>()
         .join("；");
@@ -692,6 +722,7 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
             record_saved: true,
         },
         preserved: Vec::new(),
+        saved_copies: HashSet::new(),
         fragments: pendings
             .iter()
             .map(|p| BatchFragment {
@@ -2255,6 +2286,7 @@ mod preserved_copy_tests {
             },
             fragments: Vec::new(),
             preserved: Vec::new(),
+            saved_copies: HashSet::new(),
         };
         write_manifest(root, &dir, &mut manifest).unwrap();
         dir
@@ -2472,6 +2504,7 @@ mod preserved_copy_tests {
                 ..load_manifest(&batch).unwrap().summary
             },
             fragments: Vec::new(),
+            saved_copies: HashSet::new(),
             preserved: vec![
                 copy(
                     "f1",
@@ -2557,7 +2590,8 @@ mod preserved_copy_tests {
         );
         let raw = std::fs::read_to_string(batch.join("manifest.json")).unwrap();
         assert!(!raw.contains("f.md.1.2.md"), "{raw}");
-        // 收尾也写失败：回执说明追加固定文案与每份副本的绝对路径
+        // 收尾也写失败：回执说明追加固定文案与**没落盘**副本的绝对路径——f1 早已
+        // 落盘（修改记录里找得到），只列 f2
         let err = write_manifest(&root, &batch, &mut manifest)
             .unwrap_err()
             .to_string();
@@ -2566,8 +2600,7 @@ mod preserved_copy_tests {
             receipt_message(&manifest, Some(&err), "基础说明".into()),
             format!(
                 "基础说明；历史记录保存失败（{err}），修改记录里看不到这些副本，请立即按下面的位置人工核对：\
-                 片段 f1：{}；片段 f2：{}",
-                copy_a.display(),
+                 片段 f2：{}",
                 copy_b.display()
             )
         );
@@ -2593,6 +2626,23 @@ mod preserved_copy_tests {
         );
         let reloaded = load_manifest(&batch).unwrap();
         assert_eq!(reloaded.preserved.len(), 2);
+
+        // 精确口径（同一测试续）：副本早已全部落盘、只是收尾写失败 → 记录仍算
+        // 已落盘，回执不得说「修改记录里看不到这些副本」
+        std::fs::set_permissions(&batch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_manifest(&root, &batch, &mut manifest).unwrap();
+        assert!(manifest.summary.record_saved);
+        std::fs::set_permissions(&batch, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(write_manifest(&root, &batch, &mut manifest).is_err());
+        assert!(
+            manifest.summary.record_saved,
+            "副本早已落盘，只是收尾写失败：不得报成看不到副本"
+        );
+        assert_eq!(
+            receipt_message(&manifest, Some("E"), "收尾失败".into()),
+            "收尾失败"
+        );
+        std::fs::set_permissions(&batch, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // 没有副本记录的批次：清单写失败不改标记、不追加提示
         let quiet = seed_manifest(&root, "b-unsaved-2");

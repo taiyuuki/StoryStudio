@@ -2018,3 +2018,110 @@ fn readonly_batch_dir_receipt_reports_unsaved_record_through_commands() {
     assert!(detail.summary.preserved_copies.is_empty());
     assert!(detail.summary.record_saved);
 }
+
+/// 精确口径（命令层）：副本记录已经写进盘上清单，只是随后的收尾写失败
+/// （回滚第 1 个片段时批次目录才变只读）→ 回执如实报「历史记录保存失败」
+/// 吗？不——记录里的副本找得到，`recordSaved` 保持 true，message 不得说
+/// 「修改记录里看不到这些副本」；随后列表与详情仍能按记录找到那份副本
+#[cfg(unix)]
+#[test]
+fn copies_already_saved_final_write_failure_does_not_claim_copies_missing_through_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = lock();
+    let (_dir, paths, root, ids, befores, plan_id) = crash_project_six("副本已落盘·收尾失败");
+    let external_a = befores[1].replace("旧名二。", "李明月在屋内。");
+    let external_b = befores[1].replace("旧名二。", "柳如烟在廊下。");
+    let batches = root.join(".novelstudio").join("replace").join("batches");
+    let race_target = paths.file_for_id(&ids[1]).unwrap();
+    let rollback_target = paths.file_for_id(&ids[0]).unwrap();
+    let hook_batches = batches.clone();
+    let hook_race = race_target.clone();
+    let hook_a = external_a.clone();
+    let hook_b = external_b.clone();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_hits = hits.clone();
+    // 第 1 个片段的提交前回调来两次：第一次是正向写入，第二次才是回滚
+    let rollbacks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_rollbacks = rollbacks.clone();
+    let outcome = execute_with_commit_hook(root.clone(), plan_id, move |path, stage| {
+        if stage != Stage::BeforeSwap {
+            return;
+        }
+        // 第 2 个片段：连续两次外部保存（目录可写）→ 第二份进 raced/、记录落盘
+        if path == hook_race {
+            let n = hook_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let save = |value: &str| {
+                let tmp = hook_race.with_extension("ext");
+                std::fs::write(&tmp, value).unwrap();
+                std::fs::rename(&tmp, &hook_race).unwrap();
+            };
+            if n == 1 {
+                save(&hook_a);
+            } else if n == 2 {
+                save(&hook_b);
+            }
+            return;
+        }
+        // 回滚第 1 个片段：此刻副本记录已落盘；把批次目录设为只读 → 收尾写失败
+        if path == rollback_target
+            && hook_rollbacks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        {
+            let batch_dir = std::fs::read_dir(&hook_batches)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let manifest = std::fs::read_to_string(batch_dir.join("manifest.json")).unwrap();
+            assert!(
+                manifest.contains("raced/"),
+                "前提：副本记录此刻已在盘上清单里：{manifest}"
+            );
+            std::fs::set_permissions(&batch_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    });
+    assert!(
+        rollbacks.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "环境没有进入回滚路径"
+    );
+    let (summary, message, changed) = expect_failed(outcome);
+    let batch_dir = batches.join(&summary.id);
+    std::fs::set_permissions(&batch_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 盘面：全部回滚；第 2 个原位置是外部稿甲；外部稿乙在回执给出的位置上
+    assert_eq!(summary.state, BatchState::RolledBack);
+    assert!(changed.is_empty(), "{changed:?}");
+    assert_eq!(read_frag(&paths, &ids[0]), befores[0]);
+    assert_eq!(read_frag(&paths, &ids[1]), external_a);
+    assert_eq!(summary.preserved_copies.len(), 1, "{summary:?}");
+    let copy = &summary.preserved_copies[0];
+    assert_eq!(
+        std::fs::read_to_string(&copy.absolute_path).unwrap(),
+        external_b
+    );
+
+    // 记录里的副本确已落盘 → 不得说「看不到」；recordSaved 保持 true（不输出键）
+    assert!(
+        !message.contains("看不到这些副本"),
+        "副本早已落盘：不得说修改记录里看不到：{message}"
+    );
+    assert!(summary.record_saved, "{summary:?}");
+    assert!(
+        serde_json::to_value(&summary)
+            .unwrap()
+            .get("recordSaved")
+            .is_none(),
+        "已落盘时不输出键"
+    );
+    // 盘上清单带着这份副本（收尾写失败，清单停在上一次成功写入——已含副本）
+    let detail = block(commands::replace_batch_detail(
+        root.display().to_string(),
+        summary.id.clone(),
+    ))
+    .unwrap();
+    assert_eq!(detail.summary.preserved_copies.len(), 1, "{detail:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join(&copy.path)).unwrap(),
+        external_b
+    );
+}
