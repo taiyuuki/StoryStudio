@@ -398,8 +398,24 @@ fn commit_swapped_raw(staged: &Path, target: &Path) -> std::io::Result<Swapped> 
             // ERROR_INVALID_FUNCTION(1) / ERROR_NOT_SUPPORTED(50) /
             // ERROR_CALL_NOT_IMPLEMENTED(120)：文件系统 / 平台不支持替换
             Some(1) | Some(50) | Some(120) => Ok(Swapped::Unsupported),
-            _ => Err(e),
+            _ => Err(partial_replace_error(e, &backup)),
         }
+    }
+}
+
+/// `ReplaceFileW` 的部分失败（ERROR_UNABLE_TO_REMOVE_REPLACED 1175 /
+/// ERROR_UNABLE_TO_MOVE_REPLACEMENT 1176 / ERROR_UNABLE_TO_MOVE_REPLACEMENT_2
+/// 1177）：被替换的原文件可能已经被挪到 backup 名下。这里不动它，只把它的位置
+/// 写进错误信息——调用方据此如实报告，绝不删除
+#[cfg(windows)]
+fn partial_replace_error(e: std::io::Error, backup: &Path) -> std::io::Error {
+    if backup.exists() {
+        std::io::Error::new(
+            e.kind(),
+            format!("{e}；被换下的原文件保留在 {}", backup.display()),
+        )
+    } else {
+        e
     }
 }
 
@@ -426,7 +442,10 @@ fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<Resto
         // 消耗、不再存在
         Ok(RestoreOutcome::Swapped { displaced: backup })
     } else {
-        Err(std::io::Error::last_os_error())
+        Err(partial_replace_error(
+            std::io::Error::last_os_error(),
+            &backup,
+        ))
     }
 }
 
