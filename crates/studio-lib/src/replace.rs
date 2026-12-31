@@ -10,7 +10,7 @@
 //!
 //! 契约（接口冻结）：类型字段不得增删改名，函数签名不变。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -75,8 +75,10 @@ pub fn preview(
 /// 按计划 ID 执行（调用方持写闸）：
 /// 1. 从计划表取回计划；取不到（已淘汰 / 进程重启）→ `Config`「预览已失效，请重新预览」
 /// 2. `root` 与计划的 `project_root`、`book_id` 必须一致，否则 `Config`
-/// 3. 逐个核对选中命中所在的片段：文件指纹 == 计划指纹，且仍在计划的场景 / 章节
-///    位置上；任一不符 → `Ok(Stale { changed_fragment_ids })`，一处不写
+/// 3. 逐个核对选中命中所在的片段：文件指纹 == 计划指纹，仍挂在计划的场景 /
+///    章节上，章节仍在当前阅读序（`structure.book.chapters`）里，并仍落在所选
+///    范围之内（章 / 场景按 ID 核对；卷归属按当前盘面重算，与预览同口径）；
+///    任一不符 → `Ok(Stale { changed_fragment_ids })`，一处不写
 /// 4. 交给 [`execute_batch`]
 pub fn execute(
     root: &Path,
@@ -122,33 +124,48 @@ pub fn execute(
         }
     };
 
-    // 4. 逐片段核对：指纹一致且仍在计划的场景 / 章节位置上；任一不符 → Stale
-    //    （只核对会写入的片段：changes == false 或未被选中的片段不在范围内）
+    // 4. 逐片段核对：指纹一致、仍挂在计划的场景 / 章节位置上，且仍在当前
+    //    阅读序与所选范围之内（卷归属按当前盘面重算）；任一不符 → Stale
+    //    （只核对会写入的片段：changes == false 或未被选中的片段不在范围内。
+    //    用户在预览后把章节移卷 / 移出阅读序、把片段挪走，计划就该作废，
+    //    不能按旧范围继续改写）
     let selected_fragments: HashSet<&str> = plan
         .matches
         .iter()
         .filter(|m| selected_ids.contains(&m.id.as_str()))
         .map(|m| m.fragment_id.as_str())
         .collect();
+    // 卷归属与引擎预览同口径：走 `scene_index::load_volumes`（chapters.toml 的
+    // volume_order + outline.toml 卷名），缺失按 0；卷数据损坏只影响卷号归零，
+    // 与预览同样的宽容语义，不因此报错
+    let mut volume_warnings = Vec::new();
+    let (_, chapter_volumes) = crate::scene_index::load_volumes(&paths, &mut volume_warnings);
     let mut stale = Vec::new();
     for pf in &plan.fragments {
         if !pf.changes || !selected_fragments.contains(pf.fragment_id.as_str()) {
             continue;
         }
+        // 阅读序：章在 book.chapters 里、场景挂在章下、片段挂在场景下
+        let in_reading_order = structure.book.chapters.iter().any(|c| c == &pf.chapter_id)
+            && structure
+                .chapter
+                .get(&pf.chapter_id)
+                .is_some_and(|c| c.scenes.iter().any(|s| s == &pf.scene_id))
+            && structure
+                .scene
+                .get(&pf.scene_id)
+                .is_some_and(|s| s.fragments.iter().any(|f| f == &pf.fragment_id));
+        // 范围归属：与引擎预览的收窄口径一致
+        let in_scope =
+            scope_covers_fragment(&plan.scope, &pf.chapter_id, &pf.scene_id, &chapter_volumes);
         let fresh = paths
             .file_for_id(&pf.fragment_id)
             .and_then(|p| std::fs::read_to_string(p).ok());
         let intact = match fresh {
             Some(content) => {
                 crate::replace_engine::content_fingerprint(&content) == pf.fingerprint
-                    && structure
-                        .scene
-                        .get(&pf.scene_id)
-                        .is_some_and(|s| s.fragments.iter().any(|f| f == &pf.fragment_id))
-                    && structure
-                        .chapter
-                        .get(&pf.chapter_id)
-                        .is_some_and(|c| c.scenes.iter().any(|s| s == &pf.scene_id))
+                    && in_reading_order
+                    && in_scope
             }
             None => false,
         };
@@ -186,4 +203,24 @@ pub fn recover(
     action: RecoverAction,
 ) -> Result<RecoverOutcome, StudioError> {
     recover_batch(root, batch_id, action)
+}
+
+/// 范围归属核对（与引擎预览的收窄口径一致）：计划里的片段是否仍落在所选范围。
+/// 卷序号取当前盘面的 chapters.toml / outline.toml——与
+/// `replace_engine::build_plan` 一样走 `scene_index::load_volumes`，缺失按 0；
+/// `All` 只要求片段仍在阅读序里（阅读序本身在调用处单独核对）
+fn scope_covers_fragment(
+    scope: &ReplaceScope,
+    chapter_id: &str,
+    scene_id: &str,
+    chapter_volumes: &BTreeMap<String, u32>,
+) -> bool {
+    match scope {
+        ReplaceScope::All => true,
+        ReplaceScope::Volume { order } => {
+            chapter_volumes.get(chapter_id).copied().unwrap_or(0) == *order
+        }
+        ReplaceScope::Chapter { id } => id == chapter_id,
+        ReplaceScope::Scene { id } => id == scene_id,
+    }
 }

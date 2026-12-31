@@ -227,9 +227,10 @@ fn build_plan(
     plan_id: String,
     created_ms: u64,
 ) -> Result<ReplacePlan, StudioError> {
-    // 查找内容按 trim 后解释（与全书检索同口径）：纯空白视为无效
-    let query = options.query.trim();
-    if query.is_empty() {
+    // 空白只用于判空（纯空白视为无效）：匹配表达式一律用未 trim 的原文。
+    // 首尾空格是用户输入的一部分，` cat ` 必须带空格匹配——trim 后再编译会
+    // 命中所有 cat，还会把替换后的正文写坏（空格错位）
+    if options.query.trim().is_empty() {
         return Err(StudioError::Config("查找内容不能为空".into()));
     }
 
@@ -241,10 +242,10 @@ fn build_plan(
         pattern.push_str("(?i)");
     }
     if options.regex {
-        pattern.push_str(query);
+        pattern.push_str(&options.query);
     } else {
         // 普通文本按字面转义：用户输入里的 . * $ 等不解释
-        pattern.push_str(&regex::escape(query));
+        pattern.push_str(&regex::escape(&options.query));
     }
     let re =
         Regex::new(&pattern).map_err(|e| StudioError::Config(format!("正则表达式无效：{e}")))?;
@@ -629,8 +630,9 @@ pub fn content_fingerprint(content: &str) -> String {
 /// 对一条片段正文应用一组命中（同一片段、按正文顺序、互不重叠），返回新正文。
 ///
 /// 只做区间替换，不重新扫描：替换结果里再次出现查找文本不会被重复替换。
-/// 空切片返回原文。区间越界、落在字符边界之外、乱序或重叠 → `Config`
-/// （计划由引擎产出，正常不会触发；这是执行前的最后一道防线）。
+/// 空切片返回原文。区间越界、落在字符边界之外、乱序或重叠，或命中原文与
+/// 正文区间不一致 → `Config`（计划由引擎产出，正常不会触发；这是执行前的
+/// 最后一道防线，命中原文对不上说明计划已过期，宁可拒绝也不写坏正文）。
 pub fn apply_matches(body: &str, matches: &[&PlanMatch]) -> Result<String, StudioError> {
     let mut out = String::with_capacity(body.len());
     let mut cursor = 0usize;
@@ -642,6 +644,12 @@ pub fn apply_matches(body: &str, matches: &[&PlanMatch]) -> Result<String, Studi
         {
             return Err(StudioError::Config(format!(
                 "匹配区间无效（片段 {} 第 {} 处命中：{}..{}）",
+                m.fragment_id, m.ordinal, m.start, m.end
+            )));
+        }
+        if &body[m.start..m.end] != m.matched.as_str() {
+            return Err(StudioError::Config(format!(
+                "片段 {} 第 {} 处命中的原文与正文不一致（{}..{}），计划已过期，请重新预览",
                 m.fragment_id, m.ordinal, m.start, m.end
             )));
         }
@@ -661,15 +669,17 @@ pub fn apply_matches(body: &str, matches: &[&PlanMatch]) -> Result<String, Studi
 mod apply_matches_tests {
     use super::*;
 
-    /// 造一条区间命中（`matched` / 上下文不参与区间替换，置空即可）
-    fn m(start: usize, end: usize, replaced: &str) -> PlanMatch {
+    /// 造一条区间命中。`matched` 取正文对应切片：执行前要核对命中原文，
+    /// 测试辅助也必须给真实值；区间本身非法时切不出内容（区间校验会先拦截），
+    /// 此时置空——命中原文核对只对合法区间生效
+    fn m(body: &str, start: usize, end: usize, replaced: &str) -> PlanMatch {
         PlanMatch {
             id: format!("f_0001#{start}"),
             fragment_id: "f_0001".into(),
             ordinal: 0,
             start,
             end,
-            matched: String::new(),
+            matched: body.get(start..end).unwrap_or_default().to_string(),
             replaced: replaced.into(),
             context_before: String::new(),
             context_after: String::new(),
@@ -688,9 +698,9 @@ mod apply_matches_tests {
     #[test]
     fn applies_matches_in_order() {
         let body = "林风走过来，林风坐下，林风笑了。";
-        let m0 = m(0, 6, "阿远");
-        let m1 = m(18, 24, "阿远");
-        let m2 = m(33, 39, "阿远");
+        let m0 = m(body, 0, 6, "阿远");
+        let m1 = m(body, 18, 24, "阿远");
+        let m2 = m(body, 33, 39, "阿远");
         let out = apply_matches(body, &[&m0, &m1, &m2]).unwrap();
         assert_eq!(out, "阿远走过来，阿远坐下，阿远笑了。");
     }
@@ -700,19 +710,39 @@ mod apply_matches_tests {
     #[test]
     fn replacement_containing_query_is_not_re_replaced() {
         let body = "林风来了";
-        let m0 = m(0, 6, "林风少爷");
+        let m0 = m(body, 0, 6, "林风少爷");
         let out = apply_matches(body, &[&m0]).unwrap();
         assert_eq!(out, "林风少爷来了");
         assert_eq!(out.matches("林风少爷").count(), 1);
+    }
+
+    /// 命中原文核对：计划里的 `matched` 与正文区间不一致 → `Config`，文案
+    /// 带片段 ID 与第几处，并说明计划已过期（正文与区间一致才会被应用）
+    #[test]
+    fn rejects_body_not_matching_matched_text() {
+        let body = "林风走进客栈。";
+        let mut m0 = m(body, 0, 6, "阿远");
+        assert_eq!(m0.matched, "林风");
+        // 区间仍合法，但计划里的命中原文过期（正文被改过、指纹核对被绕过时
+        // 这是最后一道防线）
+        m0.matched = "阿远".into();
+        let err = apply_matches(body, &[&m0]).unwrap_err();
+        match err {
+            StudioError::Config(msg) => {
+                assert!(msg.contains("f_0001"), "要带片段 ID：{msg}");
+                assert!(msg.contains("计划已过期"), "要说明计划过期：{msg}");
+            }
+            other => panic!("期望 Config 错误，实际：{other:?}"),
+        }
     }
 
     /// 区间越界（端点超出正文长度）报错而不是 panic
     #[test]
     fn rejects_out_of_range() {
         let body = "林风";
-        let m0 = m(3, 9, "x");
+        let m0 = m(body, 3, 9, "x");
         assert!(apply_matches(body, &[&m0]).is_err());
-        let m1 = m(0, 7, "x");
+        let m1 = m(body, 0, 7, "x");
         assert!(apply_matches(body, &[&m1]).is_err());
     }
 
@@ -720,9 +750,9 @@ mod apply_matches_tests {
     #[test]
     fn rejects_non_char_boundary() {
         let body = "林风"; // 「林」占 0..3 字节，1 是它的字节中间
-        let m0 = m(1, 3, "x");
+        let m0 = m(body, 1, 3, "x");
         assert!(apply_matches(body, &[&m0]).is_err());
-        let m1 = m(0, 2, "x");
+        let m1 = m(body, 0, 2, "x");
         assert!(apply_matches(body, &[&m1]).is_err());
     }
 
@@ -732,11 +762,11 @@ mod apply_matches_tests {
     #[test]
     fn rejects_disorder_and_overlap() {
         let body = "abcde";
-        let disordered = [m(3, 4, "Y"), m(0, 1, "X")];
+        let disordered = [m(body, 3, 4, "Y"), m(body, 0, 1, "X")];
         assert!(apply_matches(body, &disordered.iter().collect::<Vec<_>>()).is_err());
-        let overlapped = [m(0, 2, "X"), m(1, 3, "Y")];
+        let overlapped = [m(body, 0, 2, "X"), m(body, 1, 3, "Y")];
         assert!(apply_matches(body, &overlapped.iter().collect::<Vec<_>>()).is_err());
-        let inside = [m(0, 2, "X"), m(1, 2, "Y")];
+        let inside = [m(body, 0, 2, "X"), m(body, 1, 2, "Y")];
         assert!(apply_matches(body, &inside.iter().collect::<Vec<_>>()).is_err());
     }
 
@@ -744,7 +774,7 @@ mod apply_matches_tests {
     #[test]
     fn accepts_adjacent_matches() {
         let body = "甲乙丙";
-        let adjacent = [m(0, 3, "X"), m(3, 6, "Y")];
+        let adjacent = [m(body, 0, 3, "X"), m(body, 3, 6, "Y")];
         let out = apply_matches(body, &adjacent.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(out, "XY丙");
     }
