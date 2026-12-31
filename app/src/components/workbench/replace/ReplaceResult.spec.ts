@@ -6,7 +6,8 @@
 // failed 显示 message 全文（含保全路径，不截断），固定说明只描述批次本身、不做
 // 「正文未改动」之类的安全承诺：未写入任何内容 / 已写入部分已全部回滚（外部修改
 // 以后端说明为准）/ 批次未完成需人工处理（后者给进入历史恢复的入口）；message
-// 含「需人工处理」时说明行用醒目警示样式。
+// 含「需人工处理」时说明行用醒目警示样式；failed 回执的批次带保全副本时，说明
+// 行下追加「副本位置见修改记录」的指引。
 import { h } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
@@ -29,7 +30,7 @@ vi.hoisted(() => {
 
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import ReplaceResult from './ReplaceResult.vue'
-import { REPLACE_BATCHES } from './replace.fixture'
+import { RACED_SAVE_BATCH, REPLACE_BATCHES } from './replace.fixture'
 import { HostNode, descendants, flushAsync, handler, renderer, settle } from './host'
 import { useReplaceStore } from '@/stores/replace'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -281,6 +282,32 @@ it('failed + 连续两份外部稿 →「另一份外部版本已保存到」路
 
     expect(result().content).toContain(RACED_SAVED_PATH)
     expect(result().content).toContain('另一份外部版本已保存到 /tmp/x/.novelstudio/replace/raced/f_0001.2.md')
+})
+
+it('failed + 批次带保全副本 → 说明行下追加「副本位置见修改记录」指引；无副本不出现', async() => {
+    const { replace, result } = await mountResult()
+    replace.lastOutcome = {
+        status:             'failed',
+        batch:              RACED_SAVE_BATCH,
+        message:            '第 1 个片段在提交前被外部修改，未覆盖；外部内容已保全，需人工处理',
+        changedFragmentIds: [],
+    }
+    await settle()
+
+    const note = result().querySelector('[data-state="preserved-note"]')
+    expect(note, '失败回执带保全副本时应给出历史入口指引').toBeDefined()
+    expect(note!.content).toContain('见修改记录')
+
+    // 对照：failed 且无副本（旧批次形态）不出现指引
+    const second = await mountResult()
+    second.replace.lastOutcome = {
+        status:             'failed',
+        batch:              REPLACE_BATCHES[5]!,
+        message:            REPLACE_BATCHES[5]!.message!,
+        changedFragmentIds: [],
+    }
+    await settle()
+    expect(second.result().querySelector('[data-state="preserved-note"]')).toBeUndefined()
 })
 
 it('回执落地就预核对草稿：撤销按钮一开始就禁用并显示原因，点击不进入确认态、不发撤销请求', async() => {

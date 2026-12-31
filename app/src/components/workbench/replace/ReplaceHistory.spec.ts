@@ -1,6 +1,7 @@
 // @vitest-environment merge-test
 // 修改历史 — 打开即拉取 / 列表字段与状态徽标 / 展开详情 / 撤销与恢复入口 /
-// 内联二次确认 / 冲突片段列表 / 失败说明就地展开 / 拉取失败重试（真实 replace store）
+// 内联二次确认 / 冲突片段列表 / 失败说明就地展开 / 拉取失败重试 / 保全的外部
+// 稿件副本（行提示 + 展开详情的完整路径与人工核对提示）（真实 replace store）
 //
 // 钉住的契约：挂载即 loadHistory；行内显示时间、query → replacement（正则 /
 // 区分大小写小标）、范围与统计、状态徽标（已替换 / 已撤销 / 已回滚 / 未完成
@@ -9,7 +10,9 @@
 // 「继续写入 / 回退已写入部分」并内联二次确认；busyBatchId 在途禁用转圈；冲突
 // 就地展开冲突片段（章节 + 原因）；撤销 / 恢复返回 failed 就地展开失败说明全文
 // （含保全路径与「需人工处理」）并重拉明细；historyError 显示错误与重试；
-// expandId 进入即展开对应批次。
+// expandId 进入即展开对应批次；批次带 preservedCopies 时行内给出「已保全 N 份
+// 外部稿件副本」提示，展开详情按片段列出副本完整路径与 note（路径优先取详情，
+// 详情未返回前用行数据；数据只来自接口，重挂 / 重开重拉仍可见；只展示不写回）。
 import { h } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
@@ -32,8 +35,8 @@ vi.hoisted(() => {
 
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import ReplaceHistory from './ReplaceHistory.vue'
-import { PARTIAL_ROLLBACK_BATCH, PARTIAL_ROLLBACK_DETAIL, REPLACE_BATCHES, REPLACE_BATCH_DETAIL } from './replace.fixture'
-import { HostNode, descendants, flushAsync, handler, renderer, settle } from './host'
+import { PARTIAL_ROLLBACK_BATCH, PARTIAL_ROLLBACK_DETAIL, RACED_SAVE_DETAIL, REPLACE_BATCHES, REPLACE_BATCH_DETAIL } from './replace.fixture'
+import { HostNode, descendants, flushAsync, handler, pending, renderer, settle } from './host'
 import type { BatchDetailDto } from '@/api/backend'
 import type { SaveState } from '@/stores/fragmentSaves'
 import { useReplaceStore } from '@/stores/replace'
@@ -644,4 +647,127 @@ it('草稿处理后阻止解除：续做按钮恢复可用', async() => {
 
     expect(row('b_7')!.querySelector('[data-action="recover-ask:b_7:complete"]')!.props.disabled).toBe(false)
     expect(descendants(row('b_7')!).some(n => n.props['data-state'] === 'blocked')).toBe(false)
+})
+
+// ── 保全的外部稿件副本：历史里持久展示路径与人工核对提示 ──────────────────
+//
+// 后端把副本记录持久化进批次清单：行数据（replace_batches 每行）与详情
+// （replace_batch_detail 的 summary）都带 preservedCopies，旧批次记录没有该
+// 字段（undefined）。展示只读接口数据：切页 / 重挂 / 重开项目后重拉仍可见；
+// 只展示，不提供自动写回入口。
+
+it('行提示：批次保全 2 份副本 → 行内出现「已保全 2 份外部稿件副本」与「需人工核对」', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { row } = await mountHistory()
+
+    const hint = row('b_8')!.querySelector('[data-preserve-hint]')
+    expect(hint, '带副本的批次行应有醒目提示').toBeDefined()
+    expect(hint!.content).toContain('已保全 2 份外部稿件副本')
+    expect(hint!.content).toContain('需人工核对')
+})
+
+it('旧批次（preservedCopies 缺失）：行内无副本提示，展开详情无副本列表，片段明细渲染与以前一致', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { area, row } = await mountHistory()
+
+    expect(row('b_1')!.querySelector('[data-preserve-hint]'), '无副本批次不给行提示').toBeUndefined()
+    expect(row('b_5')!.querySelector('[data-preserve-hint]')).toBeUndefined()
+    expect(row('b_1')!.content).not.toContain('已保全')
+
+    handler(row('b_1')!.querySelector('[data-action="toggle:b_1"]')!, 'onClick')()
+    await flushAsync()
+
+    expect(area.querySelector('[data-preserved-copies]'), '旧批次详情无副本列表').toBeUndefined()
+    expect(area.querySelector('[data-frag="fr_1"]'), '既有片段明细照旧渲染').toBeDefined()
+})
+
+it('展开详情：副本按片段列出，路径优先取详情数据，全文不截断、note 可见', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_batch_detail' && (args as { batchId?: string }).batchId === 'b_8') {
+            return Promise.resolve(RACED_SAVE_DETAIL)
+        }
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area, row } = await mountHistory()
+
+    handler(row('b_8')!.querySelector('[data-action="toggle:b_8"]')!, 'onClick')()
+    await flushAsync()
+
+    const copies = area.querySelector('[data-preserved-copies]')
+    expect(copies, '展开详情应有副本列表').toBeDefined()
+
+    // f_2001：详情带保全时的绝对路径 → 优先显示它，而不是行数据拼工作区根的路径
+    const li1 = copies!.querySelector('[data-copy="f_2001"]')
+    expect(li1, '每份副本一行，带片段 ID').toBeDefined()
+    expect(li1!.content).toContain('f_2001')
+    expect(li1!.content).toContain('/vault/book-2024/.novelstudio/replace/raced/f_2001.1.md')
+    expect(li1!.content).not.toContain('/book/.novelstudio/replace/raced/f_2001.1.md')
+    expect(li1!.content).toContain('请核对后自行合并')
+
+    // f_2002：项目外的副本，完整路径照常显示
+    const li2 = copies!.querySelector('[data-copy="f_2002"]')
+    expect(li2).toBeDefined()
+    expect(li2!.content).toContain('/tmp/storystudio-raced/f_2002.1.md')
+    expect(li2!.content).toContain('请尽快取回核对')
+
+    // 路径全文落在 .rp-his-rows 容器内（验收按容器 innerText 断言文件名可见）
+    const rows = area.querySelector('[class="rp-his-rows"]')
+    expect(rows, '行列表容器应存在').toBeDefined()
+    expect(rows!.content).toContain('f_2001.1.md')
+    expect(rows!.content).toContain('f_2002.1.md')
+})
+
+it('详情未返回前先用行数据：项目内相对路径拼上 workspace.root 显示完整路径', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_batch_detail' && (args as { batchId?: string }).batchId === 'b_8') return pending()
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area, row } = await mountHistory()
+
+    handler(row('b_8')!.querySelector('[data-action="toggle:b_8"]')!, 'onClick')()
+    await settle()
+    await settle()
+
+    // 详情还在加载（片段明细 loading 态），副本列表已按行数据渲染
+    const copies = area.querySelector('[data-preserved-copies]')
+    expect(copies, '详情未返回时也应按行数据渲染副本列表').toBeDefined()
+    const li1 = copies!.querySelector('[data-copy="f_2001"]')
+    expect(li1, '行数据无 absolutePath：相对路径拼上 workspace.root').toBeDefined()
+    expect(li1!.content).toContain('/book/.novelstudio/replace/raced/f_2001.1.md')
+    expect(li1!.content).toContain('f_2001')
+    const li2 = copies!.querySelector('[data-copy="f_2002"]')
+    expect(li2, '行数据的绝对路径直接显示').toBeDefined()
+    expect(li2!.content).toContain('/tmp/storystudio-raced/f_2002.1.md')
+})
+
+it('重挂载（模拟切页 / 重开项目）：重新拉取同样的接口数据后提示与路径仍在', async() => {
+    const mocks = (cmd: string, args: { batchId?: string } = {}): Promise<unknown> =>
+        cmd === 'replace_batch_detail' && args.batchId === 'b_8'
+            ? Promise.resolve(RACED_SAVE_DETAIL)
+            : defaultInvoke(cmd, args)
+
+    // 第一挂：展开 b_8，副本可见
+    bridge.invoke.mockImplementation((cmd, args) => mocks(cmd as string, args as { batchId?: string }))
+    const first = await mountHistory()
+    handler(first.row('b_8')!.querySelector('[data-action="toggle:b_8"]')!, 'onClick')()
+    await flushAsync()
+    expect(first.area.querySelector('[data-preserved-copies]')).toBeDefined()
+
+    // 第二挂：全新 store 与组件实例，只靠接口数据 → 提示与完整路径仍在
+    bridge.invoke.mockImplementation((cmd, args) => mocks(cmd as string, args as { batchId?: string }))
+    const second = await mountHistory()
+    handler(second.row('b_8')!.querySelector('[data-action="toggle:b_8"]')!, 'onClick')()
+    await flushAsync()
+
+    const hint = second.row('b_8')!.querySelector('[data-preserve-hint]')
+    expect(hint, '重挂后行提示仍在').toBeDefined()
+    expect(hint!.content).toContain('已保全 2 份外部稿件副本')
+    const li1 = second.area.querySelector('[data-copy="f_2001"]')
+    expect(li1, '重挂后详情路径仍在').toBeDefined()
+    expect(li1!.content).toContain('/vault/book-2024/.novelstudio/replace/raced/f_2001.1.md')
+    const li2 = second.area.querySelector('[data-copy="f_2002"]')
+    expect(li2).toBeDefined()
+    expect(li2!.content).toContain('/tmp/storystudio-raced/f_2002.1.md')
 })

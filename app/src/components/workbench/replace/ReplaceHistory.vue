@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, watch } from 'vue'
-import type { BatchDetailDto, BatchSummaryDto, FragmentConflictDto, ReplaceScopeDto } from '@/api/backend'
+import type { BatchDetailDto, BatchSummaryDto, FragmentConflictDto, PreservedCopyDto, ReplaceScopeDto } from '@/api/backend'
 import type { BatchOperationKind } from '@/stores/replace'
 import { useReplaceStore } from '@/stores/replace'
+import { useWorkspaceStore } from '@/stores/workspace'
 
 // 修改历史 — 批次列表 + 逐批次详情。打开历史视图（挂载）即 loadHistory；每行
 // 展开时按需 loadBatchDetail 拉片段明细。「撤销」只给已替换的批次；未完成 /
@@ -13,7 +14,12 @@ import { useReplaceStore } from '@/stores/replace'
 // 列表落地时就预先核对该行可用动作的草稿（store.prepareBatchOperations 只查
 // 不发，同批次只拉一次详情）：store.batchBlocks 命中该批次该动作时按钮从一开
 // 始就禁用并显示原因，确认态复位。展开态与确认态是视图自己的，重挂重置无妨。
+// 提交窗口被外部保存换稿时保全的外部稿件副本随批次持久返回（行数据与详情的
+// preservedCopies）：行内给「已保全 N 份」的醒目提示，展开详情按片段列出每份
+// 副本的完整路径与人工核对提示（路径优先取详情，详情未返回前用行数据）——
+// 数据只来自接口，切页 / 重开重拉仍可见；只展示，不提供自动写回入口。
 const replace = useReplaceStore()
+const workspace = useWorkspaceStore()
 
 const props = defineProps<{ expandId?: string | null }>()
 
@@ -114,6 +120,24 @@ function showRecover(batch: BatchSummaryDto): boolean {
 /** 有动作入口的批次（撤销 / 恢复）才渲染动作行 */
 function hasActions(batch: BatchSummaryDto): boolean {
     return batch.state === 'applied' && batch.kind === 'replace' || showRecover(batch)
+}
+
+// ── 保全的外部稿件副本（提交窗口被外部保存换稿） ────────────
+
+/** 该批次要展示的副本：优先取详情（batch_detail.summary），详情未加载前用行数据；
+ *  旧批次记录没有该字段 → 空（无副本） */
+function preservedOf(batch: BatchSummaryDto): PreservedCopyDto[] {
+    return details.get(batch.id)?.summary.preservedCopies ?? batch.preservedCopies ?? []
+}
+
+/** 副本的展示路径：优先保全时的绝对路径（用户可直接定位）；更早的记录没有时，
+ *  项目内的相对路径拼上工作区根显示成完整路径（行数据里已是绝对路径的不拼） */
+function copyDisplayPath(copy: PreservedCopyDto): string {
+    if (copy.absolutePath) return copy.absolutePath
+    if (copy.path.startsWith('/')) return copy.path
+    if (!workspace.root) return copy.path
+
+    return `${workspace.root.endsWith('/') ? workspace.root.slice(0, -1) : workspace.root}/${copy.path}`
 }
 
 // ── 撤销 / 恢复 ───────────────────────────────────────────
@@ -312,6 +336,14 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
             :data-state="b.state"
             :data-badge="stateBadge(b).kind"
           >{{ stateBadge(b).label }}</span>
+          <!-- 保全的外部稿件副本：不展开也要知道有副本要人工核对 -->
+          <span
+            v-if="preservedOf(b).length > 0"
+            class="rp-his-preserve"
+            data-preserve-hint
+          >
+            <i class="fa-solid fa-triangle-exclamation" />已保全 {{ preservedOf(b).length }} 份外部稿件副本，需人工核对
+          </span>
         </button>
 
         <!-- 详情：片段列表 + 逐片段状态 -->
@@ -346,6 +378,32 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
               </li>
             </ul>
           </template>
+          <!-- 保全的外部稿件副本：按片段列出完整路径与人工核对提示（详情未返回
+               前用行数据）。只展示，不自动写回用户的稿件 -->
+          <div
+            v-if="preservedOf(b).length > 0"
+            class="rp-his-copies"
+            data-preserved-copies
+          >
+            <p class="rp-his-copies-title">
+              <i class="fa-solid fa-triangle-exclamation" />已保全的外部稿件副本（需人工核对，不会自动写回）：
+            </p>
+            <ul>
+              <li
+                v-for="c in preservedOf(b)"
+                :key="`${c.fragmentId}:${c.path}`"
+                class="rp-his-copy"
+                :data-copy="c.fragmentId"
+              >
+                <span
+                  class="rp-his-copy-frag"
+                  :title="c.fragmentId"
+                >{{ c.fragmentId }}</span>
+                <span class="rp-his-copy-path">{{ copyDisplayPath(c) }}</span>
+                <span class="rp-his-copy-note">{{ c.note }}</span>
+              </li>
+            </ul>
+          </div>
           <!-- 撤销 / 恢复冲突：就地展开冲突片段（章节 + 原因）；不依赖明细就绪 -->
           <div
             v-if="conflictOf.get(b.id)"
@@ -678,6 +736,23 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
   }
 }
 
+// 保全的外部稿件副本：行内醒目提示（自己占一行，与失败 / 阻止说明同款警示色）
+.rp-his-preserve {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 2px 0;
+  font-size: 11px;
+  color: var(--state-danger);
+  overflow-wrap: anywhere;
+
+  i {
+    flex-shrink: 0;
+    font-size: 10px;
+  }
+}
+
 .rp-his-detail {
   padding: 4px 2px 2px 24px;
 }
@@ -741,6 +816,61 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
   &[data-status='conflict'] {
     color: var(--state-warning);
   }
+}
+
+// 保全的外部稿件副本：逐份列出片段 ID + 完整路径（可换行、可选中复制，不截断）
+// + 人工处理提示
+.rp-his-copies {
+  margin-top: 4px;
+  font-size: 11px;
+
+  .rp-his-copies-title {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 0 0 2px;
+    font-weight: 600;
+    color: var(--state-danger);
+
+    i {
+      flex-shrink: 0;
+      font-size: 10px;
+    }
+  }
+
+  ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+}
+
+.rp-his-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 0;
+  color: var(--ink-sec);
+}
+
+.rp-his-copy-frag {
+  flex-shrink: 0;
+  min-width: 0;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.rp-his-copy-path {
+  min-width: 0;
+  color: var(--ink-main);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.rp-his-copy-note {
+  min-width: 0;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
 }
 
 .rp-his-conflict {

@@ -495,6 +495,20 @@ export interface BatchFragmentDto {
     status:       FragmentBatchStatusDto
 }
 
+/** 批次提交窗口被外部保存换稿时保全的外部稿件副本（只展示，不自动写回） */
+export interface PreservedCopyDto {
+    fragmentId: string
+
+    /** 副本实际所在路径：项目内为相对项目根的路径；不在项目内时为绝对路径 */
+    path: string
+
+    /** 保全时的绝对路径（用户可直接定位；项目被移动后可能失效）；更早的记录没有 */
+    absolutePath?: string
+
+    /** 人工处理提示 */
+    note: string
+}
+
 export interface BatchSummaryDto {
     id:               string
     kind:             BatchKindDto
@@ -510,6 +524,9 @@ export interface BatchSummaryDto {
     message:          string | null
     undoneBy:         string | null
     undoes:           string | null
+
+    /** 提交窗口被外部保存换稿时保全的副本（旧批次记录没有 → undefined，按无副本处理） */
+    preservedCopies?: PreservedCopyDto[]
 }
 
 export interface BatchDetailDto {
