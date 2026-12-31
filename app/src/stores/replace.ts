@@ -577,10 +577,31 @@ export const useReplaceStore = defineStore('replace', () => {
         }
     }
 
-    /** 撤销 / 恢复即将改写的片段：后端按当前盘面算出的权威操作目标。续做会改写
-     *  所有「仍等于替换前内容」的片段（含已回滚的），不是按片段状态推断 */
+    /** 按片段状态推导的操作目标（只作防御退路）：撤销 = 已替换批次的全部片段；
+     *  续做 = 未完成批次里 pending / rolledBack 的；回退 = written 的 */
+    function statusDerivedTargets(detail: BatchDetailDto, kind: BatchOperationKind): string[] {
+        if (kind === 'undo') {
+            return detail.summary.state === 'applied' ? detail.fragments.map(f => f.fragmentId) : []
+        }
+        if (detail.summary.state !== 'applying' && detail.summary.state !== 'failedPartial') return []
+
+        const wanted = kind === 'complete' ? ['pending', 'rolledBack'] : ['written']
+
+        return detail.fragments.filter(f => wanted.includes(f.status)).map(f => f.fragmentId)
+    }
+
+    /** 撤销 / 恢复即将改写的片段：后端按当前盘面算出的权威操作目标（续做会改写
+     *  所有「仍等于替换前内容」的片段，含已回滚的）。回执缺 `actionTargets`
+     *  （旧回执 / 夹具），或未完成批次里该动作目标为空却存在对应状态的片段
+     *  （自相矛盾的回执，真实后端不会给出）时，退回按状态推导——宁可多查几个
+     *  片段的草稿，也不放过 */
     function willWriteOf(detail: BatchDetailDto, kind: BatchOperationKind): string[] {
-        return detail.actionTargets[kind]
+        const targets = detail.actionTargets?.[kind]
+        if (Array.isArray(targets) && (targets.length > 0 || statusDerivedTargets(detail, kind).length === 0)) {
+            return targets
+        }
+
+        return statusDerivedTargets(detail, kind)
     }
 
     /** willWrite 片段里处于未落盘状态的草稿（null = 全部干净，可以写） */

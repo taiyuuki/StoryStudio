@@ -941,7 +941,9 @@ fn undo_conflicts_when_fragments_were_edited() {
 
     let undo = replace_batch::undo(&root, &batch.id).unwrap();
     let UndoOutcome::Conflict {
-        conflicts, message, ..
+        conflicts,
+        message,
+        changed_fragment_ids,
     } = undo
     else {
         panic!("期望 Conflict，实际: {undo:?}");
@@ -953,6 +955,10 @@ fn undo_conflicts_when_fragments_were_edited() {
         "冲突原因按契约固定"
     );
     assert!(message.contains("未做任何改动"), "{message}");
+    assert!(
+        changed_fragment_ids.is_empty(),
+        "撤销冲突一处未写，净改动必须为空（前端据此决定刷新与撤销栈重置范围）：{changed_fragment_ids:?}"
+    );
 
     // 所有片段一处不动（包括没被编辑的）
     assert_eq!(read_frag(&paths, &f1), afters[0]);
@@ -3786,4 +3792,50 @@ fn action_targets_exclude_conflict_fragments() {
         vec![ids[0].clone(), ids[1].clone()],
         "冲突片段不在回退目标里"
     );
+}
+
+/// 撤销冲突的净改动一律为空：即使某个冲突片段已被外部退回替换前内容（看起来
+/// "像撤销的结果"），本次调用也一处未写，前端不得据此刷新或保留撤销栈重置标记
+#[test]
+fn undo_conflict_reports_empty_changed_ids_even_when_fragment_already_reverted() {
+    let (dir, paths) = setup_project();
+    let root = dir.path();
+    let (_chapter, sc) = make_scene(&paths, "撤冲");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<String> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| read_frag(&paths, id))
+        .collect();
+
+    let plan = build_plan(&paths, root, "p12", "旧名", "新名");
+    let ExecuteOutcome::Applied { batch, .. } =
+        replace_batch::execute(root, &plan, &Selection::All).unwrap()
+    else {
+        panic!("期望 Applied")
+    };
+    let afters: Vec<String> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| read_frag(&paths, id))
+        .collect();
+    // 外部把 f1 退回替换前内容、f2 改成别的：两者都与替换结果不一致
+    std::fs::write(frag_path(&paths, &f1), &befores[0]).unwrap();
+    std::fs::write(frag_path(&paths, &f2), "作者改写。").unwrap();
+
+    let UndoOutcome::Conflict {
+        conflicts,
+        changed_fragment_ids,
+        ..
+    } = replace_batch::undo(root, &batch.id).unwrap()
+    else {
+        panic!("期望 Conflict")
+    };
+    let mut ids: Vec<String> = conflicts.iter().map(|c| c.fragment_id.clone()).collect();
+    ids.sort();
+    assert_eq!(ids, vec![f1.clone(), f2.clone()]);
+    assert!(changed_fragment_ids.is_empty(), "{changed_fragment_ids:?}");
+    assert_eq!(read_frag(&paths, &f1), befores[0]);
+    assert_eq!(read_frag(&paths, &f2), "作者改写。");
+    assert_eq!(read_frag(&paths, &f3), afters[2]);
 }

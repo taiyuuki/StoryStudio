@@ -1021,9 +1021,6 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
     // 全有或全无：先核对全部片段当前磁盘 == after，任一不符即一处不动
     let mut currents: Vec<String> = Vec::with_capacity(manifest.fragments.len());
     let mut conflicts = Vec::new();
-    // 冲突回执的净改动：冲突片段里当前已处于替换前状态的（外部已把它退回
-    // 原文）——本次调用一处未写，但前端需要按盘面刷新这些片段
-    let mut reverted = Vec::new();
     for f in &manifest.fragments {
         let Some(snap) = snapshots.get(&f.fragment_id) else {
             return Err(StudioError::Config(format!(
@@ -1039,17 +1036,12 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
         };
         match std::fs::read_to_string(&frag_path) {
             Ok(c) if c == snap.after => currents.push(c),
-            Ok(c) => {
-                if c == snap.before {
-                    reverted.push(f.fragment_id.clone());
-                }
-                conflicts.push(FragmentConflict {
-                    fragment_id: f.fragment_id.clone(),
-                    scene_id: f.scene_id.clone(),
-                    chapter_title: f.chapter_title.clone(),
-                    reason: "已继续编辑，与替换结果不一致".into(),
-                });
-            }
+            Ok(_) => conflicts.push(FragmentConflict {
+                fragment_id: f.fragment_id.clone(),
+                scene_id: f.scene_id.clone(),
+                chapter_title: f.chapter_title.clone(),
+                reason: "已继续编辑，与替换结果不一致".into(),
+            }),
             Err(e) => conflicts.push(FragmentConflict {
                 fragment_id: f.fragment_id.clone(),
                 scene_id: f.scene_id.clone(),
@@ -1065,7 +1057,8 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
             message: format!(
                 "{count} 个片段的当前内容与该批次替换结果不一致，未做任何改动；若不一致源于更晚的批次，请先撤销更晚的批次"
             ),
-            changed_fragment_ids: reverted,
+            // 全有或全无：冲突时本次一处未写，净改动为空
+            changed_fragment_ids: Vec::new(),
         });
     }
 

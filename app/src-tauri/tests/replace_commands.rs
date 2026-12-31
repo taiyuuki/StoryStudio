@@ -127,13 +127,14 @@ fn expect_stale(outcome: ExecuteOutcome) -> Vec<String> {
     }
 }
 
-/// 拆出 Failed（必须附带批次状态）
-fn expect_failed(outcome: ExecuteOutcome) -> (BatchSummary, String) {
+/// 拆出 Failed（必须附带批次状态）：(批次, 说明, 本次净改动)
+fn expect_failed(outcome: ExecuteOutcome) -> (BatchSummary, String, Vec<String>) {
     match outcome {
         ExecuteOutcome::Failed {
             batch: Some(summary),
             message,
-        } => (summary, message),
+            changed_fragment_ids,
+        } => (summary, message, changed_fragment_ids),
         other => panic!("期望 Failed（附批次状态），实际：{other:?}"),
     }
 }
@@ -153,7 +154,9 @@ fn expect_undone(outcome: UndoOutcome) -> (BatchSummary, String, Vec<String>) {
 /// 拆出撤销冲突回执
 fn expect_conflict(outcome: UndoOutcome) -> (Vec<FragmentConflict>, String) {
     match outcome {
-        UndoOutcome::Conflict { conflicts, message } => (conflicts, message),
+        UndoOutcome::Conflict {
+            conflicts, message, ..
+        } => (conflicts, message),
         other => panic!("期望 Conflict，实际：{other:?}"),
     }
 }
@@ -743,7 +746,7 @@ fn crash_mid_batch_is_recoverable_via_commands() {
         plan_id,
         test_hooks::Fault::CrashAfterWrites { nth: 2 },
     );
-    let (summary, message) = expect_failed(outcome);
+    let (summary, message, _) = expect_failed(outcome);
     assert_eq!(summary.state, BatchState::Applying);
     assert_eq!(
         summary.written_fragments, 1,
@@ -819,7 +822,7 @@ fn crash_mid_batch_can_rollback_via_commands() {
         plan_id,
         test_hooks::Fault::CrashAfterWrites { nth: 1 },
     );
-    let (summary, _) = expect_failed(outcome);
+    let (summary, _, _) = expect_failed(outcome);
     assert_eq!(summary.state, BatchState::Applying);
     assert_eq!(read_frag(&paths, &ids[0]), afters[0], "第 1 个片段已写入");
     assert_eq!(read_frag(&paths, &ids[1]), befores[1], "其余未动");
@@ -1072,7 +1075,7 @@ fn recover_complete_stops_on_external_swap_through_commands() {
     let root_str = root.display().to_string();
     let afters: Vec<String> = befores.iter().map(|b| b.replace("旧名", "新名")).collect();
 
-    let (summary, _) = expect_failed(execute_with_fault(
+    let (summary, _, _) = expect_failed(execute_with_fault(
         root.clone(),
         plan_id,
         test_hooks::Fault::CrashAfterWrites { nth: 1 },
@@ -1087,7 +1090,12 @@ fn recover_complete_stops_on_external_swap_through_commands() {
             content: draft.clone(),
         },
     );
-    let RecoverOutcome::Conflict { conflicts, message } = outcome else {
+    let RecoverOutcome::Conflict {
+        conflicts,
+        message,
+        changed_fragment_ids: _,
+    } = outcome
+    else {
         panic!("期望 Conflict，实际：{outcome:?}")
     };
     assert_eq!(conflicts.len(), 1);
@@ -1149,7 +1157,7 @@ fn recover_rollback_stops_on_external_swap_through_commands() {
     let (_dir, paths, root, ids, befores, plan_id) = crash_project("恢复期间换稿·回退");
     let afters: Vec<String> = befores.iter().map(|b| b.replace("旧名", "新名")).collect();
 
-    let (summary, _) = expect_failed(execute_with_fault(
+    let (summary, _, _) = expect_failed(execute_with_fault(
         root.clone(),
         plan_id,
         test_hooks::Fault::CrashAfterWrites { nth: 3 },
@@ -1164,7 +1172,12 @@ fn recover_rollback_stops_on_external_swap_through_commands() {
             content: draft.clone(),
         },
     );
-    let RecoverOutcome::Conflict { conflicts, message } = outcome else {
+    let RecoverOutcome::Conflict {
+        conflicts,
+        message,
+        changed_fragment_ids: _,
+    } = outcome
+    else {
         panic!("期望 Conflict，实际：{outcome:?}")
     };
     assert_eq!(conflicts[0].fragment_id, ids[2]);
@@ -1190,4 +1203,309 @@ fn recover_rollback_stops_on_external_swap_through_commands() {
     assert_eq!(detail.fragments[0].status, FragmentBatchStatus::Pending);
     assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Pending);
     assert_eq!(detail.fragments[2].status, FragmentBatchStatus::Conflict);
+}
+
+// ============================================================================
+// 9. 提交窗口的竞写（第二轮返修 P0）与后端权威集合（P1）走真实命令函数。
+//    提交前钩子是线程局部的，装钩子的那一步在专用线程里直调库层入口
+//    （即命令闭包里写闸之后的那一步），其余断言全部走真实命令函数
+// ============================================================================
+
+use story_studio_lib::journal::test_hooks::{set_before_commit, Stage};
+
+fn execute_with_commit_hook(
+    root: PathBuf,
+    plan_id: String,
+    hook: impl FnMut(&Path, Stage) + Send + 'static,
+) -> ExecuteOutcome {
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            set_before_commit(Some(Box::new(hook)));
+            let outcome =
+                lib::replace_execute(&root, &plan_id, &Selection::All).expect("库层执行失败");
+            set_before_commit(None);
+            outcome
+        })
+        .join()
+        .unwrap()
+    })
+}
+
+fn recover_with_commit_hook(
+    root: PathBuf,
+    batch_id: String,
+    action: RecoverAction,
+    hook: impl FnMut(&Path, Stage) + Send + 'static,
+) -> RecoverOutcome {
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            set_before_commit(Some(Box::new(hook)));
+            let outcome = lib::replace_recover(&root, &batch_id, action).expect("库层恢复失败");
+            set_before_commit(None);
+            outcome
+        })
+        .join()
+        .unwrap()
+    })
+}
+
+/// 正向写入第 2 个片段：核对目标之后、原子交换之前外部编辑器保存 → 交换把外部
+/// 版本换回目标、我们的内容不落盘；中止并回滚第 1 个；回执 Failed 写明未覆盖
+#[test]
+fn commit_window_race_on_execute_reports_conflict_and_preserves_external() {
+    let _serial = lock();
+    let (_dir, paths, root, ids, befores, plan_id) = crash_project("提交窗口·执行");
+    let external = befores[1].replace("旧名二。", "李明月在屋内。");
+    let target = paths.file_for_id(&ids[1]).unwrap();
+    let hook_target = target.clone();
+    let hook_content = external.clone();
+    let outcome = execute_with_commit_hook(root.clone(), plan_id, move |path, stage| {
+        if stage == Stage::BeforeSwap && path == hook_target {
+            std::fs::write(&hook_target, &hook_content).unwrap();
+        }
+    });
+    let (summary, message, changed) = expect_failed(outcome);
+    assert!(message.contains("未覆盖"), "{message}");
+    assert!(message.contains("第 2 个片段"), "{message}");
+    assert_eq!(summary.state, BatchState::RolledBack);
+    assert!(changed.is_empty(), "全部回滚，净改动为空：{changed:?}");
+
+    assert_eq!(read_frag(&paths, &ids[0]), befores[0], "第 1 个已回滚");
+    assert_eq!(read_frag(&paths, &ids[1]), external, "外部新稿一字不动");
+    assert_eq!(read_frag(&paths, &ids[2]), befores[2]);
+    let history_dir = root.join(".novelstudio").join("history").join(&ids[1]);
+    for entry in std::fs::read_dir(&history_dir).unwrap().flatten() {
+        let content = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        assert!(
+            !content.contains("李明月"),
+            "版本历史快照不是外部新稿：{content:?}"
+        );
+    }
+
+    let detail = block(commands::replace_batch_detail(
+        root.display().to_string(),
+        summary.id.clone(),
+    ))
+    .unwrap();
+    assert_eq!(detail.fragments[0].status, FragmentBatchStatus::RolledBack);
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Conflict);
+    assert_eq!(detail.fragments[2].status, FragmentBatchStatus::Pending);
+    assert!(detail.action_targets.complete.is_empty());
+    assert!(detail.action_targets.rollback.is_empty());
+}
+
+/// 6 片段现场 + 预览登记（恢复路径的用例需要多个待写片段）
+fn crash_project_six(
+    name: &str,
+) -> (
+    tempfile::TempDir,
+    ProjectPaths,
+    PathBuf,
+    Vec<String>,
+    Vec<String>,
+    String,
+) {
+    let (dir, paths, root) = setup(name);
+    let numerals = ["一", "二", "三", "四", "五", "六"];
+    let bodies: Vec<String> = numerals.iter().map(|n| format!("旧名{n}。")).collect();
+    let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    let ids = make_fragments(&paths, &refs);
+    let befores = ids.iter().map(|id| read_frag(&paths, id)).collect();
+    let plan = block(commands::replace_preview(
+        root.display().to_string(),
+        opts("旧名", "新名"),
+        ReplaceScope::All,
+    ))
+    .unwrap();
+    (dir, paths, root, ids, befores, plan.plan_id)
+}
+
+/// 崩溃后续做第 6 个片段：暂存回读校验之后外部编辑器保存 → 未覆盖、报冲突；
+/// 回执的净改动恰为本次补写的 4 个；批次仍未完成，回退目标是已写入的 5 个
+#[test]
+fn commit_window_race_on_recover_complete_reports_conflict_and_changed_ids() {
+    let _serial = lock();
+    let (_dir, paths, root, ids, befores, plan_id) = crash_project_six("提交窗口·续做");
+    let afters: Vec<String> = befores.iter().map(|b| b.replace("旧名", "新名")).collect();
+    let (summary, _, _) = expect_failed(execute_with_fault(
+        root.clone(),
+        plan_id,
+        test_hooks::Fault::CrashAfterWrites { nth: 1 },
+    ));
+    let external = befores[5].replace("旧名六。", "李明月在屋内。");
+    assert_ne!(external, befores[5], "测试前提：新稿确实不同于原文");
+    let hook_target = paths.file_for_id(&ids[5]).unwrap();
+    let hook_content = external.clone();
+    let outcome = recover_with_commit_hook(
+        root.clone(),
+        summary.id.clone(),
+        RecoverAction::Complete,
+        move |path, stage| {
+            if stage == Stage::AfterStagedVerify && path == hook_target {
+                std::fs::write(&hook_target, &hook_content).unwrap();
+            }
+        },
+    );
+    let RecoverOutcome::Conflict {
+        conflicts,
+        message,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Conflict，实际：{outcome:?}")
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].fragment_id, ids[5]);
+    assert!(message.contains("已续做 4 个片段后停止"), "{message}");
+    assert_eq!(changed_fragment_ids, ids[1..5], "净改动恰为本次补写的片段");
+    assert_eq!(read_frag(&paths, &ids[0]), afters[0]);
+    for i in 1..5 {
+        assert_eq!(
+            read_frag(&paths, &ids[i]),
+            afters[i],
+            "片段 {} 已补写",
+            i + 1
+        );
+    }
+    assert_eq!(read_frag(&paths, &ids[5]), external, "外部新稿一字不动");
+
+    let detail = block(commands::replace_batch_detail(
+        root.display().to_string(),
+        summary.id.clone(),
+    ))
+    .unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+    assert_eq!(detail.fragments[5].status, FragmentBatchStatus::Conflict);
+    assert!(detail.action_targets.complete.is_empty());
+    assert_eq!(detail.action_targets.rollback, ids[0..5]);
+}
+
+/// 部分回滚后（rolledBack / written / pending）：详情给出权威目标——续做含已回滚的
+/// 片段；真实续做的净改动与之吻合
+#[test]
+fn mixed_batch_targets_and_changed_ids_through_commands() {
+    let _serial = lock();
+    let (_dir, paths, root, ids, befores, plan_id) = crash_project("部分回滚·权威目标");
+    let root_str = root.display().to_string();
+    let afters: Vec<String> = befores.iter().map(|b| b.replace("旧名", "新名")).collect();
+    // 故障钩子是线程局部的，命令把事务放到阻塞线程池上：在专用线程里直调库层执行入口
+    let root_for_thread = root.clone();
+    let outcome = std::thread::scope(|s| {
+        s.spawn(move || {
+            test_hooks::set_faults(vec![
+                test_hooks::Fault::FragmentWrite { nth: 3 },
+                test_hooks::Fault::RollbackWrite { nth: 2 },
+            ]);
+            let outcome =
+                lib::replace_execute(&root_for_thread, &plan_id, &Selection::All).unwrap();
+            test_hooks::set_faults(Vec::new());
+            outcome
+        })
+        .join()
+        .unwrap()
+    });
+    let (summary, _, changed) = expect_failed(outcome);
+    assert_eq!(summary.state, BatchState::FailedPartial);
+    assert_eq!(changed, ids[1..2], "只有第 2 个仍是替换后内容");
+
+    let detail = block(commands::replace_batch_detail(
+        root_str.clone(),
+        summary.id.clone(),
+    ))
+    .unwrap();
+    let statuses: Vec<FragmentBatchStatus> = detail.fragments.iter().map(|f| f.status).collect();
+    assert_eq!(
+        statuses,
+        vec![
+            FragmentBatchStatus::RolledBack,
+            FragmentBatchStatus::Written,
+            FragmentBatchStatus::Pending
+        ]
+    );
+    assert_eq!(
+        detail.action_targets.complete,
+        vec![ids[0].clone(), ids[2].clone()],
+        "续做目标含已回滚的第 1 个"
+    );
+    assert_eq!(detail.action_targets.rollback, ids[1..2]);
+    assert!(detail.action_targets.undo.is_empty());
+
+    let done = block(commands::replace_recover(
+        root_str.clone(),
+        summary.id.clone(),
+        "complete".into(),
+    ))
+    .unwrap();
+    let (batch, changed) = expect_recovered(done);
+    assert_eq!(batch.state, BatchState::Applied);
+    assert_eq!(
+        changed,
+        vec![ids[0].clone(), ids[2].clone()],
+        "真实续做改写的正是权威目标"
+    );
+    for i in 0..3 {
+        assert_eq!(read_frag(&paths, &ids[i]), afters[i]);
+    }
+    let after = block(commands::replace_batch_detail(root_str, summary.id.clone())).unwrap();
+    assert!(after.action_targets.complete.is_empty());
+    assert!(after.action_targets.rollback.is_empty());
+    assert_eq!(
+        after.action_targets.undo, ids,
+        "已替换批次的撤销目标是全部片段"
+    );
+}
+
+/// 崩溃后回退：第 1 个已回写、第 2 个被外部换稿 → 冲突回执的净改动恰为 [f_0001]，
+/// 详情按盘面给出 pending / conflict / written，续做目标为已回写的那个
+#[test]
+fn rollback_mid_conflict_changed_ids_through_commands() {
+    let _serial = lock();
+    let (_dir, paths, root, ids, befores, plan_id) = crash_project("回退中途冲突");
+    let (summary, _, _) = expect_failed(execute_with_fault(
+        root.clone(),
+        plan_id,
+        test_hooks::Fault::CrashAfterWrites { nth: 3 },
+    ));
+    let external = befores[1].replace("旧名二。", "李明月在屋内。");
+    let outcome = recover_with_fault(
+        root.clone(),
+        summary.id.clone(),
+        RecoverAction::Rollback,
+        test_hooks::Fault::SwapBeforeRecoverWrite {
+            nth: 2,
+            content: external.clone(),
+        },
+    );
+    let RecoverOutcome::Conflict {
+        conflicts,
+        changed_fragment_ids,
+        ..
+    } = outcome
+    else {
+        panic!("期望 Conflict，实际：{outcome:?}")
+    };
+    assert_eq!(conflicts[0].fragment_id, ids[1]);
+    assert_eq!(
+        changed_fragment_ids,
+        ids[0..1],
+        "净改动恰为本次回写的第 1 个"
+    );
+    assert_eq!(read_frag(&paths, &ids[0]), befores[0]);
+    assert_eq!(read_frag(&paths, &ids[1]), external);
+    let detail = block(commands::replace_batch_detail(
+        root.display().to_string(),
+        summary.id.clone(),
+    ))
+    .unwrap();
+    let statuses: Vec<FragmentBatchStatus> = detail.fragments.iter().map(|f| f.status).collect();
+    assert_eq!(
+        statuses,
+        vec![
+            FragmentBatchStatus::Pending,
+            FragmentBatchStatus::Conflict,
+            FragmentBatchStatus::Written
+        ]
+    );
+    assert_eq!(detail.action_targets.complete, ids[0..1]);
+    assert!(detail.action_targets.rollback.iter().eq(ids[2..].iter()));
 }

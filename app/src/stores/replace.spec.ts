@@ -33,6 +33,7 @@ vi.mock('./book', () => ({ useBookStore: () => ({ running: false }) }))
 import { useReplaceStore } from './replace'
 import { useWorkspaceStore } from './workspace'
 import type {
+    BatchDetailDto,
     BatchFragmentDto,
     BatchSummaryDto,
     PlanFragmentDto,
@@ -938,6 +939,35 @@ describe('撤销恢复的草稿防线', () => {
             expect(ws.externalEpochOf('f_03')).toBe(0)
         })
     }
+
+    it('回执缺 actionTargets（旧回执 / 夹具）→ 按状态推导目标，rolledBack 片段的草稿照样拦续做', async() => {
+        const { ws, r } = await boot()
+        await draftIn(ws, 'f_01', 'dirty')
+        const legacy = { ...partial, actionTargets: undefined } as unknown as BatchDetailDto
+
+        const recovering = r.recover('b_9', 'complete')
+        details[0]!.resolve(legacy)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await recovering).toBeNull()
+        expect(ops.length).toBe(0)
+        expect(r.batchBlockFor('b_9', 'complete')?.ids).toEqual(['f_01'])
+    })
+
+    it('自相矛盾的回执（未完成批次该动作目标为空却存在 written 片段）→ 退回按状态推导，不放过草稿', async() => {
+        const { ws, r } = await boot()
+        await draftIn(ws, 'f_02', 'conflict')
+        const inconsistent: BatchDetailDto = {
+            ...partial,
+            actionTargets: { undo: [], complete: partial.actionTargets.complete, rollback: [] },
+        }
+
+        const blocked = r.recover('b_9', 'rollback')
+        details[0]!.resolve(inconsistent)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(await blocked).toBeNull()
+        expect(ops.length).toBe(0)
+        expect(r.batchBlockFor('b_9', 'rollback')?.ids).toEqual(['f_02'])
+    })
 
     it('部分回滚回退：只碰 written 的 f_02——它的草稿拦回退，其余草稿不拦', async() => {
         const { ws, r } = await boot()
