@@ -255,7 +255,9 @@ export const useReplaceStore = defineStore('replace', () => {
     })
     const scopeKey = (s: ReplaceScopeDto): string => JSON.stringify(s)
 
-    /** 预览立即失效：清空计划、勾选、游标、过期标记与上次结果；在途回执作废 */
+    /** 预览立即失效：清空计划、勾选、游标、过期标记与上次结果；在途回执作废。
+     *  等待态一并复位——被作废的回执走不到 finally 的复位分支（current() 已假），
+     *  不在这里清，界面直接调 invalidate（如取消 / 关面板）就会永远转圈 */
     function invalidate(): void {
         seq++
         plan.value = null
@@ -265,6 +267,7 @@ export const useReplaceStore = defineStore('replace', () => {
         staleFragmentIds.value = []
         lastOutcome.value = null
         previewError.value = ''
+        previewing.value = false
     }
 
     let previewTimer: ReturnType<typeof setTimeout> | null = null

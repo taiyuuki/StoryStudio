@@ -300,6 +300,27 @@ describe('条件变化与预览', () => {
         expect(previews.length).toBe(2) // 不再多发
     })
 
+    it('不改条件直接失效：在途预览回执作废，计划、勾选与等待态不残留', async() => {
+        const { r } = await boot()
+        r.setConditions({ query: '旧' })
+        await vi.advanceTimersByTimeAsync(400)
+        expect(previews.length).toBe(1)
+        expect(r.previewing).toBe(true)
+
+        // 界面直接失效（如取消 / 关闭面板），条件没变——没有条件双保险可依，
+        // 只能靠请求序号把在途回执顶掉
+        r.invalidate()
+        expect(r.plan).toBeNull()
+        expect(r.selectedIds.size).toBe(0)
+
+        previews[0]!.resolve(plan([frag()], [hit('f_01', 0)]))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(r.plan).toBeNull() // 失效之后回执不得再把计划落回来
+        expect(r.selectedIds.size).toBe(0)
+        expect(r.currentId).toBeNull()
+        expect(r.previewing).toBe(false) // 回执已作废，等待态必须复位（否则永远转圈）
+    })
+
     it('预览参数与条件、范围逐字段对应', async() => {
         const { r } = await boot()
         r.setConditions({ query: '龙', replacement: '凤', caseSensitive: true, regex: true })
