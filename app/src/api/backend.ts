@@ -381,6 +381,157 @@ export interface SearchHitDto {
     occurrences:  number
 }
 
+// ── 全书查找替换（RFC-0020）────────────────────────────────
+// 与 Rust 侧 replace_engine / replace_batch 的类型逐一对应（camelCase）。
+// 计划由后端计算并保管，前端只回传 planId 与勾选的匹配项 ID；不传路径、偏移或正文。
+
+/** 匹配与替换条件 */
+export interface MatchOptionsDto {
+
+    /** 查找内容：普通文本按字面、正则按表达式解释 */
+    query: string
+
+    /** 替换内容：普通文本按字面、正则支持 $1 / ${name} / $$ */
+    replacement:   string
+    caseSensitive: boolean
+    regex:         boolean
+}
+
+/** 作用范围：全书 / 指定卷（order，0 = 未分卷）/ 指定章节 / 指定场景 */
+export type ReplaceScopeDto
+    = { kind: 'all' } | { kind: 'chapter', id: string } | { kind: 'scene', id: string } | { kind: 'volume', order: number }
+
+export interface PlanSummaryDto {
+    totalMatches:     number
+    matchedFragments: number
+
+    /** 替换后正文真的会变的片段数（= 写入范围） */
+    changedFragments: number
+    scenes:           number
+    chapters:         number
+    volumes:          number
+
+    /** 有命中但替换前后正文完全相同的片段数（不写入） */
+    unchangedFragments:  number
+    unreadableFragments: number
+}
+
+export interface PlanFragmentDto {
+    fragmentId:   string
+    sceneId:      string
+    sceneTitle:   string | null
+    sceneNo:      number
+    chapterId:    string
+    chapterTitle: string
+    chapterNo:    number
+
+    /** 1 起；0 = 未分卷 */
+    volumeOrder: number
+    volumeName:  string | null
+
+    /** 整个片段文件内容的指纹 */
+    fingerprint: string
+    matchCount:  number
+
+    /** 应用全部命中后正文是否真的改变（false = 不进入写入范围） */
+    changes: boolean
+}
+
+/** 一个匹配项（start / end 是片段正文的字节偏移，仅供展示，执行不依赖前端回传） */
+export interface PlanMatchDto {
+
+    /** `<fragmentId>#<ordinal>` */
+    id:         string
+    fragmentId: string
+    ordinal:    number
+    start:      number
+    end:        number
+    matched:    string
+
+    /** 替换后的文本（正则已展开分组引用） */
+    replaced:      string
+    contextBefore: string
+    contextAfter:  string
+}
+
+export interface UnreadableFragmentDto {
+    fragmentId: string
+    sceneId:    string
+    chapterId:  string
+    reason:     string
+}
+
+/** 替换计划：一次预览的完整结果，不截断 */
+export interface ReplacePlanDto {
+    planId:      string
+    projectRoot: string
+    bookId:      string
+    createdMs:   number
+    options:     MatchOptionsDto
+    scope:       ReplaceScopeDto
+    summary:     PlanSummaryDto
+    fragments:   PlanFragmentDto[]
+    matches:     PlanMatchDto[]
+    unreadable:  UnreadableFragmentDto[]
+    planHash:    string
+}
+
+export type BatchKindDto = 'replace' | 'undo'
+
+/** applying = 未完成（进程崩溃会停在这里）；failedPartial = 需人工恢复 */
+export type BatchStateDto = 'applied' | 'applying' | 'failedPartial' | 'rolledBack' | 'undone'
+
+export type FragmentBatchStatusDto = 'conflict' | 'pending' | 'rolledBack' | 'written'
+
+export interface BatchFragmentDto {
+    fragmentId:   string
+    sceneId:      string
+    chapterId:    string
+    chapterTitle: string
+    matchCount:   number
+    status:       FragmentBatchStatusDto
+}
+
+export interface BatchSummaryDto {
+    id:               string
+    kind:             BatchKindDto
+    createdMs:        number
+    finishedMs:       number | null
+    state:            BatchStateDto
+    options:          MatchOptionsDto
+    scope:            ReplaceScopeDto
+    totalMatches:     number
+    totalFragments:   number
+    writtenFragments: number
+    chapters:         number
+    message:          string | null
+    undoneBy:         string | null
+    undoes:           string | null
+}
+
+export interface BatchDetailDto {
+    summary:   BatchSummaryDto
+    fragments: BatchFragmentDto[]
+}
+
+export interface FragmentConflictDto {
+    fragmentId:   string
+    sceneId:      string
+    chapterTitle: string
+    reason:       string
+}
+
+export type ExecuteOutcomeDto
+    = { status: 'applied', batch: BatchSummaryDto, changedFragmentIds: string[] } | { status: 'failed', batch: BatchSummaryDto | null, message: string } | { status: 'stale', changedFragmentIds: string[] }
+
+export type UndoOutcomeDto
+    = { status: 'conflict', conflicts: FragmentConflictDto[], message: string } | { status: 'failed', batch: BatchSummaryDto | null, message: string } | { status: 'undone', batch: BatchSummaryDto, undoBatchId: string, changedFragmentIds: string[] }
+
+export type RecoverActionDto = 'complete' | 'rollback'
+
+export type RecoverOutcomeDto
+    = { status: 'conflict', conflicts: FragmentConflictDto[], message: string } | { status: 'failed', batch: BatchSummaryDto | null, message: string } | { status: 'recovered', batch: BatchSummaryDto, changedFragmentIds: string[] }
+
 /** 整章阅读的单场景正文（片段以空行连接） */
 export interface ChapterSceneTextDto {
     sceneId:   string
@@ -2275,6 +2426,35 @@ export const api = {
     /** 全书正文关键词检索（按阅读顺序返回命中片段与上下文摘录） */
     searchText(root: string, query: string) {
         return call<SearchHitDto[]>('search_text', { root, query })
+    },
+
+    // ── 全书查找替换（RFC-0020）：计划在后端计算并保管，执行只回传 planId 与勾选项 ──
+    /** 预览（只读，不改正文）：完整匹配集合、上下文与影响范围 */
+    replacePreview(root: string, options: MatchOptionsDto, scope: ReplaceScopeDto) {
+        return call<ReplacePlanDto>('replace_preview', { root, options, scope })
+    },
+
+    /** 执行：matchIds 为 null = 全部匹配项；后端按指纹复核计划，过期返回 stale */
+    replaceExecute(root: string, planId: string, matchIds: string[] | null) {
+        return call<ExecuteOutcomeDto>('replace_execute', { root, planId, matchIds })
+    },
+
+    /** 撤销一笔已完成的替换（全有或全无；内容已被继续修改则 conflict） */
+    replaceUndo(root: string, batchId: string) {
+        return call<UndoOutcomeDto>('replace_undo', { root, batchId })
+    },
+
+    /** 批量替换历史（按时间倒序，含未完成批次） */
+    replaceBatches(root: string) {
+        return call<BatchSummaryDto[]>('replace_batches', { root })
+    },
+    replaceBatchDetail(root: string, batchId: string) {
+        return call<BatchDetailDto>('replace_batch_detail', { root, batchId })
+    },
+
+    /** 恢复未完成批次：续做或回退 */
+    replaceRecover(root: string, batchId: string, action: RecoverActionDto) {
+        return call<RecoverOutcomeDto>('replace_recover', { root, batchId, action })
     },
 
     /** Agent 对话：步骤经回调实时推送 */

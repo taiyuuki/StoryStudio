@@ -2,7 +2,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { type FragmentDraft, countWords, useFragmentSaves } from './fragmentSaves'
+import { type FragmentDraft, type SaveState, countWords, useFragmentSaves } from './fragmentSaves'
 import { useUiStore } from './ui'
 import { useBookStore } from './book'
 import type {
@@ -2158,6 +2158,48 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
     }
 
+    // ── 全书查找替换（RFC-0020）：批量写入与编辑器的衔接 ──────────────
+    //
+    // 批量替换 / 撤销由 Rust 事务层直接落盘，当前场景里的片段随后经文件监听
+    // （或下方的主动刷新）换上新正文。外部文本进 CodeMirror 时默认会进撤销栈：
+    // 替换后按 Ctrl/Cmd+Z 会把替换前的正文重新写回去。所以批量写入之前先给受
+    // 影响的片段「记一代」，编辑器看到正文变化且代数变了就重置撤销栈（只对批量
+    // 写入生效；妙笔改写等其它外部写入维持原行为）。
+    const externalEpochs = reactive(new Map<string, number>())
+
+    /** 片段的外部重置代数（批量替换 / 撤销每记一次 +1；编辑器据此重置撤销栈） */
+    function externalEpochOf(fragmentId: string): number {
+        return externalEpochs.get(fragmentId) ?? 0
+    }
+
+    /** 批量写入发起前调用：这些片段接下来的正文变化要重置编辑器撤销栈 */
+    function armExternalReset(fragmentIds: string[]): void {
+        for (const id of fragmentIds) externalEpochs.set(id, (externalEpochs.get(id) ?? 0) + 1)
+    }
+
+    /** 批量写入未发生（过期 / 被阻止 / 全部回滚）时撤销标记 */
+    function disarmExternalReset(fragmentIds: string[]): void {
+        for (const id of fragmentIds) {
+            const left = (externalEpochs.get(id) ?? 0) - 1
+            if (left <= 0) externalEpochs.delete(id)
+            else externalEpochs.set(id, left)
+        }
+    }
+
+    /** 批量替换 / 撤销落盘后立即同步（不等文件监听）：按片段批次走既有分流——
+     *  重读当前场景、同步章节树与全书字数、重排编译与统计、计代时间线索引。
+     *  监听随后送来的同一批文件是内容相等的重复事件，按既有去重规则成为 no-op */
+    function afterExternalBatchWrite(changedIds: string[]): void {
+        if (!root.value || changedIds.length === 0) return
+        routeFsBatch(new Set(changedIds.map(id => `fragments/${id}.md`)))
+    }
+
+    /** 片段的草稿状态：null = 没有草稿（已保存）。批量替换执行前用它核对受影响
+     *  片段：有未保存 / 保存中 / 冲突 / 保存失败的一律阻止，不丢任何草稿 */
+    function draftStateOf(fragmentId: string): SaveState | null {
+        return draftFor(fragmentId)?.state ?? null
+    }
+
     /** 用户主动放弃等待：结束 UI 等待态；后台若仍在生成，结果会经 done 消息自动出现 */
     function aiAbandonWait() {
         if (!aiWriting.value) return
@@ -2255,6 +2297,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         aiStreamText,
         aiWriteScene,
         aiAbandonWait,
+        externalEpochOf,
+        armExternalReset,
+        disarmExternalReset,
+        afterExternalBatchWrite,
+        draftStateOf,
     }
 })
 
