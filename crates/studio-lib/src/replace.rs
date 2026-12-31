@@ -10,7 +10,11 @@
 //!
 //! 契约（接口冻结）：类型字段不得增删改名，函数签名不变。
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+use story_project_format::ProjectPaths;
 
 use crate::error::StudioError;
 use crate::replace_batch::{
@@ -29,14 +33,43 @@ pub use crate::replace_engine::{
 /// 进程内计划表最多保留的计划数（更早的淘汰）
 pub const MAX_PLANS: usize = 8;
 
+/// 进程内计划表：登记顺序保存，超出 [`MAX_PLANS`] 淘汰最早登记的计划
+static PLANS: OnceLock<Mutex<Vec<ReplacePlan>>> = OnceLock::new();
+
+fn plan_table() -> &'static Mutex<Vec<ReplacePlan>> {
+    PLANS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_plan_inner(plan: ReplacePlan) {
+    let mut table = plan_table().lock().unwrap();
+    // 同 plan_id 重新登记时覆盖（预览重试不产生重复条目）
+    match table.iter_mut().find(|p| p.plan_id == plan.plan_id) {
+        Some(slot) => *slot = plan,
+        None => {
+            table.push(plan);
+            while table.len() > MAX_PLANS {
+                table.remove(0); // 淘汰最早登记的
+            }
+        }
+    }
+}
+
+/// 测试缝（不出现在文档里）：登记手工构造的计划。引擎由并行任务实现，
+/// 端到端用例先用它把计划送进计划表；与真实引擎的联调在集成时完成。
+#[doc(hidden)]
+pub fn register_plan(plan: ReplacePlan) {
+    register_plan_inner(plan);
+}
+
 /// 计算计划并登记到进程内计划表（调用方持读守卫）
 pub fn preview(
     root: &Path,
     options: &MatchOptions,
     scope: &ReplaceScope,
 ) -> Result<ReplacePlan, StudioError> {
-    let _ = (root, options, scope);
-    Err(StudioError::Config("契约桩：待任务 B 实现".into()))
+    let plan = crate::replace_engine::preview(root, options, scope)?;
+    register_plan_inner(plan.clone());
+    Ok(plan)
 }
 
 /// 按计划 ID 执行（调用方持写闸）：
@@ -50,8 +83,85 @@ pub fn execute(
     plan_id: &str,
     selection: &Selection,
 ) -> Result<ExecuteOutcome, StudioError> {
-    let _ = (root, plan_id, selection, execute_batch);
-    Err(StudioError::Config("契约桩：待任务 B 实现".into()))
+    // 1. 取回计划（进程重启 / 被淘汰后计划表为空，必须重新预览）
+    let plan = {
+        let table = plan_table().lock().unwrap();
+        table.iter().find(|p| p.plan_id == plan_id).cloned()
+    }
+    .ok_or_else(|| StudioError::Config("预览已失效，请重新预览".into()))?;
+
+    // 2. 项目根与书目必须一致：计划里的偏移量只对那份内容成立
+    if root.to_string_lossy() != plan.project_root {
+        return Err(StudioError::Config(format!(
+            "预览属于其它项目（{}），请重新预览",
+            plan.project_root
+        )));
+    }
+    let paths = ProjectPaths::new(root);
+    let structure = crate::mutations::load_structure(&paths)?;
+    if structure.book.id != plan.book_id {
+        return Err(StudioError::Config("书目与预览时不一致，请重新预览".into()));
+    }
+
+    // 3. 选中命中必须都在计划里（防前端回传过期的匹配项 ID）。
+    //    用 HashSet：全选时这一步对每条命中都要查一次，全书的命中量级上万，
+    //    Vec::contains 会退化成 O(n²)
+    let selected_ids: HashSet<&str> = match selection {
+        Selection::All => plan.matches.iter().map(|m| m.id.as_str()).collect(),
+        Selection::Matches { ids } => {
+            if ids.is_empty() {
+                return Err(StudioError::Config("没有选中任何匹配项".into()));
+            }
+            let known: HashSet<&str> = plan.matches.iter().map(|m| m.id.as_str()).collect();
+            if let Some(unknown) = ids.iter().find(|id| !known.contains(id.as_str())) {
+                return Err(StudioError::Config(format!(
+                    "预览已失效：包含未知匹配项 {unknown}"
+                )));
+            }
+            ids.iter().map(String::as_str).collect()
+        }
+    };
+
+    // 4. 逐片段核对：指纹一致且仍在计划的场景 / 章节位置上；任一不符 → Stale
+    //    （只核对会写入的片段：changes == false 或未被选中的片段不在范围内）
+    let selected_fragments: HashSet<&str> = plan
+        .matches
+        .iter()
+        .filter(|m| selected_ids.contains(&m.id.as_str()))
+        .map(|m| m.fragment_id.as_str())
+        .collect();
+    let mut stale = Vec::new();
+    for pf in &plan.fragments {
+        if !pf.changes || !selected_fragments.contains(pf.fragment_id.as_str()) {
+            continue;
+        }
+        let fresh = paths
+            .file_for_id(&pf.fragment_id)
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        let intact = match fresh {
+            Some(content) => {
+                crate::replace_engine::content_fingerprint(&content) == pf.fingerprint
+                    && structure
+                        .scene
+                        .get(&pf.scene_id)
+                        .is_some_and(|s| s.fragments.iter().any(|f| f == &pf.fragment_id))
+                    && structure
+                        .chapter
+                        .get(&pf.chapter_id)
+                        .is_some_and(|c| c.scenes.iter().any(|s| s == &pf.scene_id))
+            }
+            None => false,
+        };
+        if !intact {
+            stale.push(pf.fragment_id.clone());
+        }
+    }
+    if !stale.is_empty() {
+        return Ok(ExecuteOutcome::Stale {
+            changed_fragment_ids: stale,
+        });
+    }
+    execute_batch(root, &plan, selection)
 }
 
 /// 撤销一笔批次（调用方持写闸）；见 [`crate::replace_batch`]
