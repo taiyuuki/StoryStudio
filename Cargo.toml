@@ -39,6 +39,9 @@ clap = { version = "4.6.10", features = ["derive"] }
 # 多模式匹配（RFC-0006 §8.3）
 aho-corasick = "1.1.5"
 
+# 全书查找替换（RFC-0020）：普通文本按字面转义后与正则同引擎匹配
+regex = "1"
+
 # HTTP 客户端（AI Provider）
 reqwest = { version = "0.13.5", features = ["json", "blocking", "stream"] }
 serde_json = "1.0.157"

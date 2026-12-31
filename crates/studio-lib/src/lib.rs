@@ -28,6 +28,9 @@ pub mod project;
 pub mod project_lock;
 pub mod prompt_custom;
 mod prompts;
+pub mod replace;
+pub mod replace_batch;
+pub mod replace_engine;
 pub mod review;
 pub mod review_report;
 pub mod scene_index;
@@ -75,6 +78,12 @@ pub use project::{
     save_book_meta, FileCounts, PeekEntry, Project, ProjectInfo, ProjectPeek,
 };
 pub use prompt_custom::{PromptEntry, PromptSpec, PROMPT_SPECS};
+pub use replace::{
+    batch_detail as replace_batch_detail, execute as replace_execute,
+    list_batches as replace_list_batches, preview as replace_preview, recover as replace_recover,
+    undo as replace_undo, BatchDetail, BatchKind, BatchState, BatchSummary, ExecuteOutcome,
+    MatchOptions, RecoverAction, RecoverOutcome, ReplacePlan, ReplaceScope, Selection, UndoOutcome,
+};
 pub use review::{
     build_review_overview, issue_key, review_overview, ReviewChapter, ReviewChapterState,
     ReviewCounts, ReviewIssue, ReviewOverview, ReviewRule, ReviewSceneRef, ReviewStats,
