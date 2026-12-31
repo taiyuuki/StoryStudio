@@ -313,9 +313,12 @@ export interface SceneDto {
 }
 
 export interface ChapterDto {
-    id:     string
-    title:  string
-    scenes: SceneDto[]
+    id:    string
+    title: string
+
+    /** 所属卷序号（1 起）；0 = 未分卷。旧后端 / 夹具可能缺失，缺失视为未分卷 */
+    volumeOrder?: number
+    scenes:       SceneDto[]
 }
 
 export interface WorkspaceDto {

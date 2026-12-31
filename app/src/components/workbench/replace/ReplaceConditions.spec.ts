@@ -4,8 +4,9 @@
 //
 // 钉住的契约：输入写回 store.query / store.replacement；开关写回 caseSensitive /
 // regex 且条件变化触发防抖重预览（400ms 后 replace_preview 落到后端）；范围选项
-// 按当前场景解析出 当前场景 / 当前章节 / 所在卷（volumeOrder 解析不到不显示），
-// 切换写回 scope；Enter 跳过防抖立即预览。
+// 按当前场景解析出 当前场景 / 当前章节 / 所在卷（ChapterDto.volumeOrder 为 0 或
+// 缺失不显示），切换写回 scope；store 里已选的 scope 不在推导选项里时追加标出
+// 标题的显式选项（显示与实际请求一致）；Enter 跳过防抖立即预览。
 import { expect, it, onTestFinished, vi } from 'vitest'
 
 const bridge = vi.hoisted(() => ({ invoke: vi.fn() }))
@@ -57,8 +58,7 @@ async function mountConditions(opts: { withChapter?: boolean } = {}) {
     const workspace = useWorkspaceStore()
     workspace.root = '/book'
 
-    // 真实 store 只按 ChapterDto 取章节；volumeOrder 是设计阶段信息（ChapterDto
-    // 上没有这个字段，解析不到就不显示），夹具里带一卷来覆盖「所在卷」分支
+    // 真实 store 只按 ChapterDto 取章节；夹具里带一卷来覆盖「所在卷」分支
     workspace.ws = {
         root:     '/book',
         name:     '书',
@@ -162,6 +162,76 @@ it('章节解析不到（当前场景不在 ws.chapters 里）：当前章节与
     expect(descendants(byAction('scope')!).filter(n => n.tag === 'option')
         .map(o => o.content))
         .toEqual(['全书', '当前场景'])
+})
+
+it('volumeOrder 为 0 或缺失：所在卷不显示（既有行为不回退）', async() => {
+    bridge.invoke.mockImplementation(() => Promise.resolve(REPLACE_PLAN))
+    const { workspace, byAction } = await mountConditions()
+    const select = byAction('scope')!
+    const labels = () => descendants(select).filter(n => n.tag === 'option')
+        .map(o => o.content)
+
+    // 0 = 未分卷，与缺失同样没有「所在卷」
+    workspace.ws!.chapters[0]!.volumeOrder = 0
+    await settle()
+    expect(labels()).toEqual(['全书', '当前场景', '当前章节'])
+
+    delete workspace.ws!.chapters[0]!.volumeOrder
+    await settle()
+    expect(labels()).toEqual(['全书', '当前场景', '当前章节'])
+})
+
+it('选「当前场景」后切到别的场景：select 显示旧场景标题（不是「全书」），store scope 不变', async() => {
+    bridge.invoke.mockImplementation(() => Promise.resolve(REPLACE_PLAN))
+    const { replace, workspace, byAction } = await mountConditions()
+    const select = byAction('scope')!
+
+    handler(select, 'onChange')({ target: { value: 'scene' } })
+    expect(replace.scope).toEqual({ kind: 'scene', id: 'sc_1_1' })
+
+    // 在章节树里切到另一场景（ch_2 不在夹具 ws 里 → 推导选项只剩 全书 / 当前场景）
+    workspace.scene = sceneDetail('sc_2_1', 'ch_2')
+    await settle()
+
+    const selected = descendants(select).filter(n => n.tag === 'option')
+        .find(o => o.props.selected)
+    expect(selected, '旧场景不在推导选项里时应有对应显式选项').toBeDefined()
+    expect(selected!.content).toBe('场景：雾夜来客')
+    expect(selected!.content).not.toContain('全书')
+    expect(replace.scope).toEqual({ kind: 'scene', id: 'sc_1_1' })
+})
+
+it('scope 指向的章节 / 卷不在推导选项里：追加「章节：…」「卷：…」显式选项', async() => {
+    bridge.invoke.mockImplementation(() => Promise.resolve(REPLACE_PLAN))
+    const { replace, workspace, byAction } = await mountConditions()
+    const select = byAction('scope')!
+
+    // 夹具 ws 再放一章 ch_2（渡口，卷 2）：当前场景在 ch_1，它不在推导选项里
+    workspace.ws!.chapters.push({
+        id:          'ch_2',
+        title:       '渡口',
+        volumeOrder: 2,
+        scenes:      [{ id: 'sc_2_1', chapterId: 'ch_2', title: '渡口夜话', pov: null, mood: null, summary: null, fragmentCount: 1, wordCount: 1 }],
+    })
+
+    replace.setScope({ kind: 'chapter', id: 'ch_2' })
+    await settle()
+    let selected = descendants(select).filter(n => n.tag === 'option')
+        .find(o => o.props.selected)
+    expect(selected!.content).toBe('章节：渡口')
+
+    replace.setScope({ kind: 'volume', order: 2 })
+    await settle()
+    selected = descendants(select).filter(n => n.tag === 'option')
+        .find(o => o.props.selected)
+    expect(selected!.content).toBe('卷：第2卷')
+
+    // 回到「全书」：显示恢复
+    replace.setScope({ kind: 'all' })
+    await settle()
+    selected = descendants(select).filter(n => n.tag === 'option')
+        .find(o => o.props.selected)
+    expect(selected!.content).toBe('全书')
 })
 
 it('Enter 立即预览（不等防抖）', async() => {

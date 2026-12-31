@@ -91,14 +91,15 @@ function onKeydown(e: KeyboardEvent): void {
     }
 }
 
-/** 定位正文：先收起工作台（让正文露出来），再切场景、引文高亮 */
+/** 定位正文：先收起工作台（让正文露出来），再切场景、按命中区间精确高亮
+ *  （start/end 是片段正文的字节偏移；正文已改等核对不过时内部回退引文匹配） */
 async function locateCurrent(): Promise<void> {
     const m = replace.matchById.get(replace.currentId ?? '')
     const fragment = m ? replace.fragmentById.get(m.fragmentId) : undefined
     if (!m || !fragment) return
     ui.replaceOpen = false
     await workspace.selectScene(fragment.sceneId)
-    requestFragmentReveal(fragment.fragmentId, m.matched)
+    requestFragmentReveal(fragment.fragmentId, m.matched, { start: m.start, end: m.end })
 }
 
 // ── 统计条：来自计划摘要与 store 的选择集合 ─────────────────

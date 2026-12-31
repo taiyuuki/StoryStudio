@@ -5,7 +5,9 @@
 // watch pending，命中自己的 fragmentId 时调用 revealQuote 在编辑器里
 // 滚动到引文处并高亮闪烁。引文在片段内有多处匹配时，连续请求同一条目
 // 会依次跳到下一处（occurrence 递增，超出后循环），全部匹配淡色底纹、
-// 当前命中闪烁。
+// 当前命中闪烁。全书替换清单自带命中区间（range，Rust 字节偏移），带
+// range 的请求直接定位该处（字节换算 UTF-16 后核对引文，核对不过回退
+// occurrence），不参与递增。
 // 无引文场景（一致性诊断）用 requestFragmentFocus(fragmentId)：quote 为
 // null 时不做引文匹配，FragmentBlock 滚动到该块并短暂突出整个块。
 import { ref } from 'vue'
@@ -13,6 +15,12 @@ import { Decoration, type DecorationSet, EditorView } from '@codemirror/view'
 import { StateEffect, StateField } from '@codemirror/state'
 
 // ── 跨组件定位总线 ────────────────────────────────────────
+
+/** 片段正文的字节偏移区间（Rust 侧相对 frontmatter 之后的正文，LF 文件与编辑器文档同一串） */
+export interface RevealRange {
+    start: number
+    end:   number
+}
 
 export interface RevealRequest {
     seq:        number
@@ -23,6 +31,9 @@ export interface RevealRequest {
 
     /** 第几处匹配（0 起）：同一条目连续请求时递增，由 revealQuote 取模循环 */
     occurrence: number
+
+    /** 精确区间（字节偏移，全书替换命中自带）：给出时按区间定位，不参与 occurrence 递增 */
+    range?: RevealRange | null
 }
 
 const pending = ref<RevealRequest | null>(null)
@@ -32,15 +43,22 @@ let seq = 0
 let lastKey = ''
 let occurrence = 0
 
-function publish(fragmentId: string, quote: string | null) {
+function publish(fragmentId: string, quote: string | null, range?: RevealRange | null) {
     const key = `${fragmentId}::${quote ?? ''}`
+
+    // 带 range 的请求每次都是精确位置，不碰 occurrence 状态机（普通请求的连跳序列不被干扰）
+    if (range) {
+        pending.value = { seq: ++seq, fragmentId, quote, occurrence: 0, range }
+
+        return
+    }
     occurrence = key === lastKey ? occurrence + 1 : 0
     lastKey = key
     pending.value = { seq: ++seq, fragmentId, quote, occurrence }
 }
 
-export function requestFragmentReveal(fragmentId: string, quote: string) {
-    publish(fragmentId, quote)
+export function requestFragmentReveal(fragmentId: string, quote: string, range?: RevealRange | null) {
+    publish(fragmentId, quote, range)
 }
 
 /** 整块定位（无引文）：滚动到该片段并短暂突出整个块，不做引文匹配 */
@@ -99,15 +117,53 @@ export const hitFlash = [hitFlashField]
 let clearTimer: ReturnType<typeof setTimeout> | null = null
 
 /**
+ * 字节偏移区间 → UTF-16 码元偏移区间：逐码点累加 UTF-8 字节长度
+ * （ASCII 1、<0x800 2、BMP 3、代理对 4），只累加到目标位置即止。
+ * 区间越界 / start > end 回 null（调用方回退 occurrence 逻辑）。
+ */
+function utf16RangeForBytes(
+    text: string,
+    bytes: RevealRange,
+): [number, number] | null {
+    if (bytes.end < bytes.start) return null
+    let at = 0
+    let start = -1
+    let i = 0
+    while (i < text.length) {
+        if (start < 0 && at >= bytes.start) start = i
+        if (start >= 0 && at >= bytes.end) return [start, i]
+
+        const code = text.codePointAt(i)!
+        at += code < 0x80 ? 1 : code < 0x800 ? 2 : code > 0xffff ? 4 : 3
+        i += code > 0xffff ? 2 : 1
+    }
+
+    return start >= 0 && at >= bytes.end ? [start, text.length] : null
+}
+
+/**
  * 在编辑器里定位引文：精确匹配 → 空白容错匹配 → 失败回 false。
  * 成功时滚动到第 occurrence 处命中（取模循环，居中）、光标落在命中开头、
  * 全部命中淡色底纹、当前命中闪烁，约 2.4s 后自动消退。
+ * 给了 range（Rust 字节偏移）时先换算成 UTF-16 并与引文核对：通过 → 当前命中
+ * 就是这个精确区间；正文已被编辑等核对不过 → 回退 occurrence 逻辑。
  */
-export function revealQuote(view: EditorView, quote: string, occurrence = 0): boolean {
+export function revealQuote(
+    view: EditorView,
+    quote: string,
+    occurrence = 0,
+    range?: RevealRange | null,
+): boolean {
     const text = view.state.doc.toString()
     const hits = quoteRanges(text, quote)
     if (hits.length === 0) return false
-    const current = hits[occurrence % hits.length]
+
+    let current: [number, number] | null = null
+    if (range) {
+        const precise = utf16RangeForBytes(text, range)
+        if (precise && view.state.doc.sliceString(precise[0], precise[1]) === quote) current = precise
+    }
+    if (!current) current = hits[occurrence % hits.length]
 
     view.dispatch({
         selection: { anchor: current[0] },
