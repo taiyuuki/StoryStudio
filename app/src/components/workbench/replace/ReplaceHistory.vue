@@ -91,11 +91,21 @@ function hasActions(batch: BatchSummaryDto): boolean {
 /** 恢复动作的内联二次确认（batchId:action 记一次，再点同键才执行） */
 const recoverConfirming = reactive(new Set<string>())
 
+/** 撤销的内联二次确认（按批次 ID 记，多行展开各记各的）。撤销本身是一笔批量
+ *  写入且不可再撤销，误点一下就得重新预览执行才能找回来，与恢复同款确认 */
+const undoConfirming = reactive(new Set<string>())
+
 /** 撤销 / 恢复返回 conflict 的批次（就地展开冲突列表，一行一个） */
 const conflictOf = reactive(new Map<string, { message: string; conflicts: FragmentConflictDto[] }>())
 
 function onUndo(batch: BatchSummaryDto): void {
     if (replace.busyBatchId) return
+    if (!undoConfirming.has(batch.id)) {
+        undoConfirming.add(batch.id)
+
+        return
+    }
+    undoConfirming.delete(batch.id)
     void (async() => {
         conflictOf.delete(batch.id)
         const result = await replace.undo(batch.id)
@@ -291,16 +301,38 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
           class="rp-his-actions"
           :data-actions="b.id"
         >
-          <button
-            v-if="b.state === 'applied' && b.kind === 'replace'"
-            type="button"
-            class="ink-btn ink-btn--sm"
-            :data-action="`undo:${b.id}`"
-            :disabled="busy !== null"
-            @click="onUndo(b)"
-          >
-            <i :class="busy === b.id ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-arrow-rotate-left'" />撤销
-          </button>
+          <template v-if="b.state === 'applied' && b.kind === 'replace'">
+            <template v-if="undoConfirming.has(b.id)">
+              <span class="rp-his-confirm">确认撤销？</span>
+              <button
+                type="button"
+                class="ink-btn ink-btn--sm"
+                :data-action="`undo-cancel:${b.id}`"
+                @click="undoConfirming.delete(b.id)"
+              >
+                返回
+              </button>
+              <button
+                type="button"
+                class="ink-btn ink-btn--sm ink-btn--primary"
+                :data-action="`undo-confirm:${b.id}`"
+                :disabled="busy !== null"
+                @click="onUndo(b)"
+              >
+                <i :class="busy === b.id ? 'fa-solid fa-circle-notch fa-spin' : ''" />确认撤销
+              </button>
+            </template>
+            <button
+              v-else
+              type="button"
+              class="ink-btn ink-btn--sm"
+              :data-action="`undo:${b.id}`"
+              :disabled="busy !== null"
+              @click="onUndo(b)"
+            >
+              <i :class="busy === b.id ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-arrow-rotate-left'" />撤销
+            </button>
+          </template>
           <template v-if="showRecover(b)">
             <template v-if="recoverConfirming.has(`${b.id}:complete`)">
               <span class="rp-his-confirm">继续写入剩余片段？</span>

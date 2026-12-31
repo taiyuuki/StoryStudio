@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { FragmentConflictDto } from '@/api/backend'
 import { useReplaceStore } from '@/stores/replace'
 
 // 执行结果面板 — 最近一次执行的回执（applied / stale / failed）。「查看修改记录」
 // 上抛给根视图切历史并展开该批次；撤销走 store.undo，冲突（片段在撤销前被改动）
-// 时盘面未动，就地展开冲突列表说明。失败文案按批次状态分三种：全部回滚 / 部分
-// 写入需人工处理 / 未写入任何内容。
+// 时盘面未动，就地展开冲突列表说明。撤销是紧挨着「查看修改记录」的一笔批量写入
+// 且不可再撤销：与历史恢复同款内联二次确认，第一次点击只进入确认态。失败文案按
+// 批次状态分三种：全部回滚 / 部分写入需人工处理 / 未写入任何内容。
 const emit = defineEmits<{ viewBatch: [batchId: string] }>()
 
 const replace = useReplaceStore()
@@ -26,9 +27,23 @@ const failedNote = computed(() => {
 const undoConflicts = ref<FragmentConflictDto[] | null>(null)
 const undoMessage = ref('')
 
+/** 撤销的内联二次确认态（只针对当前回执这一笔） */
+const undoConfirming = ref(false)
+
+// 回执一换（重新执行 / 撤销落地后的新回执），旧的确认态作废
+watch(outcome, () => {
+    undoConfirming.value = false
+})
+
 async function undoThisBatch(): Promise<void> {
     const o = outcome.value
     if (!o || o.status !== 'applied' || replace.busyBatchId) return
+    if (!undoConfirming.value) {
+        undoConfirming.value = true
+
+        return
+    }
+    undoConfirming.value = false
     undoConflicts.value = null
     undoMessage.value = ''
     const result = await replace.undo(o.batch.id)
@@ -64,7 +79,31 @@ async function undoThisBatch(): Promise<void> {
         >
           <i class="fa-solid fa-clock-rotate-left" />查看修改记录
         </button>
+        <template v-if="undoConfirming">
+          <span
+            class="rp-result-confirm"
+            data-state="undo-confirming"
+          >确认撤销？</span>
+          <button
+            type="button"
+            class="ink-btn ink-btn--sm"
+            data-action="undo-result-cancel"
+            @click="undoConfirming = false"
+          >
+            返回
+          </button>
+          <button
+            type="button"
+            class="ink-btn ink-btn--sm ink-btn--primary"
+            data-action="undo-result-confirm"
+            :disabled="replace.busyBatchId !== null"
+            @click="undoThisBatch"
+          >
+            <i :class="replace.busyBatchId !== null ? 'fa-solid fa-circle-notch fa-spin' : ''" />确认撤销
+          </button>
+        </template>
         <button
+          v-else
           type="button"
           class="ink-btn ink-btn--sm"
           data-action="undo-result"
@@ -190,6 +229,11 @@ async function undoThisBatch(): Promise<void> {
   gap: 8px;
   margin-left: auto;
   flex-shrink: 0;
+}
+
+.rp-result-confirm {
+  font-size: 12px;
+  color: var(--ink-main);
 }
 
 // 撤销冲突单独占整行：列表在说明下面

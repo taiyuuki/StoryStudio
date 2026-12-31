@@ -75,7 +75,64 @@ it('applied：批次统计 + 查看修改记录（上抛批次 ID）+ 撤销本�
 
     const undo = vi.spyOn(replace, 'undo').mockResolvedValue(null)
     handler(byAction('undo-result')!, 'onClick')()
+    await settle()
+    handler(byAction('undo-result-confirm')!, 'onClick')()
     expect(undo).toHaveBeenCalledWith('b_1')
+})
+
+it('撤销本次替换内联二次确认：第一次只进确认态，第二次才调 undo；返回退回；在途禁用', async() => {
+    const { replace, result, byAction } = await mountResult()
+    replace.lastOutcome = {
+        status:             'applied',
+        batch:              REPLACE_BATCHES[0]!,
+        changedFragmentIds: [],
+    }
+    await settle()
+
+    const undo = vi.spyOn(replace, 'undo')
+
+    // 第一次点击：只进入确认态（undo 未被调），旁边出现「确认撤销？/ 返回 / 确认撤销」
+    handler(byAction('undo-result')!, 'onClick')()
+    expect(undo).not.toHaveBeenCalled()
+    await settle()
+    expect(descendants(result()).find(n => n.props['data-state'] === 'undo-confirming')!.content)
+        .toContain('确认撤销？')
+    expect(byAction('undo-result-cancel')).toBeDefined()
+    expect(byAction('undo-result-confirm')).toBeDefined()
+    expect(byAction('undo-result')).toBeUndefined()
+
+    // 在途：确认按钮禁用
+    replace.busyBatchId = 'b_9'
+    await settle()
+    expect(byAction('undo-result-confirm')!.props.disabled).toBe(true)
+    replace.busyBatchId = null
+    await settle()
+
+    // 返回：退回普通撤销按钮
+    handler(byAction('undo-result-cancel')!, 'onClick')()
+    await settle()
+    expect(descendants(result()).some(n => n.props['data-state'] === 'undo-confirming')).toBe(false)
+    expect(byAction('undo-result')).toBeDefined()
+
+    // 再点两次：第二次才调 undo（带批次 ID）；冲突落地后确认态已清、就地展开冲突列表
+    undo.mockResolvedValue({
+        status:    'conflict',
+        conflicts: [
+            { fragmentId: 'fr_9', sceneId: 'sc_9', chapterTitle: '雾起', reason: '正文指纹不符' },
+        ],
+        message: '1 个片段与撤销记录不符，本次撤销没有执行',
+    })
+    handler(byAction('undo-result')!, 'onClick')()
+    await settle()
+    handler(byAction('undo-result-confirm')!, 'onClick')()
+    await settle()
+    await settle()
+
+    expect(undo).toHaveBeenCalledTimes(1)
+    expect(undo).toHaveBeenCalledWith('b_1')
+    expect(descendants(result()).find(n => n.props['data-state'] === 'conflict')!.content)
+        .toContain('雾起 · 正文指纹不符')
+    expect(byAction('undo-result'), '冲突后应回到普通撤销按钮').toBeDefined()
 })
 
 it('applied + 撤销冲突：就地展开冲突片段列表（章节 + 原因）', async() => {
@@ -95,6 +152,8 @@ it('applied + 撤销冲突：就地展开冲突片段列表（章节 + 原因）
         message: '1 个片段与撤销记录不符，本次撤销没有执行',
     })
     handler(byAction('undo-result')!, 'onClick')()
+    await settle()
+    handler(byAction('undo-result-confirm')!, 'onClick')()
     await settle()
 
     const conflicts = descendants(result()).find(n => n.props['data-state'] === 'conflict')!
