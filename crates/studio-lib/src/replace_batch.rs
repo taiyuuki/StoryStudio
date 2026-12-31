@@ -147,7 +147,11 @@ pub struct BatchDetail {
 
 /// 执行时的选择：全部匹配项，或明确的匹配项 ID 列表（必须是计划里的 ID）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum Selection {
     All,
     Matches { ids: Vec<String> },
@@ -164,7 +168,11 @@ pub struct FragmentConflict {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ExecuteOutcome {
     /// 全部写入成功
     Applied {
@@ -182,7 +190,11 @@ pub enum ExecuteOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum UndoOutcome {
     Undone {
         batch: BatchSummary,
@@ -210,7 +222,11 @@ pub enum RecoverAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum RecoverOutcome {
     Recovered {
         batch: BatchSummary,
