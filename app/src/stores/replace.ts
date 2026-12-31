@@ -221,6 +221,7 @@ export const useReplaceStore = defineStore('replace', () => {
 
     const canExecute = computed(() =>
         plan.value !== null
+        && !previewing.value
         && !stale.value
         && !executing.value
         && selectedCount.value > 0
@@ -515,10 +516,10 @@ export const useReplaceStore = defineStore('replace', () => {
             }
             else {
 
-                // 失败：可能全部回滚（盘面未变）也可能停在需恢复的状态——
-                // 没写成的片段撤掉标记，写过的留给监听到的正文变化去消耗
-                const written = outcome.batch?.state === 'failedPartial'
-                if (!written) workspace.disarmExternalReset(affected)
+                // 失败：可能全部回滚（changedFragmentIds 为空，盘面未变）也可能
+                // 停在需恢复的状态——按回执的净改动撤代数：没改成的撤掉标记，
+                // 真改过的留给监听到的正文变化去消耗
+                workspace.disarmExternalReset(affected.filter(id => !outcome.changedFragmentIds.includes(id)))
                 lastOutcome.value = outcome
                 void loadHistory()
             }
@@ -576,13 +577,10 @@ export const useReplaceStore = defineStore('replace', () => {
         }
     }
 
-    /** 撤销 / 恢复即将改写的片段：撤销把批次里每个片段都写回 before；恢复
-     *  complete 只继续写 pending 的，rollback 只回退 written 的 */
+    /** 撤销 / 恢复即将改写的片段：后端按当前盘面算出的权威操作目标。续做会改写
+     *  所有「仍等于替换前内容」的片段（含已回滚的），不是按片段状态推断 */
     function willWriteOf(detail: BatchDetailDto, kind: BatchOperationKind): string[] {
-        if (kind === 'undo') return detail.fragments.map(f => f.fragmentId)
-        const target = kind === 'complete' ? 'pending' : 'written'
-
-        return detail.fragments.filter(f => f.status === target).map(f => f.fragmentId)
+        return detail.actionTargets[kind]
     }
 
     /** willWrite 片段里处于未落盘状态的草稿（null = 全部干净，可以写） */
@@ -618,17 +616,16 @@ export const useReplaceStore = defineStore('replace', () => {
         }
     }
 
-    /** 撤销 / 恢复的共同流程：先占住互斥 → 取详情算出「即将改写的片段」→ 草稿
+    /** 撤销 / 恢复的共同流程：先占住互斥 → 取详情拿到后端的权威操作目标 → 草稿
      *  防线（有未保存 / 保存中 / 冲突 / 失败的草稿就不记代、不发请求）→ 只给会改写
-     *  的片段记外部重置代数 → 发请求 → 成功后主动刷新。冲突与失败时按 failureDetail
-     *  指定的批次重拉详情：written / rolledBack 是本次真的改过盘面的片段，保留代数
-     *  并同步；其余撤掉。返回 null 表示这次失败没有批次可查（盘面未动） */
+     *  的片段记外部重置代数 → 发请求 → 成功后主动刷新。冲突与失败时按回执的
+     *  changedFragmentIds（本次调用实际造成的净改动，后端权威给出）刷新：只有
+     *  这些片段走同步并保留代数，其余（含全部回滚时的全部）撤掉代数 */
     async function applyBatchOperation<T extends RecoverOutcomeDto | UndoOutcomeDto>(
         batchId: string,
         kind: BatchOperationKind,
         request: (project: string) => Promise<T>,
         willWrite: (detail: BatchDetailDto) => string[],
-        failureDetail: (outcome: T) => string | null,
     ): Promise<T | null> {
         const project = workspace.root
         if (!project || busyBatchId.value) return null
@@ -673,22 +670,12 @@ export const useReplaceStore = defineStore('replace', () => {
             }
             else {
 
-                // conflict / failed：批次可能已经写了几个片段（恢复中途被外部改动
-                // 撞上时批次仍未完成）。重拉 failureDetail 指定的批次详情：written /
-                // rolledBack 是这次真的改过盘面的片段，走同步保留代数（编辑器看到
-                // 新正文时重置撤销栈）；其余（含拉不到详情时全部）撤掉代数
-                const detailBatchId = failureDetail(outcome)
-                let touched: string[] = []
-                if (detailBatchId !== null) {
-                    const latest = await loadBatchDetail(detailBatchId)
-                    if (latest) {
-                        touched = latest.fragments
-                            .filter(f => f.status === 'written' || f.status === 'rolledBack')
-                            .map(f => f.fragmentId)
-                    }
-                }
-                workspace.afterExternalBatchWrite(touched)
-                workspace.disarmExternalReset(willWriteIds.filter(id => !touched.includes(id)))
+                // conflict / failed：批次可能已经改了几个片段（恢复 / 撤销中途被
+                // 外部改动撞上时批次仍未完成）。回执的 changedFragmentIds 是本次
+                // 真的改过盘面的片段（按盘面与调用前对比算出）：走同步保留代数
+                // （编辑器看到新正文时重置撤销栈），其余撤掉代数
+                workspace.afterExternalBatchWrite(outcome.changedFragmentIds)
+                workspace.disarmExternalReset(willWriteIds.filter(id => !outcome.changedFragmentIds.includes(id)))
             }
             void loadHistory()
 
@@ -713,10 +700,6 @@ export const useReplaceStore = defineStore('replace', () => {
             'undo',
             project => api.replaceUndo(project, batchId),
             detail => willWriteOf(detail, 'undo'),
-
-            // 撤销冲突 = 整笔未执行（盘面未动，原批次详情也不会反映撤销进度）；
-            // 撤销失败带批次（撤销批次写到一半）才拉撤销批次自己的详情
-            outcome => outcome.status === 'failed' && outcome.batch !== null ? outcome.batch.id : null,
         )
     }
 
@@ -726,12 +709,6 @@ export const useReplaceStore = defineStore('replace', () => {
             action,
             project => api.replaceRecover(project, batchId, action),
             detail => willWriteOf(detail, action),
-
-            // 恢复在原批次内继续写：中途冲突（批次仍未完成）与失败带批次都拉原批次
-            // 详情，片段状态就是恢复操作的写入进度
-            outcome => outcome.status === 'failed' && outcome.batch !== null
-                ? outcome.batch.id
-                : outcome.status === 'conflict' ? batchId : null,
         )
     }
 

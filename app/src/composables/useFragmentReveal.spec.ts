@@ -147,6 +147,29 @@ describe('revealQuote 带 range 的精确定位', () => {
         expect(revealQuote(view, '摆的人', 0, { start: 999, end: 1100 })).toBe(true)
         expect(flashOf(dispatched[0]!).current).toEqual([0, 3])
     })
+
+    it('纯空白引文常规匹配为空：给出核对通过的有效 range 仍按区间定位', () => {
+
+        // `\s{2}` 命中「二  三」之间的两个空格（字节 8..10 → UTF-16 [4, 6)）
+        const text = '一  二  三'
+        const { view, dispatched } = fakeView(text)
+
+        expect(revealQuote(view, '  ', 0, { start: 8, end: 10 })).toBe(true)
+        expect(dispatched).toHaveLength(1)
+        expect(dispatched[0]!.selection!.anchor).toBe(4)
+        const flash = flashOf(dispatched[0]!)
+        expect(flash.current).toEqual([4, 6])
+
+        // 常规命中为空 → 精确区间当作唯一命中，闪烁落在它上面
+        expect(flash.hits).toEqual([[4, 6]])
+    })
+
+    it('纯空白引文且无 range：行为不变（常规匹配为空返回 false）', () => {
+        const { view, dispatched } = fakeView('一  二  三')
+
+        expect(revealQuote(view, '  ')).toBe(false)
+        expect(dispatched).toHaveLength(0)
+    })
 })
 
 // ── 高亮装饰（真实 EditorState 驱动 hitFlash 字段，替身 dispatch 与

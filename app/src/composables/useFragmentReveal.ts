@@ -158,7 +158,8 @@ function utf16RangeForBytes(
  * 成功时滚动到第 occurrence 处命中（取模循环，居中）、光标落在命中开头、
  * 全部命中淡色底纹、当前命中闪烁，约 2.4s 后自动消退。
  * 给了 range（Rust 字节偏移）时先换算成 UTF-16 并与引文核对：通过 → 当前命中
- * 就是这个精确区间；正文已被编辑等核对不过 → 回退 occurrence 逻辑。
+ * 就是这个精确区间（纯空白引文常规匹配为空，也要能按区间定位）；正文已被
+ * 编辑等核对不过 → 回退 occurrence 逻辑。
  */
 export function revealQuote(
     view: EditorView,
@@ -168,21 +169,32 @@ export function revealQuote(
 ): boolean {
     const text = view.state.doc.toString()
     const hits = quoteRanges(text, quote)
-    if (hits.length === 0) return false
 
     let current: [number, number] | null = null
+    let flashHits = hits
     if (range) {
         const precise = utf16RangeForBytes(text, range)
         if (precise && view.state.doc.sliceString(precise[0], precise[1]) === quote) {
-            current = hits.find(h => sameRange(h, precise)) ?? precise
+            const found = hits.find(h => sameRange(h, precise))
+            if (found) current = found
+            else {
+                current = precise
+
+                // 常规命中为空（如正则匹配的纯空白引文）：把精确区间当作唯一
+                // 命中做闪烁；有常规命中时保持既有行为（区间外的命中照常淡色）
+                if (hits.length === 0) flashHits = [precise]
+            }
         }
     }
-    if (!current) current = hits[occurrence % hits.length]
+    if (!current) {
+        if (hits.length === 0) return false
+        current = hits[occurrence % hits.length]
+    }
 
     view.dispatch({
         selection: { anchor: current[0] },
         effects:   [
-            flashHit.of({ hits, current }),
+            flashHit.of({ hits: flashHits, current }),
             EditorView.scrollIntoView(current[0], { y: 'center' }),
         ],
     })

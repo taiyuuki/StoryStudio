@@ -31,13 +31,21 @@ vi.hoisted(() => {
 
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import ReplaceHistory from './ReplaceHistory.vue'
-import { REPLACE_BATCHES, REPLACE_BATCH_DETAIL } from './replace.fixture'
+import { PARTIAL_ROLLBACK_BATCH, PARTIAL_ROLLBACK_DETAIL, REPLACE_BATCHES, REPLACE_BATCH_DETAIL } from './replace.fixture'
 import { HostNode, descendants, flushAsync, handler, renderer, settle } from './host'
+import type { BatchDetailDto } from '@/api/backend'
+import type { SaveState } from '@/stores/fragmentSaves'
 import { useReplaceStore } from '@/stores/replace'
 import { useWorkspaceStore } from '@/stores/workspace'
 
-const detailOf = (batchId: string): typeof REPLACE_BATCH_DETAIL =>
-    batchId === 'b_1' ? REPLACE_BATCH_DETAIL : { summary: REPLACE_BATCHES.find(b => b.id === batchId)!, fragments: [] }
+const detailOf = (batchId: string): BatchDetailDto =>
+    batchId === 'b_1'
+        ? REPLACE_BATCH_DETAIL
+        : {
+            summary:       REPLACE_BATCHES.find(b => b.id === batchId)!,
+            fragments:     [],
+            actionTargets: { undo: [], complete: [], rollback: [] },
+        }
 
 function defaultInvoke(cmd: string, args: { batchId?: string } = {}): Promise<unknown> {
     if (cmd === 'replace_batches') return Promise.resolve(REPLACE_BATCHES)
@@ -194,11 +202,12 @@ it('撤销 / 恢复返回 conflict：就地展开冲突片段（章节 + 原因�
     bridge.invoke.mockImplementation((cmd, args) => {
         if (cmd === 'replace_undo') {
             return Promise.resolve({
-                status:    'conflict',
-                conflicts: [
+                status:             'conflict',
+                conflicts:          [
                     { fragmentId: 'fr_9', sceneId: 'sc_9', chapterTitle: '雾起', reason: '正文指纹不符' },
                 ],
-                message: '1 个片段与撤销记录不符，本次撤销没有执行',
+                message:            '1 个片段与撤销记录不符，本次撤销没有执行',
+                changedFragmentIds: [],
             })
         }
 
@@ -227,11 +236,12 @@ it('撤销内联二次确认：第一次点击只进入确认态，第二次才�
     bridge.invoke.mockImplementation((cmd, args) => {
         if (cmd === 'replace_undo') {
             return Promise.resolve({
-                status:    'conflict',
-                conflicts: [
+                status:             'conflict',
+                conflicts:          [
                     { fragmentId: 'fr_9', sceneId: 'sc_9', chapterTitle: '雾起', reason: '正文指纹不符' },
                 ],
-                message: '1 个片段与撤销记录不符，本次撤销没有执行',
+                message:            '1 个片段与撤销记录不符，本次撤销没有执行',
+                changedFragmentIds: [],
             })
         }
 
@@ -428,4 +438,118 @@ it('冲突草稿阻止恢复入口：按钮一开始就禁用并显示原因；�
 
     // b_1 的撤销不受 b_4 的阻止影响
     expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!.props.disabled).toBe(false)
+})
+
+// ── 部分回滚批次（b_7）：续做 / 回退的操作目标来自后端 actionTargets ──────
+//
+// 权威目标：续做 complete = ['f_0001'(rolledBack), 'f_0003'(pending)]，回退
+// rollback = ['f_0002'(written)]。草稿防线、按钮禁用与请求全按它来。
+
+const PARTIAL_REASON: Record<string, string> = {
+    dirty:    '未保存的修改',
+    saving:   '正在保存',
+    error:    '未保存的修改',
+    conflict: '冲突',
+}
+
+/** 挂一份只含 b_7 的历史，草稿状态由 draftOf 按片段 ID 给出 */
+async function mountPartialHistory(draftOf: (id: string) => SaveState | null) {
+    bridge.invoke.mockImplementation(async(cmd: string, args: { batchId?: string } = {}) => {
+        if (cmd === 'replace_batches') return Promise.resolve([PARTIAL_ROLLBACK_BATCH])
+        if (cmd === 'replace_batch_detail') return Promise.resolve(PARTIAL_ROLLBACK_DETAIL)
+        if (cmd === 'replace_recover') {
+            return Promise.resolve({ status: 'recovered', batch: PARTIAL_ROLLBACK_BATCH, changedFragmentIds: ['f_0001', 'f_0003'] })
+        }
+
+        return Promise.reject(new Error(`unexpected: ${cmd}(${JSON.stringify(args)})`))
+    })
+
+    return mountHistory({
+
+        // 草稿按片段 ID 给出：prepareBatchOperations 的草稿防线据它拦 / 放
+        setup: (_r, ws) => { vi.spyOn(ws, 'draftStateOf').mockImplementation(draftOf) },
+    })
+}
+
+for (const state of ['dirty', 'saving', 'error', 'conflict'] as const) {
+    it(`f_0001（rolledBack）草稿 ${state}：续做一开始就禁用，点击不进确认态、不发请求`, async() => {
+        const { replace, row } = await mountPartialHistory(id => id === 'f_0001' ? state : null)
+        await flushAsync() // 等列表落地后的 prepareRow → prepareBatchOperations 链路
+
+        // 续做目标含 rolledBack 的 f_0001 → 它的草稿拦下续做（旧推断只看
+        // pending，会放行这批请求绕过草稿保护）
+        expect(replace.batchBlockFor('b_7', 'complete')?.ids).toEqual(['f_0001'])
+        expect(replace.batchBlockFor('b_7', 'complete')?.states.f_0001).toBe(state)
+        const completeAsk = row('b_7')!.querySelector('[data-action="recover-ask:b_7:complete"]')!
+        expect(completeAsk.props.disabled).toBe(true)
+        expect(descendants(row('b_7')!).find(n => n.props['data-state'] === 'blocked')!.content)
+            .toContain(PARTIAL_REASON[state])
+
+        // 点击不进入确认态、不发请求
+        handler(completeAsk, 'onClick')()
+        await settle()
+        expect(row('b_7')!.content).not.toContain('继续写入剩余片段？')
+        expect(bridge.invoke.mock.calls.some(c => c[0] === 'replace_recover')).toBe(false)
+
+        // 回退只碰 written 的 f_0002（无草稿）：不被 f_0001 的草稿拦
+        expect(replace.batchBlockFor('b_7', 'rollback')).toBeNull()
+        expect(row('b_7')!.querySelector('[data-action="recover-ask:b_7:rollback"]')!.props.disabled).toBe(false)
+    })
+}
+
+it('只在 f_0002（written）有草稿：续做可用并发 recover(complete)，回退禁用', async() => {
+    const { replace, row } = await mountPartialHistory(id => id === 'f_0002' ? 'dirty' : null)
+    await flushAsync()
+
+    expect(replace.batchBlockFor('b_7', 'complete')).toBeNull() // f_0002 不在续做目标里
+    expect(replace.batchBlockFor('b_7', 'rollback')?.ids).toEqual(['f_0002'])
+    const rollbackAsk = row('b_7')!.querySelector('[data-action="recover-ask:b_7:rollback"]')!
+    expect(rollbackAsk.props.disabled).toBe(true)
+
+    // 续做照常两次点击发出 recover(complete)
+    const completeAsk = row('b_7')!.querySelector('[data-action="recover-ask:b_7:complete"]')!
+    expect(completeAsk.props.disabled).toBe(false)
+    handler(completeAsk, 'onClick')()
+    await settle()
+    handler(row('b_7')!.querySelector('[data-action="recover:b_7:complete"]')!, 'onClick')()
+    await flushAsync()
+    const call = bridge.invoke.mock.calls.find(c => c[0] === 'replace_recover')
+    expect(call, 'written 的草稿不拦续做').toBeDefined()
+    expect((call![1] as { batchId: string }).batchId).toBe('b_7')
+    expect((call![1] as { action: string }).action).toBe('complete')
+})
+
+it('只在 f_0003（pending）有草稿：续做禁用，回退可用', async() => {
+    const { replace, row } = await mountPartialHistory(id => id === 'f_0003' ? 'dirty' : null)
+    await flushAsync()
+
+    expect(replace.batchBlockFor('b_7', 'complete')?.ids).toEqual(['f_0003'])
+    expect(row('b_7')!.querySelector('[data-action="recover-ask:b_7:complete"]')!.props.disabled).toBe(true)
+    expect(replace.batchBlockFor('b_7', 'rollback')).toBeNull()
+    expect(row('b_7')!.querySelector('[data-action="recover-ask:b_7:rollback"]')!.props.disabled).toBe(false)
+})
+
+it('无关片段（不在批次里）有草稿不拦：两个恢复入口都可用', async() => {
+    const { replace, row } = await mountPartialHistory(id => id === 'f_9999' ? 'dirty' : null)
+    await flushAsync()
+
+    expect(replace.batchBlockFor('b_7', 'complete')).toBeNull()
+    expect(replace.batchBlockFor('b_7', 'rollback')).toBeNull()
+    expect(descendants(row('b_7')!).some(n => n.props['data-state'] === 'blocked')).toBe(false)
+    expect(row('b_7')!.querySelector('[data-action="recover-ask:b_7:complete"]')!.props.disabled).toBe(false)
+    expect(row('b_7')!.querySelector('[data-action="recover-ask:b_7:rollback"]')!.props.disabled).toBe(false)
+})
+
+it('草稿处理后阻止解除：续做按钮恢复可用', async() => {
+    const { replace, row } = await mountPartialHistory(id => id === 'f_0001' ? 'dirty' : null)
+    await flushAsync()
+    expect(row('b_7')!.querySelector('[data-action="recover-ask:b_7:complete"]')!.props.disabled).toBe(true)
+
+    // store 在草稿不再存在时自动解除（store 层用例覆盖解除触发）；这里钉
+    // 解除后按钮与说明即时恢复
+    replace.batchBlocks.delete('b_7:complete')
+    await settle()
+
+    expect(row('b_7')!.querySelector('[data-action="recover-ask:b_7:complete"]')!.props.disabled).toBe(false)
+    expect(descendants(row('b_7')!).some(n => n.props['data-state'] === 'blocked')).toBe(false)
 })

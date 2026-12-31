@@ -24,6 +24,13 @@ watch(() => replace.canExecute, ok => {
     if (!ok) confirming.value = false
 })
 
+// 预览在途：退回第一步。在途预览可能整份换掉计划，「确认 N 处」对旧计划不再
+// 成立（canExecute 也含 !previewing，这里显式退场）；预览落地后 selectionKey
+// 必变，同样退回
+watch(() => replace.previewing, p => {
+    if (p) resetConfirm()
+})
+
 // 确认只对「这份计划 + 这组勾选」有效：指纹一变（重新预览换计划、相同数量
 // 交换勾选、会话切换清场）就退回第一步——数量相同也不再是同一笔确认
 watch(() => replace.selectionKey, () => {
@@ -49,6 +56,10 @@ function resetConfirm(): void {
 }
 
 function onConfirm(): void {
+
+    // 预览在途不得提交：回执没回来前连计划都可能被换掉（canExecute 同样拦，
+    // 这里兜住第二次点击的路径）
+    if (replace.previewing) return
     if (!confirming.value) {
         confirming.value = true
         confirmedKey.value = replace.selectionKey
