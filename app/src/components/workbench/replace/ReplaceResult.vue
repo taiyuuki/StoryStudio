@@ -7,7 +7,8 @@ import { useReplaceStore } from '@/stores/replace'
 // 上抛给根视图切历史并展开该批次；撤销走 store.undo，冲突（片段在撤销前被改动）
 // 时盘面未动，就地展开冲突列表说明。撤销是紧挨着「查看修改记录」的一笔批量写入
 // 且不可再撤销：与历史恢复同款内联二次确认，第一次点击只进入确认态。失败文案按
-// 批次状态分三种：全部回滚 / 部分写入需人工处理 / 未写入任何内容。
+// 批次状态分三种：全部回滚 / 部分写入需人工处理 / 未写入任何内容。store.batchBlock
+// 命中本批次（撤销前有未保存草稿）时撤销按钮禁用并显示原因，确认态复位。
 const emit = defineEmits<{ viewBatch: [batchId: string] }>()
 
 const replace = useReplaceStore()
@@ -30,14 +31,28 @@ const undoMessage = ref('')
 /** 撤销的内联二次确认态（只针对当前回执这一笔） */
 const undoConfirming = ref(false)
 
+// 草稿防线：撤销前有未保存草稿的片段（store.batchBlock 命中本批次）→ 按钮禁用
+// 并给出原因；确认态一并复位
+const undoBlocked = computed(() => {
+    const b = replace.batchBlock
+    if (b === null || outcome.value?.status !== 'applied' || b.batchId !== outcome.value.batch.id) return null
+
+    return b
+})
+
 // 回执一换（重新执行 / 撤销落地后的新回执），旧的确认态作废
 watch(outcome, () => {
     undoConfirming.value = false
 })
 
+// 被草稿阻止时确认态退场，不留「确认撤销？」
+watch(undoBlocked, b => {
+    if (b !== null) undoConfirming.value = false
+})
+
 async function undoThisBatch(): Promise<void> {
     const o = outcome.value
-    if (!o || o.status !== 'applied' || replace.busyBatchId) return
+    if (!o || o.status !== 'applied' || replace.busyBatchId || undoBlocked.value !== null) return
     if (!undoConfirming.value) {
         undoConfirming.value = true
 
@@ -96,7 +111,7 @@ async function undoThisBatch(): Promise<void> {
             type="button"
             class="ink-btn ink-btn--sm ink-btn--primary"
             data-action="undo-result-confirm"
-            :disabled="replace.busyBatchId !== null"
+            :disabled="replace.busyBatchId !== null || undoBlocked !== null"
             @click="undoThisBatch"
           >
             <i :class="replace.busyBatchId !== null ? 'fa-solid fa-circle-notch fa-spin' : ''" />确认撤销
@@ -107,12 +122,20 @@ async function undoThisBatch(): Promise<void> {
           type="button"
           class="ink-btn ink-btn--sm"
           data-action="undo-result"
-          :disabled="replace.busyBatchId !== null"
+          :disabled="replace.busyBatchId !== null || undoBlocked !== null"
           @click="undoThisBatch"
         >
           <i :class="replace.busyBatchId !== null ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-arrow-rotate-left'" />撤销本次替换
         </button>
       </div>
+      <!-- 撤销被草稿阻止：说明原因（批次被 store.batchBlock 命中） -->
+      <p
+        v-if="undoBlocked"
+        class="rp-result-note"
+        data-state="blocked"
+      >
+        {{ undoBlocked.reason }}
+      </p>
     </template>
 
     <!-- 过期：这次执行没有进行 -->

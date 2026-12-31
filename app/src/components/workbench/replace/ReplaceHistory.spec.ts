@@ -303,3 +303,58 @@ it('expandId：进入历史即展开对应批次并拉明细，不自动进入�
     expect(area.content).not.toContain('确认撤销？')
     expect(descendants(area).find(n => n.props['data-action'] === 'undo-confirm:b_1')).toBeUndefined()
 })
+
+it('撤销被未保存草稿阻止（batchBlock 命中）：按钮禁用并显示原因，确认态复位', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { area, replace, row } = await mountHistory()
+
+    // 先进入撤销确认态
+    handler(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!, 'onClick')()
+    await settle()
+    expect(row('b_1')!.content).toContain('确认撤销？')
+
+    // store 侧草稿防线命中 b_1
+    replace.batchBlock = {
+        batchId: 'b_1',
+        ids:     ['fr_1'],
+        states:  { fr_1: 'dirty' },
+        reason:  '有 1 个片段存在未保存的修改，请先保存或处理后再替换',
+    }
+    await settle()
+
+    // 确认态复位回普通按钮；按钮禁用 + 原因可见
+    expect(row('b_1')!.content).not.toContain('确认撤销？')
+    const blocked = descendants(area).find(n => n.props['data-state'] === 'blocked')!
+    expect(blocked.content).toContain('未保存的修改')
+    expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!.props.disabled).toBe(true)
+
+    // 其他批次（b_4 的恢复入口）不受影响
+    expect(row('b_4')!.querySelector('[data-action="recover-ask:b_4:complete"]')!.props.disabled).toBe(false)
+
+    // 草稿处理完（store 清空）→ 按钮恢复可用
+    replace.batchBlock = null
+    await settle()
+    expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!.props.disabled).toBe(false)
+    expect(descendants(area).some(n => n.props['data-state'] === 'blocked')).toBe(false)
+})
+
+it('冲突草稿阻止恢复入口：继续写入 / 回退按钮禁用并显示原因；别的批次照常', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { area, replace, row } = await mountHistory()
+
+    replace.batchBlock = {
+        batchId: 'b_4',
+        ids:     ['fr_1'],
+        states:  { fr_1: 'conflict' },
+        reason:  '有 1 个片段存在未解决的修改冲突，请先处理',
+    }
+    await settle()
+
+    expect(row('b_4')!.querySelector('[data-action="recover-ask:b_4:complete"]')!.props.disabled).toBe(true)
+    expect(row('b_4')!.querySelector('[data-action="recover-ask:b_4:rollback"]')!.props.disabled).toBe(true)
+    const blocked = descendants(row('b_4')!).find(n => n.props['data-state'] === 'blocked')!
+    expect(blocked.content).toContain('冲突')
+
+    // b_1 的撤销不受 b_4 的阻止影响
+    expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!.props.disabled).toBe(false)
+})

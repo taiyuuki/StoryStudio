@@ -7,7 +7,8 @@ import { useReplaceStore } from '@/stores/replace'
 // 展开时按需 loadBatchDetail 拉片段明细。「撤销」只给已替换的批次；未完成 /
 // 需人工处理的批次给「继续写入 / 回退已写入部分」（内联二次确认，再点才发）。
 // 撤销 / 恢复返回 conflict 时就地展开冲突片段列表；在途批次按钮禁用转圈。
-// 展开态与确认态是视图自己的，重挂重置无妨。
+// store.batchBlock 命中该批次（即将改写的片段有未保存草稿）时按钮禁用并显示
+// 原因，确认态复位。展开态与确认态是视图自己的，重挂重置无妨。
 const replace = useReplaceStore()
 
 const props = defineProps<{ expandId?: string | null }>()
@@ -98,8 +99,23 @@ const undoConfirming = reactive(new Set<string>())
 /** 撤销 / 恢复返回 conflict 的批次（就地展开冲突列表，一行一个） */
 const conflictOf = reactive(new Map<string, { message: string; conflicts: FragmentConflictDto[] }>())
 
+// ── 草稿防线：store.batchBlock 命中该批次 → 按钮禁用 + 原因，确认态复位 ──
+const blockedFor = (batchId: string): string => {
+    const b = replace.batchBlock
+
+    return b !== null && b.batchId === batchId ? b.reason : ''
+}
+
+// 被草稿阻止时该批次的确认态退场（撤销 / 恢复两个键都清）
+watch(() => replace.batchBlock, b => {
+    if (b === null) return
+    undoConfirming.delete(b.batchId)
+    recoverConfirming.delete(`${b.batchId}:complete`)
+    recoverConfirming.delete(`${b.batchId}:rollback`)
+})
+
 function onUndo(batch: BatchSummaryDto): void {
-    if (replace.busyBatchId) return
+    if (replace.busyBatchId || blockedFor(batch.id) !== '') return
     if (!undoConfirming.has(batch.id)) {
         undoConfirming.add(batch.id)
 
@@ -118,7 +134,7 @@ function onUndo(batch: BatchSummaryDto): void {
 }
 
 function onRecover(batch: BatchSummaryDto, action: 'complete' | 'rollback'): void {
-    if (replace.busyBatchId) return
+    if (replace.busyBatchId || blockedFor(batch.id) !== '') return
     const key = `${batch.id}:${action}`
     if (!recoverConfirming.has(key)) {
         recoverConfirming.add(key)
@@ -301,6 +317,14 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
           class="rp-his-actions"
           :data-actions="b.id"
         >
+          <!-- 即将改写的片段有未保存草稿：按钮禁用并说明原因 -->
+          <p
+            v-if="blockedFor(b.id) !== ''"
+            class="rp-his-block"
+            data-state="blocked"
+          >
+            <i class="fa-solid fa-triangle-exclamation" />{{ blockedFor(b.id) }}
+          </p>
           <template v-if="b.state === 'applied' && b.kind === 'replace'">
             <template v-if="undoConfirming.has(b.id)">
               <span class="rp-his-confirm">确认撤销？</span>
@@ -316,7 +340,7 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
                 type="button"
                 class="ink-btn ink-btn--sm ink-btn--primary"
                 :data-action="`undo-confirm:${b.id}`"
-                :disabled="busy !== null"
+                :disabled="busy !== null || blockedFor(b.id) !== ''"
                 @click="onUndo(b)"
               >
                 <i :class="busy === b.id ? 'fa-solid fa-circle-notch fa-spin' : ''" />确认撤销
@@ -327,13 +351,13 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
               type="button"
               class="ink-btn ink-btn--sm"
               :data-action="`undo:${b.id}`"
-              :disabled="busy !== null"
+              :disabled="busy !== null || blockedFor(b.id) !== ''"
               @click="onUndo(b)"
             >
               <i :class="busy === b.id ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-arrow-rotate-left'" />撤销
             </button>
           </template>
-          <template v-if="showRecover(b)">
+          <template v-else-if="showRecover(b)">
             <template v-if="recoverConfirming.has(`${b.id}:complete`)">
               <span class="rp-his-confirm">继续写入剩余片段？</span>
               <button
@@ -348,7 +372,7 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
                 type="button"
                 class="ink-btn ink-btn--sm ink-btn--primary"
                 :data-action="`recover:${b.id}:complete`"
-                :disabled="busy !== null"
+                :disabled="busy !== null || blockedFor(b.id) !== ''"
                 @click="onRecover(b, 'complete')"
               >
                 <i :class="busy === b.id ? 'fa-solid fa-circle-notch fa-spin' : ''" />确认继续写入
@@ -359,7 +383,7 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
               type="button"
               class="ink-btn ink-btn--sm"
               :data-action="`recover-ask:${b.id}:complete`"
-              :disabled="busy !== null"
+              :disabled="busy !== null || blockedFor(b.id) !== ''"
               @click="onRecover(b, 'complete')"
             >
               <i class="fa-solid fa-forward" />继续写入
@@ -378,7 +402,7 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
                 type="button"
                 class="ink-btn ink-btn--sm ink-btn--danger"
                 :data-action="`recover:${b.id}:rollback`"
-                :disabled="busy !== null"
+                :disabled="busy !== null || blockedFor(b.id) !== ''"
                 @click="onRecover(b, 'rollback')"
               >
                 <i :class="busy === b.id ? 'fa-solid fa-circle-notch fa-spin' : ''" />确认回退
@@ -389,7 +413,7 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
               type="button"
               class="ink-btn ink-btn--sm ink-btn--danger"
               :data-action="`recover-ask:${b.id}:rollback`"
-              :disabled="busy !== null"
+              :disabled="busy !== null || blockedFor(b.id) !== ''"
               @click="onRecover(b, 'rollback')"
             >
               <i class="fa-solid fa-arrow-rotate-left" />回退已写入部分
@@ -681,6 +705,21 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
 .rp-his-confirm {
   font-size: 11.5px;
   color: var(--ink-main);
+}
+
+.rp-his-block {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  font-size: 11px;
+  color: var(--state-danger);
+  overflow-wrap: anywhere;
+
+  i {
+    flex-shrink: 0;
+    font-size: 10px;
+  }
 }
 
 .chev {

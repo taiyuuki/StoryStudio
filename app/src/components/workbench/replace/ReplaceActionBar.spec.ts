@@ -71,7 +71,7 @@ async function mountBar(opts: { blockDraft?: boolean } = {}) {
     const confirmBtn = () => descendants(bar).filter(n => n.props['data-action'] === 'confirm')
         .at(-1)!
 
-    return { bar, replace, ui, byAction, confirmBtn }
+    return { bar, replace, ui, workspace, byAction, confirmBtn }
 }
 
 it('影响范围一句话：数字来自 impact（勾选全部 → 4 处 / 2 章 / 2 片段）', async() => {
@@ -103,7 +103,9 @@ it('本地草稿阻止：显示 blockReason，确认按钮禁用', async() => {
     const { bar, byAction, confirmBtn } = await mountBar({ blockDraft: true })
 
     const note = descendants(bar).find(n => n.props['data-state'] === 'blocked')!
-    expect(note.content).toContain('3 个片段存在未保存的修改')
+
+    // 只拦会被真正改写的片段（fr_2 的命中替换后无变化，不在写入范围）
+    expect(note.content).toContain('2 个片段存在未保存的修改')
     expect(confirmBtn().props.disabled).toBe(true)
     void byAction
 })
@@ -186,4 +188,101 @@ it('确认态在 canExecute 翻 false 时退场：计划失效后回普通按钮
     await settle()
     expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')!.content)
         .toContain('确认替换 4 处？')
+})
+
+it('重新预览换计划（selectionKey 变）→ 确认态自动退回第一步；再点只重新进入第二步，不执行', async() => {
+    const { bar, replace, byAction, confirmBtn } = await mountBar()
+    const execute = vi.spyOn(replace, 'execute').mockResolvedValue(null)
+
+    // 全选进入确认态
+    handler(confirmBtn(), 'onClick')()
+    await settle()
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')).toBeDefined()
+
+    // 重新预览：新计划落地、勾选重置全选（planId 变了，selectionKey 跟着变）——
+    // 数量与勾选都回到表面相同，但确认针对的是旧计划，必须退回第一步
+    replace.plan = { ...REPLACE_PLAN, planId: 'plan_2' }
+    replace.selectAll()
+    await settle()
+    expect(descendants(bar).some(n => n.props['data-state'] === 'confirming')).toBe(false)
+    expect(byAction('confirm-cancel')).toBeUndefined()
+
+    // 此时再点一次只是对新计划进入第二步，绝不执行
+    handler(confirmBtn(), 'onClick')()
+    expect(execute).not.toHaveBeenCalled()
+    await settle()
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')!.content)
+        .toContain('确认替换 4 处？')
+})
+
+it('相同数量交换勾选（selectionKey 变）→ 退回第一步；第二次点击不执行', async() => {
+    const { bar, replace, confirmBtn } = await mountBar()
+    const execute = vi.spyOn(replace, 'execute').mockResolvedValue(null)
+
+    // 4 处命中取消最后一处（fr_3#0）→ 3 处进入第二步
+    replace.toggleMatch('fr_3#0', false)
+    await settle()
+    handler(confirmBtn(), 'onClick')()
+    await settle()
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')).toBeDefined()
+    const keyAtConfirm = replace.selectionKey
+
+    // 取消第 3 处（fr_1#2）、勾回第 4 处：数量仍是 3、canExecute 始终为 true，
+    // 但实际选中集合已换——确认必须作废
+    replace.toggleMatch('fr_1#2', false)
+    replace.toggleMatch('fr_3#0', true)
+    await settle()
+    expect(replace.canExecute).toBe(true)
+    expect(replace.impact.matches).toBe(3)
+    expect(replace.selectionKey).not.toBe(keyAtConfirm)
+    expect(descendants(bar).some(n => n.props['data-state'] === 'confirming')).toBe(false)
+
+    // 双保险：第二次点击不执行（退回第一步）
+    handler(confirmBtn(), 'onClick')()
+    expect(execute).not.toHaveBeenCalled()
+})
+
+it('关闭工作台（ui.replaceOpen = false）确认态退回；重开仍在第一步', async() => {
+    const { bar, ui, confirmBtn } = await mountBar()
+    ui.replaceOpen = true
+
+    handler(confirmBtn(), 'onClick')()
+    await settle()
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')).toBeDefined()
+
+    // 工作台是 v-show 常驻挂载：关闭不卸载组件，确认态必须自己退场
+    ui.replaceOpen = false
+    await settle()
+    expect(descendants(bar).some(n => n.props['data-state'] === 'confirming')).toBe(false)
+
+    ui.replaceOpen = true
+    await settle()
+    expect(descendants(bar).some(n => n.props['data-state'] === 'confirming')).toBe(false)
+})
+
+it('切换会话（workspace.root 变）→ 计划清场，确认态退回第一步', async() => {
+    const { bar, workspace, confirmBtn } = await mountBar()
+
+    handler(confirmBtn(), 'onClick')()
+    await settle()
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')).toBeDefined()
+
+    workspace.root = '/book2'
+    await settle()
+    expect(descendants(bar).some(n => n.props['data-state'] === 'confirming')).toBe(false)
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')).toBeUndefined()
+})
+
+it('正常路径不回退：第二步中什么都不动，再点恰执行一次', async() => {
+    const { bar, replace, confirmBtn } = await mountBar()
+    const execute = vi.spyOn(replace, 'execute').mockResolvedValue(null)
+    const keyAtConfirm = replace.selectionKey
+
+    handler(confirmBtn(), 'onClick')()
+    await settle()
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')).toBeDefined()
+    expect(replace.selectionKey).toBe(keyAtConfirm) // 指纹未变
+
+    handler(confirmBtn(), 'onClick')()
+    expect(execute).toHaveBeenCalledTimes(1)
 })
