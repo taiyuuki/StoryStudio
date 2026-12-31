@@ -42,12 +42,16 @@
 //!
 //! 契约（接口冻结）：类型字段不得增删改名，函数签名不变。
 
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+use story_project_format::ProjectPaths;
 
 use crate::error::StudioError;
-use crate::replace_engine::{MatchOptions, ReplacePlan, ReplaceScope};
+use crate::replace_engine::{MatchOptions, PlanMatch, ReplacePlan, ReplaceScope};
 
 // ============================================================================
 // 数据模型
@@ -217,6 +221,417 @@ pub enum RecoverOutcome {
 }
 
 // ============================================================================
+// 落盘格式（批次记录的内部形态；仅本模块读写）
+// ============================================================================
+
+/// 终态批次（Applied / RolledBack / Undone）保留上限
+const KEEP_BATCHES: usize = 50;
+
+/// manifest.json 的落盘结构：摘要 + 逐片段状态（权威状态，每次状态变化原子重写）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchManifest {
+    summary: BatchSummary,
+    fragments: Vec<BatchFragment>,
+}
+
+/// snapshots.json 的单个片段条目：整份原文件与新文件（含 frontmatter）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FragmentSnapshot {
+    before: String,
+    after: String,
+}
+
+/// snapshots.json 的落盘结构：fragment_id → 快照（按片段 ID 排序，序列化稳定）
+type SnapshotMap = BTreeMap<String, FragmentSnapshot>;
+
+/// 批次记录目录：`.novelstudio/replace/batches/`
+fn batches_dir(root: &Path) -> PathBuf {
+    root.join(".novelstudio").join("replace").join("batches")
+}
+
+fn batch_dir(root: &Path, batch_id: &str) -> PathBuf {
+    batches_dir(root).join(batch_id)
+}
+
+/// 批次 ID 形态校验（防目录穿越）：`b-` 前缀 + 数字与连字符
+fn valid_batch_id(batch_id: &str) -> bool {
+    match batch_id.strip_prefix("b-") {
+        Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-'),
+        None => false,
+    }
+}
+
+/// 进程内递增序号：同一毫秒里连建多笔批次也不会撞 ID
+static BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn new_batch_id() -> String {
+    format!(
+        "b-{}-{}",
+        crate::journal::now_ms(),
+        BATCH_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// 批次状态的中文展示名（面向用户的错误消息用）
+fn state_zh(state: BatchState) -> &'static str {
+    match state {
+        BatchState::Applying => "未完成（写入中）",
+        BatchState::Applied => "已完成",
+        BatchState::RolledBack => "已回滚",
+        BatchState::FailedPartial => "失败且未完全恢复",
+        BatchState::Undone => "已撤销",
+    }
+}
+
+// ============================================================================
+// 批次记录读写
+// ============================================================================
+
+fn load_manifest(dir: &Path) -> Result<BatchManifest, StudioError> {
+    let raw = std::fs::read_to_string(dir.join("manifest.json"))
+        .map_err(|e| StudioError::Io(format!("读取批次记录失败: {e}")))?;
+    serde_json::from_str(&raw).map_err(|e| StudioError::Config(format!("批次记录已损坏: {e}")))
+}
+
+fn load_snapshots(dir: &Path) -> Result<SnapshotMap, StudioError> {
+    let raw = std::fs::read_to_string(dir.join("snapshots.json"))
+        .map_err(|e| StudioError::Io(format!("读取批次快照失败: {e}")))?;
+    serde_json::from_str(&raw).map_err(|e| StudioError::Config(format!("批次快照已损坏: {e}")))
+}
+
+/// manifest 每次状态变化都整体原子重写：崩溃 / 断电后记录仍然完整可读。
+/// 用紧凑 JSON——千片段级别的清单会随片段数线性变大，每次重写都走这条路，
+/// pretty 缩进在 debug 构建下是可感知的开销
+fn write_manifest(root: &Path, dir: &Path, manifest: &BatchManifest) -> Result<(), StudioError> {
+    let json = serde_json::to_string(manifest)
+        .map_err(|e| StudioError::Io(format!("批次记录序列化失败: {e}")))?;
+    crate::journal::write_verified(root, "replace_manifest", &dir.join("manifest.json"), &json)
+}
+
+fn write_snapshots(root: &Path, dir: &Path, snapshots: &SnapshotMap) -> Result<(), StudioError> {
+    // 故障点：模拟备份失败 / 磁盘空间不足
+    if fault_at(|f| matches!(f, test_hooks::Fault::SnapshotWrite)) {
+        return Err(StudioError::Io(
+            "测试注入：批次快照写入失败（模拟备份失败 / 磁盘空间不足）".into(),
+        ));
+    }
+    let json = serde_json::to_string(snapshots)
+        .map_err(|e| StudioError::Io(format!("批次快照序列化失败: {e}")))?;
+    crate::journal::write_verified(
+        root,
+        "replace_snapshots",
+        &dir.join("snapshots.json"),
+        &json,
+    )
+}
+
+/// 进度日志：追加一行并 fsync。崩溃后靠它与盘面对账（manifest 只反映到
+/// 最后一次成功重写为止，progress.log + 盘面内容是更细粒度的事实）
+fn append_progress(progress: &Path, op: &str, fragment_id: &str) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(progress)?;
+    writeln!(f, "{}\t{op}\t{fragment_id}", crate::journal::now_ms())?;
+    f.sync_data()
+}
+
+// ============================================================================
+// 事务核心（执行与撤销共用）
+// ============================================================================
+
+/// 事务里单个片段的写入计划（内容都是整份文件，frontmatter 分毫不动）
+struct PendingWrite {
+    fragment_id: String,
+    scene_id: String,
+    chapter_id: String,
+    chapter_title: String,
+    /// 本片段将被应用的命中数
+    match_count: usize,
+    /// 写入前的整份文件内容
+    before: String,
+    /// 写入后的整份文件内容
+    after: String,
+}
+
+/// 事务结局
+enum TxEnd {
+    /// 全部写入并回读校验通过（终态 Applied）
+    Done {
+        summary: BatchSummary,
+        changed_fragment_ids: Vec<String>,
+    },
+    /// 触发崩溃注入：写完第 nth 个片段后立即停止——不回滚、不更新记录
+    Crash { summary: BatchSummary, nth: usize },
+    /// 备份失败：零写入，不产生批次记录
+    BackupFailed { message: String },
+    /// 写入中止；全部恢复 → RolledBack，未恢复完 → FailedPartial
+    Aborted {
+        summary: BatchSummary,
+        message: String,
+    },
+}
+
+/// 事务的批次身份信息：执行（Replace）与撤销（Undo）共用同一事务核心，
+/// 差别全部在这里表达
+struct TxSpec<'a> {
+    kind: BatchKind,
+    options: &'a MatchOptions,
+    scope: &'a ReplaceScope,
+    /// 涉及的章节数
+    chapters: usize,
+    /// 本批次的命中总数（撤销批次沿用原批次数，展示用）
+    total_matches: usize,
+    /// 撤销批次：撤销的是哪一笔
+    undoes: Option<&'a str>,
+}
+
+/// 按模块文档的事务顺序落盘一批片段：备份先行 → 逐片段留底、核对、原子
+/// 写入 → 出错自动回滚。
+fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> TxEnd {
+    let paths = ProjectPaths::new(root);
+    let batch_id = new_batch_id();
+    let dir = batch_dir(root, &batch_id);
+
+    // —— 第 1 步：备份先行。任一步失败：零写入、不留批次记录 ——
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return TxEnd::BackupFailed {
+            message: format!("无法创建批次记录目录（{}）: {e}", dir.display()),
+        };
+    }
+    let mut snapshots: SnapshotMap = BTreeMap::new();
+    for p in pendings {
+        snapshots.insert(
+            p.fragment_id.clone(),
+            FragmentSnapshot {
+                before: p.before.clone(),
+                after: p.after.clone(),
+            },
+        );
+    }
+    if let Err(e) = write_snapshots(root, &dir, &snapshots) {
+        let _ = std::fs::remove_dir_all(&dir); // 清理半成品目录
+        return TxEnd::BackupFailed {
+            message: format!("写入批次快照失败，已放弃（未改动任何片段）: {e}"),
+        };
+    }
+    let mut manifest = BatchManifest {
+        summary: BatchSummary {
+            id: batch_id,
+            kind: spec.kind,
+            created_ms: crate::journal::now_ms(),
+            finished_ms: None,
+            state: BatchState::Applying,
+            options: spec.options.clone(),
+            scope: spec.scope.clone(),
+            total_matches: spec.total_matches,
+            total_fragments: pendings.len(),
+            written_fragments: 0,
+            chapters: spec.chapters,
+            message: None,
+            undone_by: None,
+            undoes: spec.undoes.map(str::to_string),
+        },
+        fragments: pendings
+            .iter()
+            .map(|p| BatchFragment {
+                fragment_id: p.fragment_id.clone(),
+                scene_id: p.scene_id.clone(),
+                chapter_id: p.chapter_id.clone(),
+                chapter_title: p.chapter_title.clone(),
+                match_count: p.match_count,
+                status: FragmentBatchStatus::Pending,
+            })
+            .collect(),
+    };
+    if let Err(e) = write_manifest(root, &dir, &manifest) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return TxEnd::BackupFailed {
+            message: format!("写入批次清单失败，已放弃（未改动任何片段）: {e}"),
+        };
+    }
+    let progress = dir.join("progress.log");
+
+    // —— 第 2、3 步：逐片段留底 + 读盘核对 + 原子写入 ——
+    let mut written: Vec<usize> = Vec::new(); // 已落盘的片段下标（回滚范围）
+    let mut abort_reason: Option<String> = None;
+    let mut crash_nth: Option<usize> = None;
+    for (i, p) in pendings.iter().enumerate() {
+        let nth = i + 1;
+        let before_body = crate::fragment::fragment_body(&p.before).to_string();
+        // 版本历史留底：备份未成功不开始写入
+        if fault_at(|f| matches!(f, test_hooks::Fault::HistorySnapshot { nth: n } if *n == nth)) {
+            abort_reason = Some(format!("第 {nth} 个片段的版本历史留底失败（测试注入）"));
+            break;
+        }
+        if let Err(e) = crate::history::snapshot_content(&paths, &p.fragment_id, &p.before) {
+            abort_reason = Some(format!("第 {nth} 个片段的版本历史留底失败: {e}"));
+            break;
+        }
+        // 再读盘核对 == before 才写：绝不覆盖预览之后被别人改过的内容
+        let Some(frag_path) = paths.file_for_id(&p.fragment_id) else {
+            abort_reason = Some(format!("第 {nth} 个片段 ID 无效（{}）", p.fragment_id));
+            break;
+        };
+        match std::fs::read_to_string(&frag_path) {
+            Ok(c) if c == p.before => {}
+            Ok(_) => {
+                abort_reason = Some(format!(
+                    "第 {nth} 个片段在写入前被再次修改（盘面与计划不一致）"
+                ));
+                break;
+            }
+            Err(e) => {
+                abort_reason = Some(format!("第 {nth} 个片段读取失败: {e}"));
+                break;
+            }
+        }
+        if fault_at(|f| matches!(f, test_hooks::Fault::FragmentWrite { nth: n } if *n == nth)) {
+            abort_reason = Some(format!("第 {nth} 个片段写入失败（测试注入）"));
+            break;
+        }
+        if let Err(e) = crate::journal::write_verified(root, "replace_write", &frag_path, &p.after)
+        {
+            abort_reason = Some(format!("第 {nth} 个片段写入失败: {e}"));
+            break;
+        }
+        // 片段已落盘：从这一刻起它必须进回滚范围（后续任何一步失败都覆盖它）
+        written.push(i);
+        if let Err(e) = append_progress(&progress, "written", &p.fragment_id) {
+            abort_reason = Some(format!("第 {nth} 个片段写入后记录进度失败: {e}"));
+            break;
+        }
+        // 故障点：模拟进程崩溃——立即停止，不回滚、不更新记录（盘面停在 Applying）
+        if fault_at(|f| matches!(f, test_hooks::Fault::CrashAfterWrites { nth: n } if *n == nth)) {
+            crash_nth = Some(nth);
+            break;
+        }
+        manifest.fragments[i].status = FragmentBatchStatus::Written;
+        manifest.summary.written_fragments = written.len();
+        if let Err(e) = write_manifest(root, &dir, &manifest) {
+            abort_reason = Some(format!("更新批次记录失败: {e}"));
+            break;
+        }
+        crate::stats::record_change(
+            root,
+            Some(&before_body),
+            crate::fragment::fragment_body(&p.after),
+            crate::stats::WriteSource::Manual,
+        );
+    }
+
+    if let Some(nth) = crash_nth {
+        // 记录停在最后一次成功重写：与盘面共同构成「未完成」的可识别状态
+        return TxEnd::Crash {
+            summary: manifest.summary,
+            nth,
+        };
+    }
+
+    // —— 第 5 步：全部写完 → Applied ——
+    let Some(reason) = abort_reason else {
+        manifest.summary.state = BatchState::Applied;
+        manifest.summary.finished_ms = Some(crate::journal::now_ms());
+        manifest.summary.written_fragments = pendings.len();
+        let changed_fragment_ids = pendings
+            .iter()
+            .map(|p| p.fragment_id.clone())
+            .collect::<Vec<_>>();
+        return match write_manifest(root, &dir, &manifest) {
+            Ok(()) => {
+                prune_batches(root);
+                TxEnd::Done {
+                    summary: manifest.summary,
+                    changed_fragment_ids,
+                }
+            }
+            Err(e) => {
+                // 内容已完整落盘，但记录没闭环：如实停在未完成状态，恢复可收尾
+                manifest.summary.state = BatchState::Applying;
+                manifest.summary.finished_ms = None;
+                TxEnd::Aborted {
+                    summary: manifest.summary,
+                    message: format!(
+                        "全部片段已写入，但批次记录收尾失败（{e}）；批次停在未完成状态，可用「恢复」收尾"
+                    ),
+                }
+            }
+        };
+    };
+
+    // —— 第 4 步：自动回滚已写入的片段（核对 == after 才写回 before）——
+    let mut unrestored = 0usize;
+    let mut rollback_error: Option<String> = None;
+    for (k, &i) in written.iter().enumerate() {
+        let nth = k + 1;
+        let p = &pendings[i];
+        if fault_at(|f| matches!(f, test_hooks::Fault::RollbackWrite { nth: n } if *n == nth)) {
+            unrestored += 1;
+            continue;
+        }
+        let Some(frag_path) = paths.file_for_id(&p.fragment_id) else {
+            unrestored += 1;
+            continue;
+        };
+        // 盘面已不是写入结果（被别处改过）时无法安全恢复：留给人工处置
+        match std::fs::read_to_string(&frag_path) {
+            Ok(c) if c == p.after => {}
+            _ => {
+                unrestored += 1;
+                continue;
+            }
+        }
+        if let Err(e) =
+            crate::journal::write_verified(root, "replace_rollback", &frag_path, &p.before)
+        {
+            unrestored += 1;
+            rollback_error.get_or_insert(e.to_string());
+            continue;
+        }
+        let _ = append_progress(&progress, "rolledback", &p.fragment_id);
+        manifest.fragments[i].status = FragmentBatchStatus::RolledBack;
+        // 回滚期间记录尽力而为：内容恢复优先于记录更新
+        let _ = write_manifest(root, &dir, &manifest);
+    }
+    let restored_all = unrestored == 0;
+    let rollback_note = match rollback_error {
+        Some(e) => format!("；最后一次回滚写入失败: {e}"),
+        None => String::new(),
+    };
+    let (state, outcome_note) = if restored_all {
+        (
+            BatchState::RolledBack,
+            format!("批量替换失败，已自动回滚（盘面未变）：{reason}"),
+        )
+    } else {
+        (
+            BatchState::FailedPartial,
+            format!(
+                "批量替换失败，且自动回滚未能全部完成：{reason}；{unrestored} 个片段仍是替换后的内容，需人工恢复（可用「恢复」回退）{rollback_note}"
+            ),
+        )
+    };
+    manifest.summary.state = state;
+    manifest.summary.finished_ms = Some(crate::journal::now_ms());
+    manifest.summary.written_fragments = manifest
+        .fragments
+        .iter()
+        .filter(|f| f.status == FragmentBatchStatus::Written)
+        .count();
+    manifest.summary.message = Some(if restored_all {
+        "写入失败，已自动回滚".to_string()
+    } else {
+        "写入失败，自动回滚未完成，需人工恢复".to_string()
+    });
+    let _ = write_manifest(root, &dir, &manifest);
+    prune_batches(root); // RolledBack 是终态，参与保留策略
+    TxEnd::Aborted {
+        summary: manifest.summary,
+        message: outcome_note,
+    }
+}
+
+// ============================================================================
 // API
 // ============================================================================
 
@@ -229,26 +644,297 @@ pub fn execute(
     plan: &ReplacePlan,
     selection: &Selection,
 ) -> Result<ExecuteOutcome, StudioError> {
-    let _ = (root, plan, selection);
-    Err(StudioError::Config("契约桩：待任务 B 实现".into()))
+    let paths = ProjectPaths::new(root);
+
+    // 解析选择：fragment_id → 选中的命中
+    let mut selected: HashMap<&str, Vec<&PlanMatch>> = HashMap::new();
+    match selection {
+        Selection::All => {
+            for m in &plan.matches {
+                selected.entry(m.fragment_id.as_str()).or_default().push(m);
+            }
+        }
+        Selection::Matches { ids } => {
+            if ids.is_empty() {
+                return Err(StudioError::Config("没有选中任何匹配项".into()));
+            }
+            let by_id: HashMap<&str, &PlanMatch> =
+                plan.matches.iter().map(|m| (m.id.as_str(), m)).collect();
+            for id in ids {
+                let m = by_id.get(id.as_str()).ok_or_else(|| {
+                    StudioError::Config(format!("预览已失效：包含未知匹配项 {id}"))
+                })?;
+                selected.entry(m.fragment_id.as_str()).or_default().push(m);
+            }
+        }
+    }
+
+    // 写入范围：有选中命中、且替换后正文真的会变的片段（阅读序）
+    let mut pendings: Vec<PendingWrite> = Vec::new();
+    for pf in &plan.fragments {
+        if !pf.changes {
+            continue; // 正文不变的片段不写（nothing to do）
+        }
+        let Some(matches) = selected.get(pf.fragment_id.as_str()) else {
+            continue; // 该片段没有选中任何命中
+        };
+        let mut matches: Vec<&PlanMatch> = matches.clone();
+        matches.sort_by_key(|m| m.start); // 防御性按正文顺序排列
+        let Some(frag_path) = paths.file_for_id(&pf.fragment_id) else {
+            return Err(StudioError::Config(format!(
+                "无效的片段 ID: {}",
+                pf.fragment_id
+            )));
+        };
+        let before = std::fs::read_to_string(&frag_path)
+            .map_err(|e| StudioError::Io(format!("读取片段 {} 失败: {e}", pf.fragment_id)))?;
+        // 新文件内容 = frontmatter 前缀（分毫不动）++ 应用选中命中后的新正文
+        let body = crate::fragment::fragment_body(&before);
+        let offset = before.len() - body.len();
+        let after_body = crate::replace_engine::apply_matches(body, &matches)?;
+        let mut after = String::with_capacity(offset + after_body.len());
+        after.push_str(&before[..offset]);
+        after.push_str(&after_body);
+        pendings.push(PendingWrite {
+            fragment_id: pf.fragment_id.clone(),
+            scene_id: pf.scene_id.clone(),
+            chapter_id: pf.chapter_id.clone(),
+            chapter_title: pf.chapter_title.clone(),
+            match_count: matches.len(),
+            before,
+            after,
+        });
+    }
+    if pendings.is_empty() {
+        return Err(StudioError::Config("没有选中任何会改变正文的匹配项".into()));
+    }
+    let chapters = pendings
+        .iter()
+        .map(|p| p.chapter_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    let total_matches: usize = pendings.iter().map(|p| p.match_count).sum();
+    let spec = TxSpec {
+        kind: BatchKind::Replace,
+        options: &plan.options,
+        scope: &plan.scope,
+        chapters,
+        total_matches,
+        undoes: None,
+    };
+    Ok(match run_transaction(root, spec, &pendings) {
+        TxEnd::Done {
+            summary,
+            changed_fragment_ids,
+        } => ExecuteOutcome::Applied {
+            batch: summary,
+            changed_fragment_ids,
+        },
+        TxEnd::Crash { summary, nth } => {
+            let (written, total) = (summary.written_fragments, summary.total_fragments);
+            ExecuteOutcome::Failed {
+                batch: Some(summary),
+                message: format!(
+                    "写入在第 {nth} 个片段后中断：已写入 {written} / {total} 个片段，未自动回滚；可用「恢复」续做或回退"
+                ),
+            }
+        }
+        TxEnd::BackupFailed { message } => ExecuteOutcome::Failed {
+            batch: None,
+            message,
+        },
+        TxEnd::Aborted { summary, message } => ExecuteOutcome::Failed {
+            batch: Some(summary),
+            message,
+        },
+    })
 }
 
 /// 撤销一笔 Applied 批次（调用方持写闸）；见模块文档
 pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
-    let _ = (root, batch_id);
-    Err(StudioError::Config("契约桩：待任务 B 实现".into()))
+    let paths = ProjectPaths::new(root);
+    if !valid_batch_id(batch_id) {
+        return Err(StudioError::Config(format!("无效的批次 ID: {batch_id}")));
+    }
+    let dir = batch_dir(root, batch_id);
+    let manifest = load_manifest(&dir)
+        .map_err(|_| StudioError::NotFound(format!("批次 '{batch_id}' 不存在或记录损坏")))?;
+
+    // 撤销资格：只对 Applied 的替换批次；撤销批次本身不可再撤销
+    if manifest.summary.kind == BatchKind::Undo {
+        return Err(StudioError::Config(
+            "撤销批次本身不能再撤销；如需回到替换后的内容，请重新预览并执行该替换".into(),
+        ));
+    }
+    if manifest.summary.state != BatchState::Applied {
+        return Err(StudioError::Config(format!(
+            "只能撤销已完成的替换批次（该批次当前状态：{}）",
+            state_zh(manifest.summary.state)
+        )));
+    }
+    let snapshots = load_snapshots(&dir)
+        .map_err(|e| StudioError::Config(format!("批次快照记录损坏，无法撤销: {e}")))?;
+
+    // 全有或全无：先核对全部片段当前磁盘 == after，任一不符即一处不动
+    let mut currents: Vec<String> = Vec::with_capacity(manifest.fragments.len());
+    let mut conflicts = Vec::new();
+    for f in &manifest.fragments {
+        let Some(snap) = snapshots.get(&f.fragment_id) else {
+            return Err(StudioError::Config(format!(
+                "批次快照缺少片段 {} 的记录，无法撤销",
+                f.fragment_id
+            )));
+        };
+        let Some(frag_path) = paths.file_for_id(&f.fragment_id) else {
+            return Err(StudioError::Config(format!(
+                "无效的片段 ID: {}",
+                f.fragment_id
+            )));
+        };
+        match std::fs::read_to_string(&frag_path) {
+            Ok(c) if c == snap.after => currents.push(c),
+            Ok(_) => conflicts.push(FragmentConflict {
+                fragment_id: f.fragment_id.clone(),
+                scene_id: f.scene_id.clone(),
+                chapter_title: f.chapter_title.clone(),
+                reason: "已继续编辑，与替换结果不一致".into(),
+            }),
+            Err(e) => conflicts.push(FragmentConflict {
+                fragment_id: f.fragment_id.clone(),
+                scene_id: f.scene_id.clone(),
+                chapter_title: f.chapter_title.clone(),
+                reason: format!("片段文件读取失败: {e}"),
+            }),
+        }
+    }
+    if !conflicts.is_empty() {
+        let count = conflicts.len();
+        return Ok(UndoOutcome::Conflict {
+            conflicts,
+            message: format!(
+                "{count} 个片段的当前内容与该批次替换结果不一致，未做任何改动；若不一致源于更晚的批次，请先撤销更晚的批次"
+            ),
+        });
+    }
+
+    // 撤销事务：before = 当前内容（== 原 after），after = 原批次 before。
+    // 与替换走同一条事务路径（留底、核对、原子写、出错回滚）。
+    let pendings: Vec<PendingWrite> = manifest
+        .fragments
+        .iter()
+        .zip(currents)
+        .map(|(f, current)| PendingWrite {
+            fragment_id: f.fragment_id.clone(),
+            scene_id: f.scene_id.clone(),
+            chapter_id: f.chapter_id.clone(),
+            chapter_title: f.chapter_title.clone(),
+            match_count: f.match_count,
+            before: current,
+            after: snapshots[&f.fragment_id].before.clone(),
+        })
+        .collect();
+    let spec = TxSpec {
+        kind: BatchKind::Undo,
+        options: &manifest.summary.options,
+        scope: &manifest.summary.scope,
+        chapters: manifest.summary.chapters,
+        total_matches: manifest.summary.total_matches,
+        undoes: Some(batch_id),
+    };
+    match run_transaction(root, spec, &pendings) {
+        TxEnd::Done {
+            summary: undo_summary,
+            changed_fragment_ids,
+        } => {
+            // 内容已回到替换前：原批次随之闭环为 Undone + undoneBy
+            let mut updated = manifest;
+            updated.summary.state = BatchState::Undone;
+            updated.summary.undone_by = Some(undo_summary.id.clone());
+            if let Err(e) = write_manifest(root, &dir, &updated) {
+                return Ok(UndoOutcome::Failed {
+                    batch: Some(undo_summary),
+                    message: format!(
+                        "撤销写入已完成，但原批次记录更新失败（{e}）；请勿重复撤销，可检查 .novelstudio/replace/batches 中的记录"
+                    ),
+                });
+            }
+            Ok(UndoOutcome::Undone {
+                undo_batch_id: undo_summary.id.clone(),
+                batch: undo_summary,
+                changed_fragment_ids,
+            })
+        }
+        TxEnd::Crash { summary, nth } => Ok(UndoOutcome::Failed {
+            batch: Some(summary),
+            message: format!(
+                "撤销写入在第 {nth} 个片段后中断：未自动回滚；撤销批次处于未完成状态，可用「恢复」续做或回退"
+            ),
+        }),
+        TxEnd::BackupFailed { message } => Ok(UndoOutcome::Failed {
+            batch: None,
+            message,
+        }),
+        TxEnd::Aborted { summary, message } => Ok(UndoOutcome::Failed {
+            batch: Some(summary),
+            message,
+        }),
+    }
 }
 
 /// 全部批次摘要，按创建时间倒序；Applying 的记录按盘面现状给出进度
 pub fn list_batches(root: &Path) -> Result<Vec<BatchSummary>, StudioError> {
-    let _ = root;
-    Err(StudioError::Config("契约桩：待任务 B 实现".into()))
+    let entries = match std::fs::read_dir(batches_dir(root)) {
+        Ok(e) => e,
+        Err(_) => return Ok(Vec::new()), // 还没有任何批次
+    };
+    let mut summaries = Vec::new();
+    let mut skipped = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !valid_batch_id(&name) {
+            continue; // 非批次记录形态的目录不理会
+        }
+        match load_manifest(&path) {
+            Ok(mut m) => {
+                recompute_unfinished(root, &path, &mut m);
+                summaries.push(m.summary);
+            }
+            Err(_) => skipped += 1, // 损坏 / 读不出：跳过，稍后统一说明
+        }
+    }
+    summaries.sort_by_key(|s| std::cmp::Reverse(s.created_ms));
+    if skipped > 0 {
+        // BatchSummary 没有全局消息字段：把说明附在最新一笔的消息里（不整体失败）
+        if let Some(first) = summaries.first_mut() {
+            let note = format!("另有 {skipped} 个批次记录损坏，已跳过");
+            first.message = Some(match first.message.take() {
+                Some(m) => format!("{m}；{note}"),
+                None => note,
+            });
+        }
+    }
+    Ok(summaries)
 }
 
 /// 单笔批次详情（逐片段状态按盘面现状给出）
 pub fn batch_detail(root: &Path, batch_id: &str) -> Result<BatchDetail, StudioError> {
-    let _ = (root, batch_id);
-    Err(StudioError::Config("契约桩：待任务 B 实现".into()))
+    if !valid_batch_id(batch_id) {
+        return Err(StudioError::Config(format!("无效的批次 ID: {batch_id}")));
+    }
+    let dir = batch_dir(root, batch_id);
+    let mut manifest = load_manifest(&dir)
+        .map_err(|_| StudioError::NotFound(format!("批次 '{batch_id}' 不存在或记录损坏")))?;
+    recompute_unfinished(root, &dir, &mut manifest);
+    Ok(BatchDetail {
+        summary: manifest.summary,
+        fragments: manifest.fragments,
+    })
 }
 
 /// 恢复未完成的批次（Applying / FailedPartial）：续做或回退（调用方持写闸）
@@ -257,8 +943,286 @@ pub fn recover(
     batch_id: &str,
     action: RecoverAction,
 ) -> Result<RecoverOutcome, StudioError> {
-    let _ = (root, batch_id, action);
-    Err(StudioError::Config("契约桩：待任务 B 实现".into()))
+    let paths = ProjectPaths::new(root);
+    if !valid_batch_id(batch_id) {
+        return Err(StudioError::Config(format!("无效的批次 ID: {batch_id}")));
+    }
+    let dir = batch_dir(root, batch_id);
+    let mut manifest = load_manifest(&dir)
+        .map_err(|_| StudioError::NotFound(format!("批次 '{batch_id}' 不存在或记录损坏")))?;
+    if !matches!(
+        manifest.summary.state,
+        BatchState::Applying | BatchState::FailedPartial
+    ) {
+        return Err(StudioError::Config(format!(
+            "该批次已处于终态（{}），无需恢复",
+            state_zh(manifest.summary.state)
+        )));
+    }
+    let snapshots = load_snapshots(&dir)
+        .map_err(|e| StudioError::Config(format!("批次快照记录损坏，无法恢复: {e}")))?;
+
+    // 先按盘面给每个片段分类；有任何冲突立即停，一处不写
+    enum Step {
+        /// 需要写入（Complete：当前 == before，写 after；Rollback：当前 == after，写回 before）
+        Write { current: String, path: PathBuf },
+        /// 已是目标状态，视为已写（== after）
+        SkipWritten,
+        /// 已是替换前内容，视为已回退（== before）
+        SkipUnwritten,
+    }
+    let mut steps: Vec<Step> = Vec::with_capacity(manifest.fragments.len());
+    let mut conflicts = Vec::new();
+    for f in &manifest.fragments {
+        let Some(snap) = snapshots.get(&f.fragment_id) else {
+            return Err(StudioError::Config(format!(
+                "批次快照缺少片段 {} 的记录，无法恢复",
+                f.fragment_id
+            )));
+        };
+        let Some(frag_path) = paths.file_for_id(&f.fragment_id) else {
+            return Err(StudioError::Config(format!(
+                "无效的片段 ID: {}",
+                f.fragment_id
+            )));
+        };
+        match std::fs::read_to_string(&frag_path) {
+            Ok(c) if c == snap.after => match action {
+                RecoverAction::Complete => steps.push(Step::SkipWritten),
+                RecoverAction::Rollback => steps.push(Step::Write {
+                    current: c,
+                    path: frag_path,
+                }),
+            },
+            Ok(c) if c == snap.before => match action {
+                RecoverAction::Complete => steps.push(Step::Write {
+                    current: c,
+                    path: frag_path,
+                }),
+                RecoverAction::Rollback => steps.push(Step::SkipUnwritten),
+            },
+            Ok(_) => conflicts.push(FragmentConflict {
+                fragment_id: f.fragment_id.clone(),
+                scene_id: f.scene_id.clone(),
+                chapter_title: f.chapter_title.clone(),
+                reason: "当前内容既不是替换前也不是替换后的状态（可能已被继续编辑）".into(),
+            }),
+            Err(e) => conflicts.push(FragmentConflict {
+                fragment_id: f.fragment_id.clone(),
+                scene_id: f.scene_id.clone(),
+                chapter_title: f.chapter_title.clone(),
+                reason: format!("片段文件读取失败: {e}"),
+            }),
+        }
+    }
+    if !conflicts.is_empty() {
+        let count = conflicts.len();
+        return Ok(RecoverOutcome::Conflict {
+            conflicts,
+            message: format!("{count} 个片段当前内容无法确认，未做任何改动；请先核对内容"),
+        });
+    }
+
+    let progress = dir.join("progress.log");
+    let mut changed = Vec::new();
+    let mut fail_message: Option<String> = None;
+    for (i, step) in steps.into_iter().enumerate() {
+        let fragment_id = manifest.fragments[i].fragment_id.clone();
+        match step {
+            Step::SkipWritten => manifest.fragments[i].status = FragmentBatchStatus::Written,
+            Step::SkipUnwritten => manifest.fragments[i].status = FragmentBatchStatus::RolledBack,
+            Step::Write { current, path } => {
+                // 留底当前内容：恢复也是一次正文覆写，同样可回退
+                if let Err(e) = crate::history::snapshot_content(&paths, &fragment_id, &current) {
+                    fail_message = Some(format!(
+                        "恢复中止：片段 {fragment_id} 版本历史留底失败: {e}"
+                    ));
+                    break;
+                }
+                let snapshot = &snapshots[&fragment_id]; // 分类阶段已确认存在
+                let target = match action {
+                    RecoverAction::Complete => &snapshot.after,
+                    RecoverAction::Rollback => &snapshot.before,
+                };
+                if let Err(e) =
+                    crate::journal::write_verified(root, "replace_recover", &path, target)
+                {
+                    fail_message = Some(format!("恢复中止：片段 {fragment_id} 写入失败: {e}"));
+                    break;
+                }
+                let op = match action {
+                    RecoverAction::Complete => "written",
+                    RecoverAction::Rollback => "rolledback",
+                };
+                if let Err(e) = append_progress(&progress, op, &fragment_id) {
+                    fail_message = Some(format!("恢复中止：片段 {fragment_id} 进度记录失败: {e}"));
+                    break;
+                }
+                manifest.fragments[i].status = match action {
+                    RecoverAction::Complete => FragmentBatchStatus::Written,
+                    RecoverAction::Rollback => FragmentBatchStatus::RolledBack,
+                };
+                crate::stats::record_change(
+                    root,
+                    Some(crate::fragment::fragment_body(&current)),
+                    crate::fragment::fragment_body(target),
+                    crate::stats::WriteSource::Manual,
+                );
+                changed.push(fragment_id);
+                let _ = write_manifest(root, &dir, &manifest); // 尽力而为；收尾再统一写
+            }
+        }
+    }
+
+    manifest.summary.written_fragments = manifest
+        .fragments
+        .iter()
+        .filter(|f| f.status == FragmentBatchStatus::Written)
+        .count();
+    if fail_message.is_none() {
+        manifest.summary.state = match action {
+            RecoverAction::Complete => BatchState::Applied,
+            RecoverAction::Rollback => BatchState::RolledBack,
+        };
+        manifest.summary.finished_ms = Some(crate::journal::now_ms());
+        manifest.summary.message = None;
+        if let Err(e) = write_manifest(root, &dir, &manifest) {
+            fail_message = Some(format!(
+                "恢复已完成，但批次记录收尾失败（{e}）；可再次执行恢复收尾记录"
+            ));
+        }
+    } else {
+        let _ = write_manifest(root, &dir, &manifest);
+    }
+    if let Some(message) = fail_message {
+        return Ok(RecoverOutcome::Failed {
+            batch: Some(manifest.summary),
+            message,
+        });
+    }
+    prune_batches(root);
+    Ok(RecoverOutcome::Recovered {
+        batch: manifest.summary,
+        changed_fragment_ids: changed,
+    })
+}
+
+// ============================================================================
+// 未完成批次的盘面核对（崩溃识别）
+// ============================================================================
+
+/// Applying / FailedPartial 的记录以盘面内容为准重算每片段状态与进度：
+/// == after → Written；== before → 未写入（回滚阶段里记录已标 RolledBack
+/// 的保持 RolledBack）；其它 → Conflict。终态记录以 manifest 为准。
+fn recompute_unfinished(root: &Path, dir: &Path, manifest: &mut BatchManifest) {
+    if !matches!(
+        manifest.summary.state,
+        BatchState::Applying | BatchState::FailedPartial
+    ) {
+        manifest.summary.written_fragments = manifest
+            .fragments
+            .iter()
+            .filter(|f| f.status == FragmentBatchStatus::Written)
+            .count();
+        return;
+    }
+    let snapshots = match load_snapshots(dir) {
+        Ok(s) => s,
+        Err(_) => {
+            // 快照缺失 / 损坏时无法核对盘面：如实标注，状态维持记录原样
+            manifest.summary.message =
+                Some("批次快照记录损坏，无法按盘面核对进度；需人工检查".into());
+            return;
+        }
+    };
+    let paths = ProjectPaths::new(root);
+    let rolled_phase = manifest.summary.state == BatchState::FailedPartial;
+    for f in &mut manifest.fragments {
+        let (Some(snap), Some(path)) = (
+            snapshots.get(&f.fragment_id),
+            paths.file_for_id(&f.fragment_id),
+        ) else {
+            f.status = FragmentBatchStatus::Conflict;
+            continue;
+        };
+        f.status = match std::fs::read_to_string(&path) {
+            Ok(c) if c == snap.after => FragmentBatchStatus::Written,
+            Ok(c) if c == snap.before => {
+                if rolled_phase && f.status == FragmentBatchStatus::RolledBack {
+                    FragmentBatchStatus::RolledBack
+                } else {
+                    FragmentBatchStatus::Pending
+                }
+            }
+            _ => FragmentBatchStatus::Conflict,
+        };
+    }
+    let total = manifest.fragments.len();
+    let written = manifest
+        .fragments
+        .iter()
+        .filter(|f| f.status == FragmentBatchStatus::Written)
+        .count();
+    manifest.summary.written_fragments = written;
+    let note = if rolled_phase {
+        "上次批量替换未完成（需人工恢复）"
+    } else {
+        "上次批量替换未完成"
+    };
+    manifest.summary.message = Some(format!("{note}：已写入 {written} / {total}"));
+}
+
+// ============================================================================
+// 保留策略
+// ============================================================================
+
+/// 终态批次超过上限时按创建时间淘汰最旧；Applying 与 FailedPartial 永不
+/// 自动清理（未完成批次必须保持可恢复）。best-effort：失败不影响调用方。
+fn prune_batches(root: &Path) {
+    let entries = match std::fs::read_dir(batches_dir(root)) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut terminal: Vec<(u64, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !valid_batch_id(&name) {
+            continue;
+        }
+        if let Ok(m) = load_manifest(&path) {
+            if matches!(
+                m.summary.state,
+                BatchState::Applied | BatchState::RolledBack | BatchState::Undone
+            ) {
+                terminal.push((m.summary.created_ms, name, path));
+            }
+        }
+    }
+    if terminal.len() <= KEEP_BATCHES {
+        return;
+    }
+    terminal.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let excess = terminal.len() - KEEP_BATCHES;
+    for (_, _, path) in terminal.iter().take(excess) {
+        if std::fs::remove_dir_all(path).is_ok() {
+            crate::journal::record(root, "replace_prune", path, 0, true, None);
+        }
+    }
+}
+
+// ============================================================================
+// 测试缝
+// ============================================================================
+
+/// 当前线程是否命中注入的故障（可能同时注入多个，如「写入失败 + 回滚也失败」）
+fn fault_at(pred: impl Fn(&test_hooks::Fault) -> bool) -> bool {
+    test_hooks::current_faults().iter().any(pred)
 }
 
 /// 测试缝（不出现在文档里）：故障注入。生产环境从不设置，调用为空操作。
@@ -280,8 +1244,26 @@ pub mod test_hooks {
         CrashAfterWrites { nth: usize },
     }
 
+    thread_local! {
+        static FAULTS: std::cell::RefCell<Vec<Fault>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     /// 安装 / 卸载钩子（线程局部；测试结束须置回 None）
     pub fn set_fault(fault: Option<Fault>) {
-        let _ = fault;
+        FAULTS.with(|f| {
+            *f.borrow_mut() = fault.map(|fault| vec![fault]).unwrap_or_default();
+        });
+    }
+
+    /// 同时安装多个故障（测试需要「写入失败 + 回滚也失败」这类组合）；
+    /// 测试结束须置回空
+    #[doc(hidden)]
+    pub fn set_faults(faults: Vec<Fault>) {
+        FAULTS.with(|f| *f.borrow_mut() = faults);
+    }
+
+    /// 读取当前故障集（仅本模块内部使用）
+    pub(super) fn current_faults() -> Vec<Fault> {
+        FAULTS.with(|f| f.borrow().clone())
     }
 }
