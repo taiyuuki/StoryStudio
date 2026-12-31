@@ -697,3 +697,85 @@ fn preview_ids_unique_in_process() {
     assert_ne!(a.plan_id, b.plan_id, "进程内 plan_id 不得重复");
     assert!(b.created_ms >= a.created_ms);
 }
+
+// ============================================================================
+// 补充（复审缺口）：同一片段挂在两个场景只在首见处处理一次
+// ============================================================================
+
+/// 结构脏数据：片段 X（2 处命中）同时挂在场景 A（阅读序在前）与场景 B，
+/// 片段 Y（1 处命中）只在 B。不去重会让 X 在 fragments / matches 里出两份、
+/// 匹配 ID（`<fid>#<ordinal>`）重复，执行层就会对同一文件处理两次
+#[test]
+fn duplicate_fragment_processed_once_at_first_scene() {
+    let (tmp, paths) = setup();
+    std::fs::write(
+        paths.structure_toml(),
+        r#"[book]
+id = "b_root"
+title = "重复片段"
+chapters = ["ch_01"]
+
+[chapter.ch_01]
+title = "第一章"
+scenes = ["sc_a", "sc_b"]
+
+[scene.sc_a]
+title = "前一场"
+fragments = ["f_0001"]
+
+[scene.sc_b]
+title = "后一场"
+fragments = ["f_0001", "f_0002"]
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(paths.fragments_dir()).unwrap();
+    std::fs::write(
+        paths.file_for_id("f_0001").unwrap(),
+        "---\nid: f_0001\n---\n\n目标一次，目标两次。\n",
+    )
+    .unwrap();
+    std::fs::write(
+        paths.file_for_id("f_0002").unwrap(),
+        "---\nid: f_0002\n---\n\n目标三处。\n",
+    )
+    .unwrap();
+
+    let plan = preview(tmp.path(), &opts("目标", "改"), &ReplaceScope::All).unwrap();
+
+    // X 只产出一份片段条目，且归首见的场景 A（阅读序在前）；Y 正常在 B
+    let x_entries = plan
+        .fragments
+        .iter()
+        .filter(|f| f.fragment_id == "f_0001")
+        .count();
+    assert_eq!(x_entries, 1, "重复片段不得产出两份片段条目");
+    assert_eq!(plan.fragments.len(), 2);
+    let x = plan
+        .fragments
+        .iter()
+        .find(|f| f.fragment_id == "f_0001")
+        .unwrap();
+    assert_eq!(x.scene_id, "sc_a", "必须按首见场景（阅读序在前）归属");
+    assert_eq!(x.scene_no, 1);
+    assert_eq!(x.match_count, 2);
+    let y = plan
+        .fragments
+        .iter()
+        .find(|f| f.fragment_id == "f_0002")
+        .unwrap();
+    assert_eq!(y.scene_id, "sc_b");
+    assert_eq!(y.match_count, 1);
+
+    // 命中按正文算一次（X 2 处 + Y 1 处）；不去重会翻倍成 5
+    assert_eq!(plan.summary.matched_fragments, 2);
+    assert_eq!(plan.summary.total_matches, 3);
+    assert_eq!(plan.matches.len(), 3);
+
+    // 全部匹配 ID 两两不同（id 即 fragment_id#ordinal，去重后不得有重复）
+    let ids: Vec<&str> = plan.matches.iter().map(|m| m.id.as_str()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(ids.len(), sorted.len(), "匹配 ID 不得重复：{ids:?}");
+}
