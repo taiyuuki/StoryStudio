@@ -5981,6 +5981,83 @@ fn recover_complete_readonly_batch_dir_reports_unsaved_record() {
     assert_history_reflects_disk_without_copies(&fx.root, &fx.batch_id, "raced/");
 }
 
+/// 精确口径 · 恢复路径：副本记录在**上一次**恢复里就已落盘（续做遇双重竞写、
+/// 目录可写）；用户把冲突片段改回替换前内容后再次续做，这次续做的**第一次**清单
+/// 写入之前批次目录就变只读（读入之后没有任何一次成功写入）→ 回执如实报
+/// 「收尾失败」，但 `record_saved` 保持 true、message 不得说「修改记录里看不到
+/// 这些副本」——那份副本是从盘上读来的，在修改记录里一直找得到
+#[cfg(unix)]
+#[test]
+fn recover_with_saved_copies_final_write_failure_keeps_record_saved() {
+    if !require_exchange_support() {
+        return;
+    }
+    let fx = crashed_replace_project(1);
+    let f2 = fx.frags[1].clone();
+    let batch_dir = batches_root(&fx.root).join(&fx.batch_id);
+
+    // 第一次续做：第 2 个片段连续两次外部保存（目录可写）→ 副本落盘、停在冲突
+    let hook = double_race_hook(
+        &frag_path(&fx.paths, &f2),
+        EXTERNAL_DRAFT_A,
+        EXTERNAL_DRAFT,
+        || {},
+    );
+    let first = {
+        let _guard = HookGuard::install(hook);
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap()
+    };
+    assert!(
+        matches!(first, RecoverOutcome::Conflict { .. }),
+        "{first:?}"
+    );
+    let detail = replace::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.preserved_copies.len(), 1, "{detail:?}");
+    let copy = detail.summary.preserved_copies[0].clone();
+    assert!(detail.summary.record_saved);
+
+    // 人工处理：冲突片段改回替换前内容，续做才允许整批继续
+    std::fs::write(frag_path(&fx.paths, &f2), &fx.befores[1].1).unwrap();
+
+    // 第二次续做：这次要写的第一个片段（第 2 个，已改回替换前内容）提交前就把
+    // 批次目录设为只读 → 读入之后没有一次清单写成功，收尾也失败
+    let hook_batch = batch_dir.clone();
+    let hook_first = frag_path(&fx.paths, &f2);
+    let hook: journal_hooks::BeforeCommitHook = Box::new(move |t: &Path, s| {
+        // 不改内容：只在这个片段的提交前把批次目录设为只读
+        if *t == hook_first && s == journal_hooks::Stage::BeforeSwap {
+            chmod(&hook_batch, 0o555);
+        }
+    });
+    let second = {
+        let _guard = HookGuard::install(hook);
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap()
+    };
+    chmod(&batch_dir, 0o755);
+    let RecoverOutcome::Failed {
+        batch: Some(batch),
+        message,
+        ..
+    } = second
+    else {
+        panic!("收尾写失败应报失败，实际：{second:?}")
+    };
+    assert!(message.contains("收尾失败"), "{message}");
+    assert!(
+        !message.contains("看不到这些副本"),
+        "副本早在上一次恢复就落盘：不得说修改记录里看不到：{message}"
+    );
+    assert!(batch.record_saved, "{batch:?}");
+    assert_eq!(batch.preserved_copies, vec![copy.clone()]);
+    // 修改记录里那份副本仍找得到
+    let detail = replace::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.preserved_copies, vec![copy.clone()]);
+    assert_eq!(
+        std::fs::read_to_string(fx.root.join(&copy.path)).unwrap(),
+        EXTERNAL_DRAFT
+    );
+}
+
 /// 恢复路径 · 续做遇 Conflict 带副本（双重竞写）+ 批次目录只读：Conflict 回执
 /// 没有 batch 字段，提示追加在 message 里；外部新稿原位置不动，副本在 raced/
 #[cfg(unix)]
