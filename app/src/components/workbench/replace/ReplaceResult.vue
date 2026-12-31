@@ -6,9 +6,10 @@ import { useReplaceStore } from '@/stores/replace'
 // 执行结果面板 — 最近一次执行的回执（applied / stale / failed）。「查看修改记录」
 // 上抛给根视图切历史并展开该批次；撤销走 store.undo，冲突（片段在撤销前被改动）
 // 时盘面未动，就地展开冲突列表说明。撤销是紧挨着「查看修改记录」的一笔批量写入
-// 且不可再撤销：与历史恢复同款内联二次确认，第一次点击只进入确认态。失败文案按
-// 批次状态分三种：全部回滚 / 部分写入需人工处理 / 未写入任何内容。回执落地时就
-// 预先核对撤销的草稿（store.prepareBatchOperations 只查不发）：store.batchBlocks
+// 且不可再撤销：与历史恢复同款内联二次确认，第一次点击只进入确认态。失败回执的
+// message（含保全路径与「需人工处理」）全文显示，不截断；固定说明只描述批次本身，
+// 不替盘面下「正文未改动」的安全承诺——外部稿件的下落以后端说明为准。回执落地时
+// 就预先核对撤销的草稿（store.prepareBatchOperations 只查不发）：store.batchBlocks
 // 命中本批次的撤销（撤销前有未保存草稿）时按钮从一开始就禁用并显示原因，确认态
 // 复位；点击间隙才出现的草稿由 store 在第二次点击时兜底拦下。
 const emit = defineEmits<{ viewBatch: [batchId: string] }>()
@@ -17,14 +18,18 @@ const replace = useReplaceStore()
 
 const outcome = computed(() => replace.lastOutcome)
 
-// ── 失败态的批次说明 ──────────────────────────────────────
+// ── 失败态的批次说明（不替盘面下安全承诺：正文是否被动过，以上方 message 为准） ──
 const failedNote = computed(() => {
     const o = outcome.value
     if (!o || o.status !== 'failed') return ''
     if (!o.batch) return '未写入任何内容'
+    if (o.batch.state === 'rolledBack') return '本批次已写入的内容已全部回滚；盘面上若有外部修改，以上方说明为准'
 
-    return o.batch.state === 'rolledBack' ? '已全部回滚，正文未改动' : '部分片段已写入，需人工处理'
+    return '批次未完成，需人工处理：按上方说明核对片段与保全文件'
 })
+
+/** 后端说明里点了「需人工处理」→ 说明行换醒目样式（与草稿阻止同款警示色） */
+const needsManual = computed(() => outcome.value?.status === 'failed' && outcome.value.message.includes('需人工处理'))
 
 // ── 撤销回执：冲突片段就地展开（成功与普通失败由 store 走历史刷新与全局提示） ──
 const undoConflicts = ref<FragmentConflictDto[] | null>(null)
@@ -164,7 +169,7 @@ async function undoThisBatch(): Promise<void> {
       </p>
       <p
         class="rp-result-note"
-        data-state="failed-note"
+        :data-state="needsManual ? 'blocked' : 'failed-note'"
       >
         {{ failedNote }}
       </p>
@@ -247,6 +252,12 @@ async function undoThisBatch(): Promise<void> {
   font-size: 11.5px;
   color: var(--ink-sec);
   overflow-wrap: anywhere;
+
+  // 需人工处理：与草稿阻止（data-state="blocked"）同款警示色，加重字重醒目
+  &[data-state='blocked'] {
+    color: var(--state-danger);
+    font-weight: 600;
+  }
 }
 
 .rp-result-actions {
