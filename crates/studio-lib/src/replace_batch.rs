@@ -30,7 +30,9 @@
 //!    `progress.log` 追加一行并 fsync → `stats::record_change`（Manual 来源）
 //! 4. 第 N 个片段写入失败：对其前面已写入的片段逐个（核对 == after 后）写回
 //!    before。全部恢复 → `RolledBack`；有恢复不了的 → `FailedPartial`（盘面停在
-//!    明确可恢复的状态，`manifest.json` 逐片段标明）
+//!    明确可恢复的状态，`manifest.json` 逐片段标明）。提交遇 `Manual`（换回
+//!    失败 / 连续竞写，目标位置状态不确定、外部内容已保全）同样停在
+//!    `FailedPartial`——绝不宣称「已全部回滚 / 盘面未变」
 //! 5. 全部写完 → `Applied`
 //!
 //! 进程崩溃只会停在 Applying：`list_batches` / `batch_detail` 读到 Applying 的
@@ -518,6 +520,9 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
     let mut crash_nth: Option<usize> = None;
     // 提交窗口被外部换稿的片段（中止时在 manifest 里标 Conflict）
     let mut commit_conflict: Option<usize> = None;
+    // 提交遇 Manual（目标位置状态不确定）：批次必须停在 FailedPartial，
+    // 不得宣称「已全部回滚 / 盘面未变」；message 指明保全路径与人工处理
+    let mut manual_abort: Option<String> = None;
     for (i, p) in pendings.iter().enumerate() {
         let nth = i + 1;
         let before_body = crate::fragment::fragment_body(&p.before).to_string();
@@ -581,10 +586,38 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
             &p.before,
         ) {
             Ok(crate::journal::CommitOutcome::Committed) => {}
-            Ok(crate::journal::CommitOutcome::Conflict { .. }) => {
+            Ok(crate::journal::CommitOutcome::Conflict {
+                preserved: None, ..
+            }) => {
                 abort_reason = Some(format!(
                     "第 {nth} 个片段在提交前被外部修改，未覆盖；外部内容已保留"
                 ));
+                commit_conflict = Some(i);
+                break;
+            }
+            Ok(crate::journal::CommitOutcome::Conflict {
+                preserved: Some(path),
+                ..
+            }) => {
+                abort_reason = Some(format!(
+                    "第 {nth} 个片段在提交前被外部修改，未覆盖；外部内容已保留；另一份外部版本已保存到 {}",
+                    path.display()
+                ));
+                commit_conflict = Some(i);
+                break;
+            }
+            Ok(crate::journal::CommitOutcome::Manual {
+                preserved, reason, ..
+            }) => {
+                // 目标位置状态不确定：该片段标 Conflict，批次 FailedPartial，
+                // 已写入的前序片段照常回滚。abort_reason 一并标记（终局判定
+                // 以它为准），message 用 manual_abort 的完整版本
+                let msg = format!(
+                    "第 {nth} 个片段在提交前被外部修改，未覆盖；目标位置状态不确定（{reason}），外部内容已保全到 {}，需人工处理",
+                    preserved.display()
+                );
+                manual_abort = Some(msg.clone());
+                abort_reason = Some(msg);
                 commit_conflict = Some(i);
                 break;
             }
@@ -672,6 +705,10 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
     let mut rollback_error: Option<String> = None;
     // 回滚提交窗口里被外部换稿、未能恢复的片段数
     let mut rollback_conflicts = 0usize;
+    // 回滚提交换回期间多出来的另一份外部版本的保全路径
+    let mut rollback_preserved: Option<PathBuf> = None;
+    // 回滚提交遇 Manual（目标位置状态不确定）：message 指明保全路径
+    let mut rollback_manual: Option<String> = None;
     for (k, &i) in written.iter().enumerate() {
         let nth = k + 1;
         let p = &pendings[i];
@@ -712,11 +749,36 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
             &p.after,
         ) {
             Ok(crate::journal::CommitOutcome::Committed) => {}
-            Ok(crate::journal::CommitOutcome::Conflict { .. }) => {
+            Ok(crate::journal::CommitOutcome::Conflict {
+                preserved: None, ..
+            }) => {
                 // 回滚提交前被外部换稿：未覆盖、外部内容已保留，留给人工处置
                 manifest.fragments[i].status = FragmentBatchStatus::Conflict;
                 unrestored += 1;
                 rollback_conflicts += 1;
+                continue;
+            }
+            Ok(crate::journal::CommitOutcome::Conflict {
+                preserved: Some(path),
+                ..
+            }) => {
+                manifest.fragments[i].status = FragmentBatchStatus::Conflict;
+                unrestored += 1;
+                rollback_conflicts += 1;
+                rollback_preserved.get_or_insert(path);
+                continue;
+            }
+            Ok(crate::journal::CommitOutcome::Manual {
+                preserved, reason, ..
+            }) => {
+                // 回滚提交失败且目标位置状态不确定：外部内容已保全，留给人工处置
+                manifest.fragments[i].status = FragmentBatchStatus::Conflict;
+                unrestored += 1;
+                rollback_manual.get_or_insert(format!(
+                    "回滚片段 {} 时提交失败：目标位置状态不确定（{reason}），外部内容已保全到 {}，需人工处理",
+                    p.fragment_id,
+                    preserved.display()
+                ));
                 continue;
             }
             Err(e) => {
@@ -735,14 +797,31 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
         Some(e) => format!("；最后一次回滚写入失败: {e}"),
         None => String::new(),
     };
-    let rollback_conflict_note = if rollback_conflicts > 0 {
+    let mut rollback_conflict_note = if rollback_conflicts > 0 {
         format!(
             "；{rollback_conflicts} 个片段在回滚提交前被外部修改，未覆盖；外部内容已保留，需人工处理"
         )
     } else {
         String::new()
     };
-    let (state, outcome_note) = if restored_all {
+    if let Some(path) = rollback_preserved {
+        rollback_conflict_note.push_str(&format!("；另一份外部版本已保存到 {}", path.display()));
+    }
+    let rollback_manual_note = rollback_manual
+        .map(|m| format!("；{m}"))
+        .unwrap_or_default();
+    let manual_happened = manual_abort.is_some();
+    let (state, outcome_note) = if let Some(manual_msg) = manual_abort {
+        // Manual：目标位置状态不确定。无论已写入片段是否回滚完毕，批次都
+        // 必须停在 FailedPartial，不得宣称「已全部回滚 / 盘面未变」
+        let mut note = manual_msg;
+        if unrestored > 0 {
+            note.push_str(&format!(
+                "；另有 {unrestored} 个片段仍是替换后的内容，需人工恢复（可用「恢复」回退）{rollback_note}{rollback_manual_note}"
+            ));
+        }
+        (BatchState::FailedPartial, note)
+    } else if restored_all {
         if commit_conflict.is_some() {
             // 冲突片段盘面是外部新稿：不能宣称「盘面未变」
             (
@@ -759,7 +838,7 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
         (
             BatchState::FailedPartial,
             format!(
-                "批量替换失败，且自动回滚未能全部完成：{reason}；{unrestored} 个片段仍是替换后的内容，需人工恢复（可用「恢复」回退）{rollback_note}{rollback_conflict_note}"
+                "批量替换失败，且自动回滚未能全部完成：{reason}；{unrestored} 个片段仍是替换后的内容，需人工恢复（可用「恢复」回退）{rollback_note}{rollback_conflict_note}{rollback_manual_note}"
             ),
         )
     };
@@ -770,7 +849,9 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
         .iter()
         .filter(|f| f.status == FragmentBatchStatus::Written)
         .count();
-    manifest.summary.message = Some(if restored_all {
+    manifest.summary.message = Some(if manual_happened {
+        "写入失败，需人工处理".to_string()
+    } else if restored_all {
         "写入失败，已自动回滚".to_string()
     } else {
         "写入失败，自动回滚未完成，需人工恢复".to_string()
@@ -1409,7 +1490,9 @@ pub fn recover(
                     &current,
                 ) {
                     Ok(crate::journal::CommitOutcome::Committed) => {}
-                    Ok(crate::journal::CommitOutcome::Conflict { .. }) => {
+                    Ok(crate::journal::CommitOutcome::Conflict {
+                        preserved: None, ..
+                    }) => {
                         write_conflict = Some(FragmentConflict {
                             fragment_id: fragment_id.clone(),
                             scene_id: manifest.fragments[i].scene_id.clone(),
@@ -1418,11 +1501,56 @@ pub fn recover(
                         });
                         break;
                     }
+                    Ok(crate::journal::CommitOutcome::Conflict {
+                        preserved: Some(path),
+                        ..
+                    }) => {
+                        write_conflict = Some(FragmentConflict {
+                            fragment_id: fragment_id.clone(),
+                            scene_id: manifest.fragments[i].scene_id.clone(),
+                            chapter_title: manifest.fragments[i].chapter_title.clone(),
+                            reason: format!(
+                                "提交前被外部修改（未覆盖；外部内容已保留；另一份外部版本已保存到 {}）",
+                                path.display()
+                            ),
+                        });
+                        break;
+                    }
+                    Ok(crate::journal::CommitOutcome::Manual {
+                        preserved, reason, ..
+                    }) => {
+                        // 目标位置状态不确定：提交本身已落位（盘面 == 目标
+                        // 内容）时按已写成记账；盘面不确定时按冲突标记。
+                        // 批次仍未完成（状态不变），message 指明保全路径
+                        let landed = std::fs::read_to_string(&path).is_ok_and(|c| c == *target);
+                        if landed {
+                            changed.push(fragment_id.clone());
+                            manifest.fragments[i].status = match action {
+                                RecoverAction::Complete => FragmentBatchStatus::Written,
+                                RecoverAction::Rollback => FragmentBatchStatus::RolledBack,
+                            };
+                        } else {
+                            manifest.fragments[i].status = FragmentBatchStatus::Conflict;
+                        }
+                        fail_message = Some(format!(
+                            "恢复中止：片段 {fragment_id} 提交失败：目标位置状态不确定（{reason}），外部内容已保全到 {}，需人工处理",
+                            preserved.display()
+                        ));
+                        break;
+                    }
                     Err(e) => {
                         fail_message = Some(format!("恢复中止：片段 {fragment_id} 写入失败: {e}"));
                         break;
                     }
                 }
+                // 正文已落盘：先记账（changed + manifest 片段状态），再写
+                // 进度日志 / 统计——日志、清单、统计任一失败都不能把已落盘
+                // 的改动漏掉
+                changed.push(fragment_id.clone());
+                manifest.fragments[i].status = match action {
+                    RecoverAction::Complete => FragmentBatchStatus::Written,
+                    RecoverAction::Rollback => FragmentBatchStatus::RolledBack,
+                };
                 let op = match action {
                     RecoverAction::Complete => "written",
                     RecoverAction::Rollback => "rolledback",
@@ -1431,17 +1559,12 @@ pub fn recover(
                     fail_message = Some(format!("恢复中止：片段 {fragment_id} 进度记录失败: {e}"));
                     break;
                 }
-                manifest.fragments[i].status = match action {
-                    RecoverAction::Complete => FragmentBatchStatus::Written,
-                    RecoverAction::Rollback => FragmentBatchStatus::RolledBack,
-                };
                 crate::stats::record_change(
                     root,
                     Some(crate::fragment::fragment_body(&current)),
                     crate::fragment::fragment_body(target),
                     crate::stats::WriteSource::Manual,
                 );
-                changed.push(fragment_id);
                 let _ = write_manifest(root, &dir, &manifest); // 尽力而为；收尾再统一写
             }
         }

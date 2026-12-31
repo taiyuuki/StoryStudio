@@ -186,9 +186,21 @@ fn stage_verified(
 pub enum CommitOutcome {
     /// 已提交：目标位置上被替换掉的正是 `expected_old`
     Committed,
-    /// 提交前目标已不是预期版本：我们的内容未落盘。`found` = 核对 /
-    /// 换回时目标位置上的内容（None = 读不到 / 已消失）
-    Conflict { found: Option<String> },
+    /// 未覆盖；外部版本已回到目标位置。`found` = 核对 / 换回时目标位置上
+    /// 出现过的外部内容（None = 读不到 / 已消失）；`preserved` = 换回期间
+    /// 多出来的另一份外部版本的保全路径（None = 没有多余版本需要保全）
+    Conflict {
+        found: Option<String>,
+        preserved: Option<PathBuf>,
+    },
+    /// 未覆盖；目标位置状态不确定（目标缺失 / 换回失败 / 保全失败）。
+    /// 被换下的外部版本在 `preserved`（保全成功 = raced 副本路径；保全
+    /// 失败 = displaced 原地保留的路径），需人工处理；`reason` 说明原因
+    Manual {
+        found: Option<String>,
+        preserved: PathBuf,
+        reason: String,
+    },
 }
 
 /// = [`write_staged`](story_project_format::atomic::write_staged) + 回读校验
@@ -208,16 +220,29 @@ pub enum CommitOutcome {
 /// 3. **保留式提交**：交换原语（macOS `renamex_np(RENAME_SWAP)` / Linux
 ///    `renameat2(RENAME_EXCHANGE)` / Windows `ReplaceFileW`）在同一个原子
 ///    操作里完成「目标 ← 新内容、被换下版本 → displaced」。核对 displaced：
-///    是 `expected_old` → 删除，提交成功；是外部写者换进来的新稿 → 换回
-///    目标（外部内容一字不丢），我们的内容不落盘，报告冲突。极端情况下
-///    换不干净的外部版本会先存进 `.novelstudio/replace/raced/`，绝不删除
-///    任何未知版本。核对之后目标被外部移除 → `Conflict { found: None }`，
-///    同样不覆盖。`Conflict.found` 报告的是核对 / 换回时目标位置上的外部
-///    内容（不是我们暂存的内容）。
+///    是 `expected_old` → 删除，提交成功；是外部写者换进来的新稿 → **按
+///    实际内容判断归属**，在没有确认它回到目标或被保全之前绝不删除：
+///    - 换回循环（最多 3 次）按每次返回的 displaced 继续（unix 交换路径
+///      不变；Windows backup 文件每次都是新路径）：displaced == 我们的
+///      content → 清理，换回干净 → `Conflict { preserved: None }`；displaced
+///      是其它内容（期间又有外部写入）→ 再换一次把最新一份送回目标；
+///    - 换回失败（目标缺失 / 权限 / 其它）：不删除任何副本。目标已不在 →
+///      把外部版本直接放回原路径，成功 → `Conflict { preserved: None }`
+///      （我们的内容不在盘上）；放不回或目标仍在 → 保全到
+///      `.novelstudio/replace/raced/<目标文件名>.<时间戳>.md`（rename 优先、
+///      复制兜底），成功 → `Manual { preserved: raced 路径 }`，失败 →
+///      displaced 原地保留 → `Manual { preserved: displaced 路径 }`；
+///    - 3 次换回仍未收敛（连续竞写，displaced 上是另一份外部版本）：同样
+///      保全，成功 → `Conflict { preserved: Some(raced 路径) }`，失败 →
+///      `Manual { preserved: displaced 路径 }`。
+///
+///    `found` 报告核对 / 换回时在目标位置出现过的外部内容（不是我们暂存的
+///    内容）；每种结局都记取证日志（含副本路径）。
 ///
 /// 平台 / 文件系统没有交换原语时退回「硬链接留底 + 核对 + rename」：
 /// 硬链接之后、rename 之前仍有极短窗口可能覆盖外部写入（macOS APFS 与
-/// Linux 主流文件系统都走交换，不受此限）。
+/// Linux 主流文件系统都走交换，不受此限）；退路的留底核对不等时按
+/// `Conflict` 返回，不删除任何未知文件（硬链接与目标共享同一份数据）。
 pub fn commit_verified(
     root: &Path,
     op: &str,
@@ -243,7 +268,10 @@ pub fn commit_verified(
                 false,
                 Some("提交前目标已被外部修改，未覆盖"),
             );
-            return Ok(CommitOutcome::Conflict { found: found.ok() });
+            return Ok(CommitOutcome::Conflict {
+                found: found.ok(),
+                preserved: None,
+            });
         }
     }
 
@@ -251,7 +279,11 @@ pub fn commit_verified(
     test_hooks::call(target, test_hooks::Stage::BeforeSwap);
     match story_project_format::atomic::commit_swapped(&staged, target) {
         Ok(story_project_format::atomic::Swapped::Exchanged { displaced }) => {
-            // 交换瞬间目标位置上的内容落在 displaced：核对它是谁写的
+            // 交换瞬间目标位置上的内容落在 displaced：核对它是谁写的。
+            // 换回循环按每次返回的 displaced 继续（unix 交换路径不变；
+            // Windows ReplaceFileW / 测试缝后端每次返回新写出的 backup
+            // 文件，旧 displaced 被消耗）
+            let mut displaced = displaced;
             let displaced_content = std::fs::read_to_string(&displaced).ok();
             if displaced_content.as_deref() == Some(expected_old) {
                 // 被换下的正是预期旧版本：清理，提交成功
@@ -260,6 +292,7 @@ pub fn commit_verified(
                 return Ok(CommitOutcome::Committed);
             }
             // 外部写者在第 2 步核对与交换之间落盘：把外部版本换回目标。
+            // 在没有确认它回到目标或被保全之前绝不删除任何副本；
             // `found` 如实报告核对 / 换回时目标位置上的（外部）内容
             let first_external = displaced_content;
             let mut restored_cleanly = false;
@@ -268,42 +301,37 @@ pub fn commit_verified(
                 let restored =
                     match story_project_format::atomic::restore_swapped(&displaced, target) {
                         Ok(outcome) => outcome,
+                        // 换回失败（目标缺失 / 权限 / 其它）：绝不删除任何副本
                         Err(e) => {
-                            let _ = std::fs::remove_file(&staged);
-                            record(root, op, target, bytes, false, Some(&e.to_string()));
-                            return Err(StudioError::Io(format!(
-                                "写入 {} 失败: {e}",
-                                target.display()
-                            )));
+                            return restore_failed(
+                                root,
+                                op,
+                                target,
+                                bytes,
+                                &displaced,
+                                first_external,
+                                e,
+                            );
                         }
                     };
-                match restored {
-                    // Windows：ReplaceFileW 已消耗备份文件，外部版本已在
-                    // target 上——换回完成（不再读 displaced）
-                    story_project_format::atomic::RestoreOutcome::Restored => {
+                let story_project_format::atomic::RestoreOutcome::Swapped { displaced: next } =
+                    restored;
+                if !next.exists() {
+                    // 防御：换回成功后 displaced 不应消失；视为已换回
+                    restored_cleanly = true;
+                    break;
+                }
+                match std::fs::read_to_string(&next) {
+                    // 外部版本已回到目标、我们的内容在 displaced 上：清理，换回干净
+                    Ok(c) if c == content => {
+                        let _ = std::fs::remove_file(&next);
                         restored_cleanly = true;
                         break;
                     }
-                    // unix：displaced 现在持有 target 换回前的内容
-                    story_project_format::atomic::RestoreOutcome::Swapped => {
-                        if !displaced.exists() {
-                            // 防御：交换成功后 displaced 不应消失；视为已换回
-                            restored_cleanly = true;
-                            break;
-                        }
-                        match std::fs::read_to_string(&displaced) {
-                            // 外部版本已回到目标、我们的内容在 displaced 上
-                            Ok(c) if c == content => {
-                                let _ = std::fs::remove_file(&displaced);
-                                restored_cleanly = true;
-                                break;
-                            }
-                            // 期间又有外部写入落在 target：再换一次把它送回
-                            Ok(_) => {}
-                            // 存在但读不到：同样再换；耗尽后走竞写保存
-                            Err(_) => {}
-                        }
-                    }
+                    // 期间又有外部写入落在 target（displaced 上是另一份外部
+                    // 版本）：再换一次把最新一份送回目标。读不到也同样再换，
+                    // 耗尽后走竞写保全
+                    _ => displaced = next,
                 }
             }
             if restored_cleanly {
@@ -317,30 +345,51 @@ pub fn commit_verified(
                 );
                 return Ok(CommitOutcome::Conflict {
                     found: first_external,
+                    preserved: None,
                 });
             }
-            // 3 次仍未把 displaced 上的未知版本换干净：先把竞写版本存到
-            // .novelstudio/replace/raced/（绝不删除未知版本——只有妥善保存
-            // 之后才清理 displaced）
+            // 3 次仍未收敛（连续竞写，displaced 上是另一份外部版本）：保全
+            // 到 .novelstudio/replace/raced/（rename 优先、复制兜底），绝不
+            // 删除未知版本——只有妥善保存之后才清理 displaced
             let raced_content = std::fs::read_to_string(&displaced).ok();
-            let raced = save_raced_copy(root, target, raced_content.as_deref());
-            let note = match (&raced, &raced_content) {
-                (Some(path), _) => format!(
-                    "提交前目标已被外部修改，未覆盖；竞写版本已保存到 {}",
-                    path.display()
-                ),
-                (None, Some(_)) => "提交前目标已被外部修改，未覆盖；竞写版本保存失败".to_string(),
-                (None, None) => {
-                    "提交前目标已被外部修改，未覆盖；竞写版本内容不可读，已保留在原位置".to_string()
+            match preserve_raced_copy(root, target, &displaced, raced_content.as_deref()) {
+                Some(raced_path) => {
+                    record(
+                        root,
+                        op,
+                        target,
+                        bytes,
+                        false,
+                        Some(&format!(
+                            "提交前目标已被外部修改，未覆盖；较新的外部版本未能换回，已保存到 {}",
+                            raced_path.display()
+                        )),
+                    );
+                    Ok(CommitOutcome::Conflict {
+                        found: raced_content.or(first_external),
+                        preserved: Some(raced_path),
+                    })
                 }
-            };
-            record(root, op, target, bytes, false, Some(&note));
-            if raced.is_some() {
-                let _ = std::fs::remove_file(&displaced);
+                None => {
+                    // 保全失败：displaced 原地保留，需人工处理
+                    record(
+                        root,
+                        op,
+                        target,
+                        bytes,
+                        false,
+                        Some(&format!(
+                            "提交前目标已被外部修改，未覆盖；较新的外部版本保全失败，已保留在 {}，需人工处理",
+                            displaced.display()
+                        )),
+                    );
+                    Ok(CommitOutcome::Manual {
+                        found: raced_content.or(first_external),
+                        preserved: displaced,
+                        reason: "连续竞写未能换回，且竞写版本保全失败".to_string(),
+                    })
+                }
             }
-            Ok(CommitOutcome::Conflict {
-                found: raced_content.or(first_external),
-            })
         }
         Ok(story_project_format::atomic::Swapped::Unsupported) => {
             // 退路：硬链接留底旧版本 → 核对 → rename。
@@ -359,7 +408,10 @@ pub fn commit_verified(
                         false,
                         Some("提交前目标已被外部移除，未覆盖"),
                     );
-                    return Ok(CommitOutcome::Conflict { found: None });
+                    return Ok(CommitOutcome::Conflict {
+                        found: None,
+                        preserved: None,
+                    });
                 }
                 record(root, op, target, bytes, false, Some(&e.to_string()));
                 return Err(StudioError::Io(format!(
@@ -380,7 +432,10 @@ pub fn commit_verified(
                         false,
                         Some("提交前目标已被外部修改，未覆盖"),
                     );
-                    return Ok(CommitOutcome::Conflict { found: found.ok() });
+                    return Ok(CommitOutcome::Conflict {
+                        found: found.ok(),
+                        preserved: None,
+                    });
                 }
             }
             test_hooks::call(target, test_hooks::Stage::BeforeSwap);
@@ -409,7 +464,10 @@ pub fn commit_verified(
                     false,
                     Some("提交前目标已被外部移除，未覆盖"),
                 );
-                return Ok(CommitOutcome::Conflict { found: None });
+                return Ok(CommitOutcome::Conflict {
+                    found: None,
+                    preserved: None,
+                });
             }
             record(root, op, target, bytes, false, Some(&e.to_string()));
             Err(StudioError::Io(format!(
@@ -431,20 +489,118 @@ fn preserve_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
-/// 把交换中换不干净的竞写版本存到 `.novelstudio/replace/raced/`：
-/// `<fragment文件名>.<时间戳>.md`。best-effort；返回保存路径。
-fn save_raced_copy(root: &Path, target: &Path, content: Option<&str>) -> Option<PathBuf> {
-    let content = content?;
+/// 保全竞写版本到 `.novelstudio/replace/raced/`：`<目标文件名>.<时间戳>.md`。
+/// 优先 rename（同卷移动：不占新空间、不产生第二份需要清理的副本），失败
+/// 再复制（[`write`](story_project_format::atomic::write)，复制成功后删除
+/// 源）。两者都失败时**不动源文件**并返回 None——调用方把 displaced 原地
+/// 保留，绝不删除未知版本。
+fn preserve_raced_copy(
+    root: &Path,
+    target: &Path,
+    source: &Path,
+    content: Option<&str>,
+) -> Option<PathBuf> {
     let dir = root.join(".novelstudio").join("replace").join("raced");
-    let _ = std::fs::create_dir_all(&dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
     let stem = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "unknown".to_string());
     let path = dir.join(format!("{}.{}.md", stem, now_ms()));
-    match story_project_format::atomic::write(&path, content) {
-        Ok(()) => Some(path),
-        Err(_) => None,
+    if std::fs::rename(source, &path).is_ok() {
+        return Some(path);
+    }
+    // rename 失败（跨卷 / 源目录不可写等）：复制兜底；内容读不到就无法复制
+    let content = content?;
+    if story_project_format::atomic::write(&path, content).is_ok() {
+        // 复制成功后删除源（best-effort：删不掉也只是多留一份，保全本身已成功）
+        let _ = std::fs::remove_file(source);
+        return Some(path);
+    }
+    None
+}
+
+/// 换回失败（目标缺失 / 权限 / 其它）的处置：绝不删除任何副本。
+/// - 目标已不在：把 displaced 上的外部版本直接放回原路径；成功 →
+///   `Conflict { found, preserved: None }`（外部版本在目标位置，我们的
+///   内容不在盘上）；
+/// - 放不回或目标仍在：保全到 `.novelstudio/replace/raced/`（rename 优先、
+///   复制兜底），成功 → `Manual { preserved: raced 路径 }`；保全也失败 →
+///   displaced 原地保留 → `Manual { preserved: displaced 路径 }`。
+///
+/// 每种结局都记取证日志（含路径）。
+fn restore_failed(
+    root: &Path,
+    op: &str,
+    target: &Path,
+    bytes: usize,
+    displaced: &Path,
+    first_external: Option<String>,
+    restore_err: std::io::Error,
+) -> Result<CommitOutcome, StudioError> {
+    let displaced_content = std::fs::read_to_string(displaced).ok();
+    if !target.exists() {
+        match std::fs::rename(displaced, target) {
+            Ok(()) => {
+                record(
+                    root,
+                    op,
+                    target,
+                    bytes,
+                    false,
+                    Some(&format!(
+                        "换回失败（{restore_err}）；目标位置已被外部移除，外部版本已放回目标位置"
+                    )),
+                );
+                return Ok(CommitOutcome::Conflict {
+                    found: displaced_content.or(first_external),
+                    preserved: None,
+                });
+            }
+            Err(_) => { /* 放不回：走保全 */ }
+        }
+    }
+    let reason = format!("换回失败: {restore_err}");
+    match preserve_raced_copy(root, target, displaced, displaced_content.as_deref()) {
+        Some(preserved) => {
+            record(
+                root,
+                op,
+                target,
+                bytes,
+                false,
+                Some(&format!(
+                    "{reason}；目标位置状态不确定，外部版本已保全到 {}，需人工处理",
+                    preserved.display()
+                )),
+            );
+            Ok(CommitOutcome::Manual {
+                found: displaced_content.or(first_external),
+                preserved,
+                reason,
+            })
+        }
+        None => {
+            // 保全失败：displaced 原地保留，绝不删除未知版本
+            record(
+                root,
+                op,
+                target,
+                bytes,
+                false,
+                Some(&format!(
+                    "{reason}；目标位置状态不确定，外部版本保全失败，已保留在 {}，需人工处理",
+                    displaced.display()
+                )),
+            );
+            Ok(CommitOutcome::Manual {
+                found: displaced_content.or(first_external),
+                preserved: displaced.to_path_buf(),
+                reason: format!("{reason}；竞写版本保全失败"),
+            })
+        }
     }
 }
 
@@ -574,7 +730,8 @@ mod tests {
         assert_eq!(
             outcome,
             CommitOutcome::Conflict {
-                found: Some("外部新稿".to_string())
+                found: Some("外部新稿".to_string()),
+                preserved: None,
             }
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "外部新稿");
@@ -598,10 +755,16 @@ mod tests {
         std::fs::write(&target, "旧稿").unwrap();
         let hooked = target.clone();
 
-        // 核对目标之后、交换之前：外部编辑器换入新稿
+        // 核对目标之后、交换之前：外部编辑器换入新稿（单次保存——只在该
+        // 片段的第 1 次交换前回调时写，换回期间的回调不再覆盖）
+        let seen = std::cell::Cell::new(0usize);
         let _guard = HookGuard::install(Box::new(move |_t, stage| {
             if stage == test_hooks::Stage::BeforeSwap {
-                let _ = std::fs::write(&hooked, "外部新稿");
+                let n = seen.get() + 1;
+                seen.set(n);
+                if n == 1 {
+                    let _ = std::fs::write(&hooked, "外部新稿");
+                }
             }
         }));
         let outcome = commit_verified(&root, "cw_write", &target, "新稿", "旧稿").unwrap();
@@ -610,7 +773,8 @@ mod tests {
         assert_eq!(
             outcome,
             CommitOutcome::Conflict {
-                found: Some("外部新稿".to_string())
+                found: Some("外部新稿".to_string()),
+                preserved: None,
             },
             "found 必须是换回时的外部内容，而不是我们暂存的新稿"
         );
@@ -639,10 +803,202 @@ mod tests {
         let outcome = commit_verified(&root, "cw_write", &target, "新稿", "旧稿").unwrap();
         drop(_guard);
 
-        assert_eq!(outcome, CommitOutcome::Conflict { found: None });
+        assert_eq!(
+            outcome,
+            CommitOutcome::Conflict {
+                found: None,
+                preserved: None,
+            }
+        );
         assert!(!target.exists(), "没有任何内容被写回去");
         assert_no_leftovers(&root);
         let log = std::fs::read_to_string(journal_path(&root)).unwrap();
         assert!(log.contains("已被外部移除，未覆盖"), "{log}");
+    }
+
+    // =========================================================================
+    // 换回失败与连续竞写：外部版本的保全（绝不删除未知版本）
+    // =========================================================================
+
+    /// 换回失败且目标缺失（外部把目标改名移走）：displaced 上的外部版本
+    /// 必须 rename 放回原路径 → `Conflict`，目标内容 == 外部版本，无残渣，
+    /// 我们的内容不在盘上
+    #[test]
+    fn commit_verified_restore_failure_puts_external_back_at_target() {
+        if !exchange_supported_here() {
+            println!("跳过：当前文件系统不支持交换原语");
+            return;
+        }
+        let (_dir, root) = temp_root();
+        let target = root.join("frag.md");
+        std::fs::write(&target, "旧稿").unwrap();
+        let hooked = target.clone();
+
+        // 第 1 次交换前保存外部新稿甲；第 2 次回调（换回前）把目标改名移走
+        let seen = std::cell::Cell::new(0usize);
+        let _guard = HookGuard::install(Box::new(move |_t, stage| {
+            if stage != test_hooks::Stage::BeforeSwap {
+                return;
+            }
+            let n = seen.get() + 1;
+            seen.set(n);
+            match n {
+                1 => {
+                    let _ = std::fs::write(&hooked, "外部新稿甲");
+                }
+                2 => {
+                    let moved = hooked.with_extension("moved-away");
+                    let _ = std::fs::rename(&hooked, moved);
+                }
+                _ => {}
+            }
+        }));
+        let outcome = commit_verified(&root, "cw_write", &target, "新稿", "旧稿").unwrap();
+        drop(_guard);
+
+        assert_eq!(
+            outcome,
+            CommitOutcome::Conflict {
+                found: Some("外部新稿甲".to_string()),
+                preserved: None,
+            },
+            "外部版本应被放回目标位置（Conflict，而不是删除）"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "外部新稿甲");
+        assert_no_leftovers(&root);
+        let log = std::fs::read_to_string(journal_path(&root)).unwrap();
+        assert!(log.contains("放回目标位置"), "{log}");
+    }
+
+    /// 换回失败且保全目录不可用（raced 路径被普通文件占用）：displaced
+    /// 原地保留 → `Manual`，`preserved` 指向仍存在的副本且内容 == 外部版本
+    #[cfg(unix)]
+    #[test]
+    fn commit_verified_reports_manual_when_preserve_dir_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+        if !exchange_supported_here() {
+            println!("跳过：当前文件系统不支持交换原语");
+            return;
+        }
+        let (_dir, root) = temp_root();
+        let target = root.join("frag.md");
+        std::fs::write(&target, "旧稿").unwrap();
+        // raced 路径被普通文件占用 → create_dir_all 必失败 → 保全必失败
+        std::fs::create_dir_all(root.join(".novelstudio").join("replace")).unwrap();
+        std::fs::write(
+            root.join(".novelstudio").join("replace").join("raced"),
+            "占位，不是目录",
+        )
+        .unwrap();
+        let hooked = target.clone();
+
+        // 第 1 次交换前保存外部新稿甲；第 2 次回调（换回前）把目标所在目录
+        // 切成只读——换回必失败（EACCES），目标仍在 → 走保全分支 → 失败
+        let seen = std::cell::Cell::new(0usize);
+        let ro_dir = root.clone();
+        let _guard = HookGuard::install(Box::new(move |_t, stage| {
+            if stage != test_hooks::Stage::BeforeSwap {
+                return;
+            }
+            let n = seen.get() + 1;
+            seen.set(n);
+            if n == 1 {
+                let _ = std::fs::write(&hooked, "外部新稿甲");
+            } else if n == 2 {
+                let mut perms = std::fs::metadata(&ro_dir).unwrap().permissions();
+                perms.set_mode(0o555);
+                let _ = std::fs::set_permissions(&ro_dir, perms);
+            }
+        }));
+        let outcome = commit_verified(&root, "cw_write", &target, "新稿", "旧稿").unwrap();
+        // 恢复目录权限，让临时目录能被正常清理
+        let mut perms = std::fs::metadata(&root).unwrap().permissions();
+        perms.set_mode(0o755);
+        let _ = std::fs::set_permissions(&root, perms);
+        drop(_guard);
+
+        let CommitOutcome::Manual {
+            found,
+            preserved,
+            reason,
+        } = outcome
+        else {
+            panic!("保全失败必须报 Manual，实际: {outcome:?}");
+        };
+        assert_eq!(found.as_deref(), Some("外部新稿甲"));
+        assert!(reason.contains("换回失败"), "{reason}");
+        assert!(preserved.exists(), "displaced 副本必须原地保留");
+        assert_eq!(
+            std::fs::read_to_string(&preserved).unwrap(),
+            "外部新稿甲",
+            "保留的副本内容必须是外部版本"
+        );
+        assert!(
+            preserved.extension().is_some_and(|e| e == "tmp"),
+            "保全失败时 preserved 应是 displaced 原路径: {preserved:?}"
+        );
+        let log = std::fs::read_to_string(journal_path(&root)).unwrap();
+        assert!(log.contains("需人工处理"), "{log}");
+    }
+
+    /// 连续两份竞写：3 次换回仍未收敛 → 较新的一份保全到 raced 目录，
+    /// `Conflict.preserved` 是 raced 路径；外部新稿甲留在目标位置
+    #[test]
+    fn commit_verified_preserves_continuous_race_in_raced_dir() {
+        if !exchange_supported_here() {
+            println!("跳过：当前文件系统不支持交换原语");
+            return;
+        }
+        let (_dir, root) = temp_root();
+        let target = root.join("frag.md");
+        std::fs::write(&target, "旧稿").unwrap();
+        let hooked = target.clone();
+
+        let seen = std::cell::Cell::new(0usize);
+        let _guard = HookGuard::install(Box::new(move |_t, stage| {
+            if stage != test_hooks::Stage::BeforeSwap {
+                return;
+            }
+            let n = seen.get() + 1;
+            seen.set(n);
+            match n {
+                1 => {
+                    let _ = std::fs::write(&hooked, "外部新稿甲");
+                }
+                2 => {
+                    let _ = std::fs::write(&hooked, "外部新稿乙");
+                }
+                _ => {}
+            }
+        }));
+        let outcome = commit_verified(&root, "cw_write", &target, "新稿", "旧稿").unwrap();
+        drop(_guard);
+
+        let CommitOutcome::Conflict {
+            found,
+            preserved: raced,
+        } = outcome
+        else {
+            panic!("连续竞写应保全第二份并报 Conflict，实际: {outcome:?}");
+        };
+        let raced = raced.expect("第二份竞写版本必须被保全到 raced 目录");
+        assert!(
+            raced.starts_with(root.join(".novelstudio").join("replace").join("raced")),
+            "preserved 应是 raced 路径: {raced:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&raced).unwrap(),
+            "外部新稿乙",
+            "raced 副本应是换不回来的那一份"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "外部新稿甲",
+            "第一次换入的外部新稿应留在目标位置"
+        );
+        assert_eq!(found.as_deref(), Some("外部新稿乙"));
+        assert_no_leftovers(&root);
+        let log = std::fs::read_to_string(journal_path(&root)).unwrap();
+        assert!(log.contains(&raced.display().to_string()), "{log}");
     }
 }
