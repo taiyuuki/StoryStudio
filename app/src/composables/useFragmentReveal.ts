@@ -12,7 +12,7 @@
 // null 时不做引文匹配，FragmentBlock 滚动到该块并短暂突出整个块。
 import { ref } from 'vue'
 import { Decoration, type DecorationSet, EditorView } from '@codemirror/view'
-import { StateEffect, StateField } from '@codemirror/state'
+import { type Range, StateEffect, StateField } from '@codemirror/state'
 
 // ── 跨组件定位总线 ────────────────────────────────────────
 
@@ -84,6 +84,27 @@ interface RevealHits {
 const flashHit = StateEffect.define<RevealHits>()
 const clearHit = StateEffect.define<null>()
 
+const sameRange = (a: [number, number], b: [number, number]): boolean =>
+    a[0] === b[0] && a[1] === b[1]
+
+/** 命中集与当前命中 → 装饰（当前命中**按值**比较：range 路径的 current 是新建数组，按引用比永远不相等，全都会淡色不闪烁） */
+export function hitDecorations(
+    hits: [number, number][],
+    current: [number, number],
+): Range<Decoration>[] {
+    const covered = hits.some(h => sameRange(h, current))
+    const marks = (covered ? hits : hits.filter(h => !(h[0] < current[1] && current[0] < h[1]))).map(h =>
+        Decoration.mark({ class: sameRange(h, current) ? 'cm-hit-flash' : 'cm-hit-dim' }).range(h[0], h[1]))
+    if (!covered) {
+
+        // 精确区间不在 hits 里（理论上不会——核对通过即文本切片与引文相等，即精确命中）：
+        // 作为新命中补上，挤掉与它重叠的淡色项，避免 flash 被 Decoration.set 的去重吞掉
+        marks.push(Decoration.mark({ class: 'cm-hit-flash' }).range(current[0], current[1]))
+    }
+
+    return marks
+}
+
 const hitFlashField = StateField.define<RevealHits | null>({
     create: () => null,
     update(value, tr) {
@@ -99,16 +120,7 @@ const hitFlashField = StateField.define<RevealHits | null>({
     },
     provide: field =>
         EditorView.decorations.from(field, (value): DecorationSet =>
-            value
-                ? Decoration.set(
-                    value.hits.map(h =>
-                        Decoration.mark({ class: h === value.current ? 'cm-hit-flash' : 'cm-hit-dim' }).range(
-                            h[0],
-                            h[1],
-                        )),
-                    true,
-                )
-                : Decoration.none),
+            value ? Decoration.set(hitDecorations(value.hits, value.current), true) : Decoration.none),
 })
 
 /** 挂到编辑器扩展里（标记类名，样式由宿主组件提供以带主题变量） */
@@ -161,7 +173,9 @@ export function revealQuote(
     let current: [number, number] | null = null
     if (range) {
         const precise = utf16RangeForBytes(text, range)
-        if (precise && view.state.doc.sliceString(precise[0], precise[1]) === quote) current = precise
+        if (precise && view.state.doc.sliceString(precise[0], precise[1]) === quote) {
+            current = hits.find(h => sameRange(h, precise)) ?? precise
+        }
     }
     if (!current) current = hits[occurrence % hits.length]
 
