@@ -8,6 +8,7 @@ import type {
     BatchSummaryDto,
     PlanFragmentDto,
     PlanMatchDto,
+    PreservedCopyDto,
     ReplacePlanDto,
 } from '@/api/backend'
 
@@ -302,4 +303,41 @@ export const RACED_SAVE_DETAIL: BatchDetailDto = {
         { fragmentId: 'f_2002', sceneId: 'sc_2_1', chapterId: 'ch_2', chapterTitle: '渡口', matchCount: 1, status: 'rolledBack' },
     ],
     actionTargets: { undo: [], complete: [], rollback: [] },
+}
+
+/** 回执形态：副本记录没写进盘上清单（批次目录只读，recordSaved === false）——副本
+ *  只随回执返回，修改记录里不会有；后端此时已在 message 末尾追加「历史记录保存
+ *  失败（…）…请立即按下面的位置人工核对」。f_4001 的相对路径是旧记录 / Windows
+ *  项目写出的反斜杠形态 */
+export const UNSAVED_RECORD_BATCH: BatchSummaryDto = {
+    id:               'b_9',
+    kind:             'replace',
+    createdMs:        BATCH_MS + 8000,
+    finishedMs:       BATCH_MS + 8100,
+    state:            'rolledBack',
+    options:          batchOptions,
+    scope:            { kind: 'all' },
+    totalMatches:     1,
+    totalFragments:   1,
+    writtenFragments: 0,
+    chapters:         1,
+    message:          '1 个片段在提交前被外部修改，已全部回滚；外部稿件已保全。历史记录保存失败（批次目录只读），修改记录里看不到这些副本，请立即按下面的位置人工核对：'
+        + '片段 f_4001：/book/.novelstudio/replace/raced/f_4001.1.md',
+    undoneBy:         null,
+    undoes:           null,
+    preservedCopies:  [
+        {
+            fragmentId: 'f_4001',
+            path:       '.novelstudio\\replace\\raced\\f_4001.1.md',
+            note:       '提交窗口内被外部保存覆盖，外部稿件保全到这里；请核对后自行合并',
+        },
+    ],
+    recordSaved: false,
+}
+
+/** 项目外的副本：与 UNSAVED_RECORD_BATCH 的项目内副本并列时作第二份（path 本身是绝对路径） */
+export const UNSAVED_OUTSIDE_COPY: PreservedCopyDto = {
+    fragmentId: 'f_4002',
+    path:       '/tmp/storystudio-raced/f_4002.1.md',
+    note:       '保全目录不可用，副本落在项目外的临时目录；请尽快取回核对',
 }

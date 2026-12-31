@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { FragmentConflictDto } from '@/api/backend'
+import { copyDisplayPath } from './preservedPath'
+import type { FragmentConflictDto, PreservedCopyDto } from '@/api/backend'
 import { useReplaceStore } from '@/stores/replace'
+import { useWorkspaceStore } from '@/stores/workspace'
 
 // 执行结果面板 — 最近一次执行的回执（applied / stale / failed）。「查看修改记录」
 // 上抛给根视图切历史并展开该批次；撤销走 store.undo，冲突（片段在撤销前被改动）
@@ -10,13 +12,17 @@ import { useReplaceStore } from '@/stores/replace'
 // message（含保全路径与「需人工处理」）全文显示，不截断；固定说明只描述批次本身，
 // 不替盘面下「正文未改动」的安全承诺——外部稿件的下落以后端说明为准。回执的批次
 // 保全了外部稿件副本（preservedCopies）时再给一句「副本位置见修改记录」的指引
-// （副本明细持久在历史里）。回执落地时
+// （副本明细持久在历史里）；但副本记录没写进盘上清单时（recordSaved === false：
+// 批次目录只读等，记录只留在回执里，历史里找不到）不能再这样指引，改为醒目警示
+// 并当场逐份列出副本的完整路径（与历史页同一套路径规则，见 preservedPath.ts）。
+// 回执落地时
 // 就预先核对撤销的草稿（store.prepareBatchOperations 只查不发）：store.batchBlocks
 // 命中本批次的撤销（撤销前有未保存草稿）时按钮从一开始就禁用并显示原因，确认态
 // 复位；点击间隙才出现的草稿由 store 在第二次点击时兜底拦下。
 const emit = defineEmits<{ viewBatch: [batchId: string] }>()
 
 const replace = useReplaceStore()
+const workspace = useWorkspaceStore()
 
 const outcome = computed(() => replace.lastOutcome)
 
@@ -35,9 +41,17 @@ const failedNote = computed(() => {
 const needsManual = computed(() => outcome.value?.status === 'failed' && outcome.value.message.includes('需人工处理'))
 
 // failed 回执的批次保全了外部稿件副本 → 指引去修改记录看每份副本的位置与
-// 处理提示（副本明细在历史里，离开结果页也在）
-const preservedCount = computed(() =>
-    outcome.value?.status === 'failed' ? outcome.value.batch?.preservedCopies?.length ?? 0 : 0)
+// 处理提示（副本明细在历史里，离开结果页也在）；其他回执形态为空
+const preservedCopies = computed<PreservedCopyDto[]>(() =>
+    outcome.value?.status === 'failed' ? outcome.value.batch?.preservedCopies ?? [] : [])
+
+const preservedCount = computed(() => preservedCopies.value.length)
+
+/** 副本记录没写进盘上清单（recordSaved === false：批次目录只读等，记录只留在回执
+ *  里，修改记录里不会有）→ 不能再指引用户去历史找，当场逐份列出位置。缺省
+ *  （undefined：旧后端 / 旧回执形态，或后端确认已落盘）当作已落盘 */
+const recordUnsaved = computed(() =>
+    outcome.value?.status === 'failed' && outcome.value.batch?.recordSaved === false && preservedCount.value > 0)
 
 // ── 撤销回执：冲突片段就地展开（成功与普通失败由 store 走历史刷新与全局提示） ──
 const undoConflicts = ref<FragmentConflictDto[] | null>(null)
@@ -182,14 +196,37 @@ async function undoThisBatch(): Promise<void> {
       >
         {{ failedNote }}
       </p>
-      <!-- 批次保全了外部稿件副本：副本明细持久在修改记录里，这里只给指引 -->
+      <!-- 批次保全了外部稿件副本且记录已落盘：副本明细持久在修改记录里，这里只给指引 -->
       <p
-        v-if="preservedCount > 0"
+        v-if="preservedCount > 0 && !recordUnsaved"
         class="rp-result-note"
         data-state="preserved-note"
       >
         有 {{ preservedCount }} 份外部稿件副本已保全，副本位置见修改记录：展开对应批次可查看完整路径与人工核对提示
       </p>
+      <!-- 副本记录没写进盘上清单：修改记录里找不到这些副本，当场逐份列出完整路径
+           （与历史页同一套路径规则）与处理提示；路径可换行、可选中复制、不截断 -->
+      <div
+        v-if="recordUnsaved"
+        class="rp-result-unsaved"
+        data-state="preserved-unsaved"
+      >
+        <p>
+          <i class="fa-solid fa-triangle-exclamation" />历史记录保存失败：以下 {{ preservedCount }} 份外部稿件副本未记入修改记录，请立即按位置人工核对（不会自动写回）
+        </p>
+        <ul>
+          <li
+            v-for="c in preservedCopies"
+            :key="`${c.fragmentId}:${c.path}`"
+            class="rp-result-copy"
+            :data-copy="c.fragmentId"
+          >
+            <span class="rp-result-copy-frag">{{ c.fragmentId }}</span>
+            <span class="rp-result-copy-path">{{ copyDisplayPath(c, workspace.root) }}</span>
+            <span class="rp-result-copy-note">{{ c.note }}</span>
+          </li>
+        </ul>
+      </div>
       <div class="rp-result-actions">
         <button
           v-if="outcome.batch && outcome.batch.state === 'failedPartial'"
@@ -312,5 +349,52 @@ async function undoThisBatch(): Promise<void> {
       overflow-wrap: anywhere;
     }
   }
+}
+
+// 副本记录没写进盘上清单（recordSaved === false）：单独占整行，说明行与 data-manual
+// 的失败说明同款警示色；逐份列片段 ID + 完整路径（可换行、可选中复制、不截断）
+// + 处理提示
+.rp-result-unsaved {
+  flex-basis: 100%;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--state-danger);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+
+  > p {
+    margin: 0 0 4px;
+  }
+
+  ul {
+    margin: 0;
+    padding-left: 18px;
+    color: var(--ink-sec);
+    font-weight: 400;
+  }
+}
+
+.rp-result-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 1px 0;
+}
+
+.rp-result-copy-frag {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rp-result-copy-path {
+  min-width: 0;
+  color: var(--ink-main);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.rp-result-copy-note {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 </style>
