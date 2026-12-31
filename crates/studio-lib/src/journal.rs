@@ -489,11 +489,15 @@ fn preserve_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
-/// 保全竞写版本到 `.novelstudio/replace/raced/`：`<目标文件名>.<时间戳>.md`。
+/// 保全竞写副本的进程内序号：文件名 `<目标文件名>.<毫秒时间戳>.<序号>.md`，
+/// 同一毫秒内连续保全不会互相覆盖（覆盖 = 丢掉上一份外部稿件）
+static RACED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 保全竞写版本到 `.novelstudio/replace/raced/`：`<目标文件名>.<时间戳>.<序号>.md`。
 /// 优先 rename（同卷移动：不占新空间、不产生第二份需要清理的副本），失败
 /// 再复制（[`write`](story_project_format::atomic::write)，复制成功后删除
 /// 源）。两者都失败时**不动源文件**并返回 None——调用方把 displaced 原地
-/// 保留，绝不删除未知版本。
+/// 保留，绝不删除未知版本。目标路径若已存在则换下一个序号，绝不覆盖已保全的副本
 fn preserve_raced_copy(
     root: &Path,
     target: &Path,
@@ -508,7 +512,10 @@ fn preserve_raced_copy(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let path = dir.join(format!("{}.{}.md", stem, now_ms()));
+    let (path, fresh) = fresh_raced_path(&dir, &stem, now_ms());
+    if !fresh {
+        return None; // 序号耗尽（不可能发生）：宁可不保全，也不覆盖已保全的副本
+    }
     if std::fs::rename(source, &path).is_ok() {
         return Some(path);
     }
@@ -520,6 +527,40 @@ fn preserve_raced_copy(
         return Some(path);
     }
     None
+}
+
+/// 尚不存在的保全路径（毫秒时间戳 + 进程内序号；`ms` 由调用方传入以便
+/// 确定性测试）；1000 次仍撞名返回 `fresh = false`
+fn fresh_raced_path(dir: &Path, stem: &str, ms: u64) -> (PathBuf, bool) {
+    let first = RACED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fresh_raced_path_from(dir, stem, ms, first)
+}
+
+/// 从 `first_seq` 起找一个尚不存在的保全路径（跨进程撞名时换下一个序号，
+/// 绝不返回已存在的文件名——rename 会把它覆盖掉）
+fn fresh_raced_path_from(dir: &Path, stem: &str, ms: u64, first_seq: u64) -> (PathBuf, bool) {
+    for seq in first_seq..first_seq + 1000 {
+        let path = dir.join(format!("{}.{}.{}.md", stem, ms, seq));
+        if !path.exists() {
+            return (path, true);
+        }
+    }
+    (dir.join(format!("{}.{}.x.md", stem, ms)), false)
+}
+
+/// 把 displaced 上的外部版本放回已不存在的目标路径。先 hard_link（目标若在
+/// 这一瞬被外部重建，link 因 EEXIST 失败而不是把它覆盖掉），成功后 displaced
+/// 只剩目标这一个名字；不支持硬链接的文件系统退回 rename（目标仍不存在才做）。
+/// 两种做法都不会覆盖任何已存在的文件；失败时 displaced 原样保留
+fn put_back_no_clobber(displaced: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(displaced, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(displaced);
+            Ok(())
+        }
+        Err(e) if target.exists() => Err(e),
+        Err(_) => std::fs::rename(displaced, target),
+    }
 }
 
 /// 换回失败（目标缺失 / 权限 / 其它）的处置：绝不删除任何副本。
@@ -542,7 +583,7 @@ fn restore_failed(
 ) -> Result<CommitOutcome, StudioError> {
     let displaced_content = std::fs::read_to_string(displaced).ok();
     if !target.exists() {
-        match std::fs::rename(displaced, target) {
+        match put_back_no_clobber(displaced, target) {
             Ok(()) => {
                 record(
                     root,
@@ -1000,5 +1041,109 @@ mod tests {
         assert_no_leftovers(&root);
         let log = std::fs::read_to_string(journal_path(&root)).unwrap();
         assert!(log.contains(&raced.display().to_string()), "{log}");
+    }
+
+    /// 保全路径带进程内序号：同一毫秒内连续取两个路径必然不同；候选路径已被占用时
+    /// 换下一个，绝不返回一个已存在的文件名
+    #[test]
+    fn fresh_raced_path_never_returns_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, fresh_a) = fresh_raced_path(dir.path(), "f_0001.md", 42);
+        let (b, fresh_b) = fresh_raced_path(dir.path(), "f_0001.md", 42);
+        assert!(fresh_a && fresh_b);
+        assert_ne!(a, b, "同一毫秒内两个保全路径必须不同");
+        std::fs::write(&a, "已保全的外部稿").unwrap();
+        let (c, fresh_c) = fresh_raced_path(dir.path(), "f_0001.md", 42);
+        assert!(fresh_c);
+        assert!(
+            !c.exists(),
+            "绝不返回已存在的文件名（否则 rename 会覆盖上一份）"
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "已保全的外部稿");
+
+        // 跨进程撞名（另一进程用同一毫秒同一序号保全过）：从同一序号再取，必须跳过
+        // 已存在的文件，换下一个序号
+        let (d, _) = fresh_raced_path_from(dir.path(), "f_0002.md", 42, 7);
+        std::fs::write(&d, "另一进程保全的外部稿").unwrap();
+        let (e, fresh_e) = fresh_raced_path_from(dir.path(), "f_0002.md", 42, 7);
+        assert!(fresh_e);
+        assert_ne!(e, d, "撞名时必须换下一个序号");
+        assert!(!e.exists());
+        assert_eq!(std::fs::read_to_string(&d).unwrap(), "另一进程保全的外部稿");
+    }
+
+    /// 保全路径带进程内序号：同一毫秒内连续保全两份不同内容，两份都在、互不覆盖
+    #[test]
+    fn preserve_raced_copy_never_overwrites_previous_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("fragments").join("f_0001.md");
+        let a = root.join("a.tmp");
+        let b = root.join("b.tmp");
+        std::fs::write(&a, "外部稿甲").unwrap();
+        std::fs::write(&b, "外部稿乙").unwrap();
+        let pa = preserve_raced_copy(root, &target, &a, Some("外部稿甲")).unwrap();
+        let pb = preserve_raced_copy(root, &target, &b, Some("外部稿乙")).unwrap();
+        assert_ne!(pa, pb, "两次保全必须是不同的文件");
+        assert_eq!(std::fs::read_to_string(&pa).unwrap(), "外部稿甲");
+        assert_eq!(std::fs::read_to_string(&pb).unwrap(), "外部稿乙");
+        assert!(!a.exists() && !b.exists(), "rename 保全后源文件已移走");
+    }
+
+    /// 保全的 rename 与复制都失败（raced 目录只读、rename 进不去、临时文件建不出来）：
+    /// 返回 None 且源文件原样保留——绝不删除唯一副本
+    #[cfg(unix)]
+    #[test]
+    fn preserve_raced_copy_keeps_source_when_copy_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("fragments").join("f_0001.md");
+        let source = root.join("f_0001.md.7.tmp");
+        std::fs::write(&source, "外部稿甲").unwrap();
+        let raced = root.join(".novelstudio").join("replace").join("raced");
+        std::fs::create_dir_all(&raced).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&raced).unwrap().permissions();
+            perms.set_mode(0o555);
+            std::fs::set_permissions(&raced, perms).unwrap();
+        }
+        let out = preserve_raced_copy(root, &target, &source, Some("外部稿甲"));
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&raced).unwrap().permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&raced, perms);
+        }
+        assert!(out.is_none(), "保全失败必须如实返回 None");
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "外部稿甲",
+            "唯一副本必须原样保留"
+        );
+    }
+
+    /// 放回目标不覆盖已存在的文件：目标若被外部重建，displaced 原样保留、目标内容不动
+    #[test]
+    fn put_back_does_not_clobber_recreated_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("f_0001.md");
+        let displaced = dir.path().join("f_0001.md.1.tmp");
+        std::fs::write(&displaced, "外部稿甲").unwrap();
+        // 目标已被外部重建为另一份内容
+        std::fs::write(&target, "外部稿乙").unwrap();
+        assert!(put_back_no_clobber(&displaced, &target).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "外部稿乙");
+        assert_eq!(
+            std::fs::read_to_string(&displaced).unwrap(),
+            "外部稿甲",
+            "放不回时副本必须原样保留"
+        );
+
+        // 目标确实不存在：放回，displaced 只剩目标这一个名字
+        std::fs::remove_file(&target).unwrap();
+        put_back_no_clobber(&displaced, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "外部稿甲");
+        assert!(!displaced.exists());
     }
 }
