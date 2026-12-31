@@ -85,6 +85,7 @@ pub use replace::{
     ExecuteOutcome, MatchOptions, RecoverAction, RecoverOutcome, ReplacePlan, ReplaceScope,
     Selection, UndoOutcome,
 };
+pub use replace_batch::PreservedCopy;
 pub use review::{
     build_review_overview, issue_key, review_overview, ReviewChapter, ReviewChapterState,
     ReviewCounts, ReviewIssue, ReviewOverview, ReviewRule, ReviewSceneRef, ReviewStats,

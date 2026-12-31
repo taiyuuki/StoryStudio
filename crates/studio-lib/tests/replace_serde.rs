@@ -33,6 +33,7 @@ fn summary(state: BatchState) -> BatchSummary {
         message: None,
         undone_by: None,
         undoes: None,
+        preserved_copies: Vec::new(),
     }
 }
 
@@ -281,6 +282,7 @@ fn batch_summary_and_fragment_json_shape() {
             "kind",
             "message",
             "options",
+            "preservedCopies",
             "scope",
             "state",
             "totalFragments",
@@ -290,6 +292,8 @@ fn batch_summary_and_fragment_json_shape() {
             "writtenFragments",
         ]
     );
+    // 空列表也序列化为 preservedCopies: []（前端始终读得到该键）
+    assert_eq!(s["preservedCopies"], serde_json::json!([]));
     let f = serde_json::to_value(BatchFragment {
         fragment_id: "f_0001".into(),
         scene_id: "sc_01".into(),
@@ -310,6 +314,69 @@ fn batch_summary_and_fragment_json_shape() {
             "status"
         ]
     );
+}
+
+/// 外部稿件副本的 JSON 形状与旧记录兼容：键为 fragmentId / path /
+/// absolutePath / note；缺 absolutePath（更早的记录）或缺 preservedCopies
+/// （旧清单摘要）都能反序列化，缺省为空 / 空串
+#[test]
+fn preserved_copy_json_shape_and_legacy_compat() {
+    use story_studio_lib::PreservedCopy;
+    let copy = PreservedCopy {
+        fragment_id: "f_0001".into(),
+        path: ".novelstudio/replace/raced/f_0001.md.1.1.md".into(),
+        absolute_path: "/tmp/project/.novelstudio/replace/raced/f_0001.md.1.1.md".into(),
+        note: "提交窗口里被外部保存的稿件（较新一份），未覆盖，请人工核对后决定保留哪一份".into(),
+    };
+    let v = serde_json::to_value(&copy).unwrap();
+    assert_eq!(keys(&v), ["absolutePath", "fragmentId", "note", "path"]);
+
+    // 更早的记录没有 absolutePath 字段 → 反序列化为空串
+    let legacy: PreservedCopy = serde_json::from_value(serde_json::json!({
+        "fragmentId": "f_0001",
+        "path": "fragments/f_0001.md.46794.14.tmp",
+        "note": "换回失败，外部稿件未覆盖，已保全；请人工核对目标位置与副本后决定保留哪一份",
+    }))
+    .unwrap();
+    assert_eq!(legacy.fragment_id, "f_0001");
+    assert_eq!(legacy.absolute_path, "");
+    assert_eq!(
+        legacy.note,
+        "换回失败，外部稿件未覆盖，已保全；请人工核对目标位置与副本后决定保留哪一份"
+    );
+
+    // 旧清单摘要没有 preservedCopies 字段 → 反序列化为空
+    let legacy_summary: story_studio_lib::BatchSummary =
+        serde_json::from_value(serde_json::json!({
+            "id": "b-1-1",
+            "kind": "replace",
+            "createdMs": 1,
+            "finishedMs": 2,
+            "state": "applied",
+            "options": {
+                "query": "甲",
+                "replacement": "乙",
+                "caseSensitive": false,
+                "regex": false,
+            },
+            "scope": { "kind": "all" },
+            "totalMatches": 1,
+            "totalFragments": 1,
+            "writtenFragments": 1,
+            "chapters": 1,
+            "message": null,
+            "undoneBy": null,
+            "undoes": null,
+        }))
+        .unwrap();
+    assert!(legacy_summary.preserved_copies.is_empty());
+
+    // 带副本的摘要 JSON 往返一致（回执 / 详情都走这个形状）
+    let mut with_copy = summary(BatchState::FailedPartial);
+    with_copy.preserved_copies = vec![copy.clone()];
+    let back: story_studio_lib::BatchSummary =
+        serde_json::from_value(serde_json::to_value(&with_copy).unwrap()).unwrap();
+    assert_eq!(back.preserved_copies, vec![copy]);
 }
 
 /// 范围与选择的标签形态（scope 的 kind 取值与前端 ReplaceScopeDto 对应）

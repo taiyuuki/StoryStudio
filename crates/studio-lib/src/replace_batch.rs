@@ -58,6 +58,14 @@
 //! 保留策略：最多保留最近 50 笔处于终态（Applied / RolledBack / Undone）的批次，
 //! 创建新批次时清理更早的；Applying 与 FailedPartial 永不自动清理。
 //!
+//! 外部稿件副本（[`PreservedCopy`]）：提交窗口里被换下、实际保全下来的外部
+//! 稿件随发现即时记进清单的 `preserved` 字段（片段 / 副本路径 / 人工处理
+//! 提示），经 `preservedCopies` 随列表、详情与全部回执返回；一经写入不被
+//! 进度重算覆盖，恢复续做 / 回退新产生的副本追加进原批次清单，撤销批次自己
+//! 产生的副本记在撤销批次的清单里。只记录与返回，绝不读写副本内容；副本
+//! 路径项目内存相对项目根（跨机器重开仍可定位），项目外存绝对路径；旧清单
+//! 没有该字段 → 视为空。
+//!
 //! 契约（接口冻结）：类型字段不得增删改名，函数签名不变。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -124,6 +132,33 @@ pub struct BatchFragment {
     pub status: FragmentBatchStatus,
 }
 
+/// 提交窗口里被换下、实际保留下来的外部稿件副本。独立于可重算的进度摘要，
+/// 一经写入不被 recompute 覆盖；旧清单没有该字段 → 空
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreservedCopy {
+    /// 副本对应的片段
+    pub fragment_id: String,
+    /// 副本实际所在路径：项目内为相对项目根的路径（跨机器重开仍可定位）；
+    /// 不在项目内时与 `absolute_path` 相同
+    pub path: String,
+    /// 保全时的绝对路径（用户可直接在 Finder / 资源管理器定位；项目被移动
+    /// 后可能失效）。带 `#[serde(default)]` 兼容更早的记录
+    #[serde(default)]
+    pub absolute_path: String,
+    /// 人工处理提示（说明这份副本的来历与「未覆盖、请人工核对后决定保留
+    /// 哪一份」）
+    pub note: String,
+}
+
+/// Conflict 带副本（副本已保全）的人工处理提示
+const PRESERVED_NOTE_CONFLICT: &str =
+    "提交窗口里被外部保存的稿件（较新一份），未覆盖，请人工核对后决定保留哪一份";
+
+/// Manual（换回失败、目标位置状态不确定）的人工处理提示
+const PRESERVED_NOTE_MANUAL: &str =
+    "换回失败，外部稿件未覆盖，已保全；请人工核对目标位置与副本后决定保留哪一份";
+
 /// 批次摘要（历史列表用；`writtenFragments` 等按盘面现状给出）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -148,6 +183,10 @@ pub struct BatchSummary {
     pub undone_by: Option<String>,
     /// 撤销批次：撤销的是哪一笔
     pub undoes: Option<String>,
+    /// 提交窗口里实际保留下来的外部稿件副本（由清单的 `preserved` 同步写出；
+    /// 旧记录无该字段 → 空）
+    #[serde(default)]
+    pub preserved_copies: Vec<PreservedCopy>,
 }
 
 /// 权威操作目标：按当前盘面算出的「这次动作会改写的片段 ID」
@@ -294,6 +333,11 @@ const TAMPER_MARKER: &str = "（外部写者插的一句）";
 struct BatchManifest {
     summary: BatchSummary,
     fragments: Vec<BatchFragment>,
+    /// 提交窗口里实际保留下来的外部稿件副本（权威记录；摘要里的
+    /// `preservedCopies` 由 [`write_manifest`] 同步写出，重算进度不碰它）。
+    /// 旧清单无该字段 → 空
+    #[serde(default)]
+    preserved: Vec<PreservedCopy>,
 }
 
 /// snapshots.json 的单个片段条目：整份原文件与新文件（含 frontmatter）
@@ -352,7 +396,12 @@ fn state_zh(state: BatchState) -> &'static str {
 fn load_manifest(dir: &Path) -> Result<BatchManifest, StudioError> {
     let raw = std::fs::read_to_string(dir.join("manifest.json"))
         .map_err(|e| StudioError::Io(format!("读取批次记录失败: {e}")))?;
-    serde_json::from_str(&raw).map_err(|e| StudioError::Config(format!("批次记录已损坏: {e}")))
+    let mut manifest: BatchManifest = serde_json::from_str(&raw)
+        .map_err(|e| StudioError::Config(format!("批次记录已损坏: {e}")))?;
+    // 清单里的 preserved 是权威记录：摘要里的副本列表一律以它为准
+    // （旧清单两处都没有 → 双空，兼容旧记录）
+    manifest.summary.preserved_copies = manifest.preserved.clone();
+    Ok(manifest)
 }
 
 fn load_snapshots(dir: &Path) -> Result<SnapshotMap, StudioError> {
@@ -364,10 +413,52 @@ fn load_snapshots(dir: &Path) -> Result<SnapshotMap, StudioError> {
 /// manifest 每次状态变化都整体原子重写：崩溃 / 断电后记录仍然完整可读。
 /// 用紧凑 JSON——千片段级别的清单会随片段数线性变大，每次重写都走这条路，
 /// pretty 缩进在 debug 构建下是可感知的开销
-fn write_manifest(root: &Path, dir: &Path, manifest: &BatchManifest) -> Result<(), StudioError> {
+fn write_manifest(
+    root: &Path,
+    dir: &Path,
+    manifest: &mut BatchManifest,
+) -> Result<(), StudioError> {
+    // 摘要里的副本列表由清单同步写出：preserved 是权威记录，读写都保持一致
+    manifest.summary.preserved_copies = manifest.preserved.clone();
     let json = serde_json::to_string(manifest)
         .map_err(|e| StudioError::Io(format!("批次记录序列化失败: {e}")))?;
     crate::journal::write_verified(root, "replace_manifest", &dir.join("manifest.json"), &json)
+}
+
+/// 副本路径的可移植口径：项目内 → 相对项目根的路径（跨机器重开仍可定位）；
+/// 不在项目内 → 绝对路径
+fn preserved_path_rel(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .map(|rel| rel.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+}
+
+/// 把提交窗口里实际保全下来的外部稿件副本追加进当前清单（同一片段同一副本
+/// 只记一条；多个片段 / 多份副本各记各的），随后尽力同步写盘——副本发现之后
+/// 就落记录，避免崩溃窗口把它弄丢。只记录与返回，不读不写副本内容。
+fn note_preserved_copy(
+    root: &Path,
+    dir: &Path,
+    manifest: &mut BatchManifest,
+    fragment_id: &str,
+    preserved: &Path,
+    note: &str,
+) {
+    let record = PreservedCopy {
+        fragment_id: fragment_id.to_string(),
+        path: preserved_path_rel(root, preserved),
+        absolute_path: preserved.to_string_lossy().into_owned(),
+        note: note.to_string(),
+    };
+    if manifest
+        .preserved
+        .iter()
+        .any(|c| c.fragment_id == record.fragment_id && c.path == record.path)
+    {
+        return; // 同一片段同一副本：不重复记
+    }
+    manifest.preserved.push(record);
+    let _ = write_manifest(root, dir, manifest); // 尽力而为；收尾的清单重写仍会带上
 }
 
 fn write_snapshots(root: &Path, dir: &Path, snapshots: &SnapshotMap) -> Result<(), StudioError> {
@@ -493,7 +584,9 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
             message: None,
             undone_by: None,
             undoes: spec.undoes.map(str::to_string),
+            preserved_copies: Vec::new(),
         },
+        preserved: Vec::new(),
         fragments: pendings
             .iter()
             .map(|p| BatchFragment {
@@ -506,7 +599,7 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
             })
             .collect(),
     };
-    if let Err(e) = write_manifest(root, &dir, &manifest) {
+    if let Err(e) = write_manifest(root, &dir, &mut manifest) {
         let _ = std::fs::remove_dir_all(&dir);
         return TxEnd::BackupFailed {
             message: format!("写入批次清单失败，已放弃（未改动任何片段）: {e}"),
@@ -603,6 +696,15 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
                     "第 {nth} 个片段在提交前被外部修改，未覆盖；外部内容已保留；另一份外部版本已保存到 {}",
                     path.display()
                 ));
+                // 副本已实际保全：先记进清单（防止崩溃窗口把它弄丢）
+                note_preserved_copy(
+                    root,
+                    &dir,
+                    &mut manifest,
+                    &p.fragment_id,
+                    &path,
+                    PRESERVED_NOTE_CONFLICT,
+                );
                 commit_conflict = Some(i);
                 break;
             }
@@ -615,6 +717,14 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
                 let msg = format!(
                     "第 {nth} 个片段在提交前被外部修改，未覆盖；目标位置状态不确定（{reason}），外部内容已保全到 {}，需人工处理",
                     preserved.display()
+                );
+                note_preserved_copy(
+                    root,
+                    &dir,
+                    &mut manifest,
+                    &p.fragment_id,
+                    &preserved,
+                    PRESERVED_NOTE_MANUAL,
                 );
                 manual_abort = Some(msg.clone());
                 abort_reason = Some(msg);
@@ -645,7 +755,7 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
         }
         manifest.fragments[i].status = FragmentBatchStatus::Written;
         manifest.summary.written_fragments = written.len();
-        if let Err(e) = write_manifest(root, &dir, &manifest) {
+        if let Err(e) = write_manifest(root, &dir, &mut manifest) {
             abort_reason = Some(format!("更新批次记录失败: {e}"));
             break;
         }
@@ -674,7 +784,7 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
             .iter()
             .map(|p| p.fragment_id.clone())
             .collect::<Vec<_>>();
-        return match write_manifest(root, &dir, &manifest) {
+        return match write_manifest(root, &dir, &mut manifest) {
             Ok(()) => {
                 prune_batches(root);
                 TxEnd::Done {
@@ -765,6 +875,15 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
                 manifest.fragments[i].status = FragmentBatchStatus::Conflict;
                 unrestored += 1;
                 rollback_conflicts += 1;
+                // 回滚提交窗口保全下来的副本：记进清单（同一片段同一副本去重）
+                note_preserved_copy(
+                    root,
+                    &dir,
+                    &mut manifest,
+                    &p.fragment_id,
+                    &path,
+                    PRESERVED_NOTE_CONFLICT,
+                );
                 rollback_preserved.get_or_insert(path);
                 continue;
             }
@@ -774,6 +893,14 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
                 // 回滚提交失败且目标位置状态不确定：外部内容已保全，留给人工处置
                 manifest.fragments[i].status = FragmentBatchStatus::Conflict;
                 unrestored += 1;
+                note_preserved_copy(
+                    root,
+                    &dir,
+                    &mut manifest,
+                    &p.fragment_id,
+                    &preserved,
+                    PRESERVED_NOTE_MANUAL,
+                );
                 rollback_manual.get_or_insert(format!(
                     "回滚片段 {} 时提交失败：目标位置状态不确定（{reason}），外部内容已保全到 {}，需人工处理",
                     p.fragment_id,
@@ -790,7 +917,7 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
         let _ = append_progress(&progress, "rolledback", &p.fragment_id);
         manifest.fragments[i].status = FragmentBatchStatus::RolledBack;
         // 回滚期间记录尽力而为：内容恢复优先于记录更新
-        let _ = write_manifest(root, &dir, &manifest);
+        let _ = write_manifest(root, &dir, &mut manifest);
     }
     let restored_all = unrestored == 0;
     let rollback_note = match rollback_error {
@@ -856,7 +983,7 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
     } else {
         "写入失败，自动回滚未完成，需人工恢复".to_string()
     });
-    let _ = write_manifest(root, &dir, &manifest);
+    let _ = write_manifest(root, &dir, &mut manifest);
     prune_batches(root); // RolledBack 是终态，参与保留策略
     TxEnd::Aborted {
         summary: manifest.summary,
@@ -1176,7 +1303,7 @@ pub fn undo(root: &Path, batch_id: &str) -> Result<UndoOutcome, StudioError> {
             let mut updated = manifest;
             updated.summary.state = BatchState::Undone;
             updated.summary.undone_by = Some(undo_summary.id.clone());
-            if let Err(e) = write_manifest(root, &dir, &updated) {
+            if let Err(e) = write_manifest(root, &dir, &mut updated) {
                 return Ok(UndoOutcome::Failed {
                     batch: Some(undo_summary),
                     message: format!(
@@ -1514,6 +1641,15 @@ pub fn recover(
                                 path.display()
                             ),
                         });
+                        // 恢复提交窗口保全下来的副本：记进原批次清单（去重）
+                        note_preserved_copy(
+                            root,
+                            &dir,
+                            &mut manifest,
+                            &fragment_id,
+                            &path,
+                            PRESERVED_NOTE_CONFLICT,
+                        );
                         break;
                     }
                     Ok(crate::journal::CommitOutcome::Manual {
@@ -1532,6 +1668,15 @@ pub fn recover(
                         } else {
                             manifest.fragments[i].status = FragmentBatchStatus::Conflict;
                         }
+                        // 恢复提交保留下来的副本：记进原批次清单（去重）
+                        note_preserved_copy(
+                            root,
+                            &dir,
+                            &mut manifest,
+                            &fragment_id,
+                            &preserved,
+                            PRESERVED_NOTE_MANUAL,
+                        );
                         fail_message = Some(format!(
                             "恢复中止：片段 {fragment_id} 提交失败：目标位置状态不确定（{reason}），外部内容已保全到 {}，需人工处理",
                             preserved.display()
@@ -1565,7 +1710,7 @@ pub fn recover(
                     crate::fragment::fragment_body(target),
                     crate::stats::WriteSource::Manual,
                 );
-                let _ = write_manifest(root, &dir, &manifest); // 尽力而为；收尾再统一写
+                let _ = write_manifest(root, &dir, &mut manifest); // 尽力而为；收尾再统一写
             }
         }
     }
@@ -1578,7 +1723,7 @@ pub fn recover(
     if let Some(conflict) = write_conflict {
         // 已写片段的记录与盘面保持一致后如实报告：外部新稿一字未动，批次
         // 仍未完成，可在历史里再次恢复
-        let _ = write_manifest(root, &dir, &manifest);
+        let _ = write_manifest(root, &dir, &mut manifest);
         let action_word = match action {
             RecoverAction::Complete => "续做",
             RecoverAction::Rollback => "回退",
@@ -1601,7 +1746,7 @@ pub fn recover(
         };
         manifest.summary.finished_ms = Some(crate::journal::now_ms());
         manifest.summary.message = None;
-        match write_manifest(root, &dir, &manifest) {
+        match write_manifest(root, &dir, &mut manifest) {
             Ok(()) => {
                 // 撤销批次收尾为 Applied：同步闭环它撤销的原批次（best-effort，
                 // 原批次清单写失败时读时推导兜底）
@@ -1618,7 +1763,7 @@ pub fn recover(
             }
         }
     } else {
-        let _ = write_manifest(root, &dir, &manifest);
+        let _ = write_manifest(root, &dir, &mut manifest);
     }
     if let Some(message) = fail_message {
         return Ok(RecoverOutcome::Failed {
@@ -1810,7 +1955,7 @@ fn self_heal_undone_original(root: &Path, original_id: &str, undo_batch_id: &str
     }
     m.summary.state = BatchState::Undone;
     m.summary.undone_by = Some(undo_batch_id.to_string());
-    let _ = write_manifest(root, &dir, &m);
+    let _ = write_manifest(root, &dir, &mut m);
 }
 
 // ============================================================================
@@ -1864,6 +2009,26 @@ fn prune_batches(root: &Path) {
 /// 当前线程是否命中注入的故障（可能同时注入多个，如「写入失败 + 回滚也失败」）
 fn fault_at(pred: impl Fn(&test_hooks::Fault) -> bool) -> bool {
     test_hooks::current_faults().iter().any(pred)
+}
+
+/// 测试缝（不出现在文档里）：向指定批次的清单追加一条副本记录（与真实
+/// 写入路径同一套去重与落盘逻辑），供集成测试构造「同一副本被重复报告」
+/// 的场景。生产环境从不调用。
+#[doc(hidden)]
+pub fn test_note_preserved_copy(
+    root: &Path,
+    batch_id: &str,
+    fragment_id: &str,
+    preserved: &Path,
+    note: &str,
+) -> Result<(), StudioError> {
+    if !valid_batch_id(batch_id) {
+        return Err(StudioError::Config(format!("无效的批次 ID: {batch_id}")));
+    }
+    let dir = batch_dir(root, batch_id);
+    let mut manifest = load_manifest(&dir)?;
+    note_preserved_copy(root, &dir, &mut manifest, fragment_id, preserved, note);
+    Ok(())
 }
 
 /// 测试缝（不出现在文档里）：故障注入。生产环境从不设置，调用为空操作。
@@ -1929,5 +2094,141 @@ pub mod test_hooks {
     /// 读取当前故障集（仅本模块内部使用）
     pub(super) fn current_faults() -> Vec<Fault> {
         FAULTS.with(|f| f.borrow().clone())
+    }
+}
+
+// ============================================================================
+// 单元测试：副本记录的去重与路径口径（集成行为见 tests/replace_batch.rs）
+// ============================================================================
+
+#[cfg(test)]
+mod preserved_copy_tests {
+    use super::*;
+
+    fn seed_manifest(root: &Path, batch_id: &str) -> PathBuf {
+        let dir = batch_dir(root, batch_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut manifest = BatchManifest {
+            summary: BatchSummary {
+                id: batch_id.to_string(),
+                kind: BatchKind::Replace,
+                created_ms: 1,
+                finished_ms: None,
+                state: BatchState::Applying,
+                options: crate::replace_engine::MatchOptions {
+                    query: "旧".into(),
+                    replacement: "新".into(),
+                    case_sensitive: false,
+                    regex: false,
+                },
+                scope: crate::replace_engine::ReplaceScope::All,
+                total_matches: 1,
+                total_fragments: 1,
+                written_fragments: 0,
+                chapters: 1,
+                message: None,
+                undone_by: None,
+                undoes: None,
+                preserved_copies: Vec::new(),
+            },
+            fragments: Vec::new(),
+            preserved: Vec::new(),
+        };
+        write_manifest(root, &dir, &mut manifest).unwrap();
+        dir
+    }
+
+    /// 同一片段同一副本只记一条；不同片段 / 不同路径各记各的；项目内存
+    /// 相对路径、项目外存绝对路径；absolute_path 始终为绝对路径
+    #[test]
+    fn note_preserved_copy_dedups_and_normalizes_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let batch_id = "b-1-1";
+        let batch = seed_manifest(&root, batch_id);
+        let mut manifest = load_manifest(&batch).unwrap();
+
+        let raced_dir = root.join(".novelstudio").join("replace").join("raced");
+        std::fs::create_dir_all(&raced_dir).unwrap();
+        let copy_a = raced_dir.join("f.md.1.1.md");
+        let copy_b = raced_dir.join("f.md.1.2.md");
+
+        note_preserved_copy(
+            &root,
+            &batch,
+            &mut manifest,
+            "f1",
+            &copy_a,
+            PRESERVED_NOTE_CONFLICT,
+        );
+        note_preserved_copy(
+            &root,
+            &batch,
+            &mut manifest,
+            "f1",
+            &copy_a,
+            PRESERVED_NOTE_CONFLICT,
+        );
+        assert_eq!(
+            manifest.preserved.len(),
+            1,
+            "同一片段同一副本重复报告只保留一条"
+        );
+        note_preserved_copy(
+            &root,
+            &batch,
+            &mut manifest,
+            "f2",
+            &copy_a,
+            PRESERVED_NOTE_MANUAL,
+        );
+        note_preserved_copy(
+            &root,
+            &batch,
+            &mut manifest,
+            "f1",
+            &copy_b,
+            PRESERVED_NOTE_CONFLICT,
+        );
+        assert_eq!(manifest.preserved.len(), 3, "不同片段 / 不同副本各记各的");
+
+        // 项目内 → 相对项目根；absolute_path 为绝对路径
+        let rel_a = Path::new(".novelstudio")
+            .join("replace")
+            .join("raced")
+            .join("f.md.1.1.md");
+        assert_eq!(manifest.preserved[0].fragment_id, "f1");
+        assert_eq!(manifest.preserved[0].path, rel_a.to_string_lossy());
+        assert_eq!(
+            manifest.preserved[0].absolute_path,
+            copy_a.to_string_lossy()
+        );
+        assert_eq!(manifest.preserved[0].note, PRESERVED_NOTE_CONFLICT);
+        assert_eq!(manifest.preserved[1].note, PRESERVED_NOTE_MANUAL);
+
+        // 项目外 → path 与 absolute_path 都是绝对路径
+        let outside = std::env::temp_dir().join("story-studio-preserved-outside.md");
+        note_preserved_copy(
+            &root,
+            &batch,
+            &mut manifest,
+            "f3",
+            &outside,
+            PRESERVED_NOTE_MANUAL,
+        );
+        assert_eq!(manifest.preserved[3].path, outside.to_string_lossy());
+        assert_eq!(
+            manifest.preserved[3].absolute_path,
+            outside.to_string_lossy()
+        );
+
+        // 记录与摘要同步写出：磁盘清单与内存 summary 一致
+        assert_eq!(manifest.summary.preserved_copies.len(), 4);
+        let reloaded = load_manifest(&batch).unwrap();
+        assert_eq!(reloaded.preserved.len(), 4);
+        assert_eq!(reloaded.summary.preserved_copies, reloaded.preserved);
+        let raw = std::fs::read_to_string(batch.join("manifest.json")).unwrap();
+        assert!(raw.contains("\"preservedCopies\""), "{raw}");
+        assert!(raw.contains("\"absolutePath\""), "{raw}");
     }
 }
