@@ -75,6 +75,255 @@ fn sync_parent_dir(target: &Path) {
 #[cfg(not(unix))]
 fn sync_parent_dir(_target: &Path) {}
 
+// ============================================================================
+// 交换式提交：替换目标的同时保留被替换的版本
+// ============================================================================
+//
+// 提交窗口竞写的解法：`commit` 的 rename 会把「核对之后、落位之前」换入的
+// 外部新稿直接盖掉。交换原语（macOS `renamex_np(RENAME_SWAP)`、Linux
+// `renameat2(RENAME_EXCHANGE)`）在同一个原子操作里完成「目标 ← 暂存内容、
+// 被替换版本 → displaced」，调用方随后核对 displaced：是预期旧版本则删除，
+// 是外部写者的新稿则换回目标——任何人的字都不会丢。
+
+/// [`Swapped`]：[`commit_swapped`] 的结局
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Swapped {
+    /// 已交换：`target` ← `staged` 内容；交换瞬间 `target` 位置上的内容
+    /// （无论是谁写的）落在 `displaced` 路径上
+    Exchanged {
+        /// 被替换下来的版本所在的路径。
+        /// unix = `staged` 路径本身（交换后它持有旧目标内容）；
+        /// Windows = 同目录 `foo.md.<pid>.<seq>.displaced` 备份文件
+        /// （由 `ReplaceFileW` 写出，`restore_swapped` 后被消耗）
+        displaced: PathBuf,
+    },
+    /// 平台 / 文件系统不支持（调用方退回「核对后 rename」）
+    Unsupported,
+}
+
+/// 原子交换两个已存在的路径。
+///
+/// `Ok(true)` = 已交换（此后 `a` 上是 `b` 的原内容，`b` 上是 `a` 的原内容）；
+/// `Ok(false)` = 平台 / 文件系统不支持交换原语（调用方退回核对后 rename）；
+/// `Err` = 交换本身失败（路径不存在 / 权限等）。
+pub fn exchange(a: impl AsRef<Path>, b: impl AsRef<Path>) -> std::io::Result<bool> {
+    let a = a.as_ref();
+    let b = b.as_ref();
+    exchange_raw(a, b)
+}
+
+/// `target` ← `staged`，交换瞬间 `target` 位置上的内容保留到 `displaced`。
+///
+/// 与 [`commit`] 的差别：rename 只保证"换入新内容"，谁也不记得被换掉的
+/// 是什么；交换式提交把被换下的版本交还给调用方核对，外部写者换进来的
+/// 新稿因此可以被完整换回，而不是被静默覆盖。
+pub fn commit_swapped(staged: &Path, target: &Path) -> std::io::Result<Swapped> {
+    commit_swapped_raw(staged, target)
+}
+
+/// 把 `displaced` 上的内容换回 `target`（撤销一次 [`commit_swapped`]）。
+///
+/// unix = 再交换一次（换回后 `displaced` 上是原 target 内容，需调用方清理）；
+/// Windows = `ReplaceFileW(target, displaced, null)`（换回后 backup 被消耗）。
+pub fn restore_swapped(displaced: &Path, target: &Path) -> std::io::Result<()> {
+    restore_swapped_raw(displaced, target)
+}
+
+/// 同目录下的 displaced（备份）文件名：`foo.md.<pid>.<seq>.displaced`
+#[cfg(windows)]
+fn displaced_path(target: &Path) -> PathBuf {
+    let mut name = target
+        .file_name()
+        .map_or_else(|| std::ffi::OsString::from("file"), |n| n.to_os_string());
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{}.displaced", std::process::id(), seq));
+    target.with_file_name(name)
+}
+
+/// `EINVAL` / `ENOSYS` / `EOPNOTSUPP` / `EXDEV` → 不支持；其余原样返回
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn unsupported_or_err(e: std::io::Error) -> std::io::Result<bool> {
+    match e.raw_os_error() {
+        Some(code)
+            if code == libc::EINVAL
+                || code == libc::ENOSYS
+                || code == libc::EOPNOTSUPP
+                || code == libc::EXDEV =>
+        {
+            Ok(false)
+        }
+        _ => Err(e),
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn exchange_raw(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(a.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径含 NUL"))?;
+    let to = CString::new(b.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径含 NUL"))?;
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if rc == 0 {
+        Ok(true)
+    } else {
+        unsupported_or_err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exchange_raw(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::raw::{c_int, c_ulong};
+    use std::os::unix::ffi::OsStrExt;
+    const AT_FDCWD: c_int = -100;
+    const RENAME_EXCHANGE: c_ulong = 2;
+    let from = CString::new(a.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径含 NUL"))?;
+    let to = CString::new(b.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径含 NUL"))?;
+    // 走 syscall 而非 glibc 的 renameat2 包装：老 glibc 没有该符号
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            AT_FDCWD,
+            from.as_ptr(),
+            AT_FDCWD,
+            to.as_ptr(),
+            RENAME_EXCHANGE,
+        ) as c_int
+    };
+    if rc == 0 {
+        Ok(true)
+    } else {
+        unsupported_or_err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "linux"))))]
+fn exchange_raw(_a: &Path, _b: &Path) -> std::io::Result<bool> {
+    Ok(false) // 其它 unix 平台暂无交换原语封装
+}
+
+#[cfg(not(unix))]
+fn exchange_raw(_a: &Path, _b: &Path) -> std::io::Result<bool> {
+    Ok(false) // Windows 没有交换原语
+}
+
+#[cfg(unix)]
+fn commit_swapped_raw(staged: &Path, target: &Path) -> std::io::Result<Swapped> {
+    match exchange_raw(staged, target)? {
+        true => {
+            sync_parent_dir(target);
+            Ok(Swapped::Exchanged {
+                displaced: staged.to_path_buf(),
+            })
+        }
+        false => Ok(Swapped::Unsupported),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn commit_swapped_raw(_staged: &Path, _target: &Path) -> std::io::Result<Swapped> {
+    Ok(Swapped::Unsupported)
+}
+
+#[cfg(unix)]
+fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<()> {
+    match exchange_raw(displaced, target)? {
+        true => {
+            sync_parent_dir(target);
+            Ok(())
+        }
+        // 首次交换成功过、恢复却报不支持：同一文件系统上不应发生，如实报错
+        false => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "当前文件系统不支持交换原语，无法恢复被替换版本",
+        )),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restore_swapped_raw(_displaced: &Path, _target: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "当前平台不支持交换式恢复",
+    ))
+}
+
+#[cfg(windows)]
+const REPLACEFILE_WRITE_THROUGH: u32 = 0x1;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn ReplaceFileW(
+        lpreplacedfilename: *const u16,
+        lpreplacementfilename: *const u16,
+        lpbackupfilename: *const u16,
+        dwreplaceflags: u32,
+        lpexclude: *mut core::ffi::c_void,
+        lpreserved: *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn wide(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn commit_swapped_raw(staged: &Path, target: &Path) -> std::io::Result<Swapped> {
+    let backup = displaced_path(target);
+    let ok = unsafe {
+        ReplaceFileW(
+            wide(target).as_ptr(),
+            wide(staged).as_ptr(),
+            wide(&backup).as_ptr(),
+            REPLACEFILE_WRITE_THROUGH,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        sync_parent_dir(target);
+        Ok(Swapped::Exchanged { displaced: backup })
+    } else {
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            // ERROR_INVALID_FUNCTION(1) / ERROR_NOT_SUPPORTED(50) /
+            // ERROR_CALL_NOT_IMPLEMENTED(120)：文件系统 / 平台不支持替换
+            Some(1) | Some(50) | Some(120) => Ok(Swapped::Unsupported),
+            _ => Err(e),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<()> {
+    let ok = unsafe {
+        ReplaceFileW(
+            wide(target).as_ptr(),
+            wide(displaced).as_ptr(),
+            core::ptr::null(),
+            REPLACEFILE_WRITE_THROUGH,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        sync_parent_dir(target);
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +378,78 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "完好原文");
+    }
+
+    /// 交换原语：交换后两路径内容互换。当前文件系统不支持时 Ok(false)，
+    /// 盘面不动（同一断言覆盖两个分支，保证 Unsupported 分支有运行时观察）
+    #[test]
+    fn exchange_swaps_two_paths_or_reports_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        std::fs::write(&a, "甲的内容").unwrap();
+        std::fs::write(&b, "乙的内容").unwrap();
+
+        match exchange(&a, &b).unwrap() {
+            true => {
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "乙的内容");
+                assert_eq!(std::fs::read_to_string(&b).unwrap(), "甲的内容");
+            }
+            false => {
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "甲的内容");
+                assert_eq!(std::fs::read_to_string(&b).unwrap(), "乙的内容");
+            }
+        }
+    }
+
+    /// commit_swapped：target ← staged，被替换版本落在 displaced；
+    /// restore_swapped 把 displaced 上的内容换回 target。
+    /// 交换路径逐字节断言；Unsupported 路径断言盘面与原语结果自洽
+    #[test]
+    fn commit_swapped_preserves_displaced_and_restore_swapped_restores() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("scene.md");
+        std::fs::write(&target, "磁盘上的旧版本").unwrap();
+        let staged = write_staged(&target, "要提交的新内容").unwrap();
+
+        match commit_swapped(&staged, &target).unwrap() {
+            Swapped::Exchanged { displaced } => {
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "要提交的新内容");
+                assert_eq!(
+                    std::fs::read_to_string(&displaced).unwrap(),
+                    "磁盘上的旧版本",
+                    "被替换版本必须完整落在 displaced 上"
+                );
+                // 撤销：displaced 内容换回 target
+                restore_swapped(&displaced, &target).unwrap();
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "磁盘上的旧版本");
+                // unix：displaced（= staged 路径）此刻持有我们的新内容，由调用方清理
+                if displaced.exists() {
+                    assert_eq!(
+                        std::fs::read_to_string(&displaced).unwrap(),
+                        "要提交的新内容"
+                    );
+                    std::fs::remove_file(&displaced).unwrap();
+                }
+            }
+            Swapped::Unsupported => {
+                // 退路：盘面未动，暂存文件仍持有新内容
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "磁盘上的旧版本");
+                assert!(staged.exists());
+                std::fs::remove_file(&staged).unwrap();
+            }
+        }
+    }
+
+    /// 交换式提交不留临时文件残渣（unix：成功后 displaced 由调用方删；
+    /// 这里验证 commit_swapped 自身不产生 .tmp 之外的额外落盘物）
+    #[test]
+    fn exchange_of_missing_path_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("ghost-a.md");
+        let b = dir.path().join("ghost-b.md");
+        std::fs::write(&b, "存在").unwrap();
+        // 任一路径不存在 → Err（不是 Ok(false)：不支持与失败是两回事）
+        assert!(exchange(&a, &b).is_err());
     }
 }

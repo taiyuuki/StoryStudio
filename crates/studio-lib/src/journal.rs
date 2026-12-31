@@ -15,6 +15,43 @@ use std::path::{Path, PathBuf};
 
 use crate::error::StudioError;
 
+/// 测试缝（不出现在文档里）：提交前钩子。生产环境从不设置，调用为空操作。
+#[doc(hidden)]
+pub mod test_hooks {
+    use std::path::Path;
+
+    /// 钩子触发点（`commit_verified` 内的确定性时点）
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Stage {
+        /// 暂存文件回读校验之后、核对目标之前
+        AfterStagedVerify,
+        /// 核对目标之后、交换（落位）之前
+        BeforeSwap,
+    }
+
+    /// 「提交前」钩子类型：参数是目标路径与触发点，钩子自行按路径过滤
+    pub type BeforeCommitHook = Box<dyn FnMut(&Path, Stage)>;
+
+    thread_local! {
+        static BEFORE_COMMIT: std::cell::RefCell<Option<BeforeCommitHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// 安装 / 卸载「提交前」钩子（线程局部；测试结束须置回 None）
+    pub fn set_before_commit(hook: Option<BeforeCommitHook>) {
+        BEFORE_COMMIT.with(|h| *h.borrow_mut() = hook);
+    }
+
+    /// 触发钩子（仅本模块内部使用）
+    pub(super) fn call(target: &Path, stage: Stage) {
+        BEFORE_COMMIT.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook(target, stage);
+            }
+        });
+    }
+}
+
 /// 日志轮转阈值（字节）
 const ROTATE_BYTES: u64 = 1024 * 1024;
 
@@ -83,11 +120,32 @@ pub fn write_verified(
     target: &Path,
     content: &str,
 ) -> Result<(), StudioError> {
+    let staged = stage_verified(root, op, target, content)?;
+    // 回读校验通过，rename 落位；失败时清理暂存文件
+    if let Err(e) = story_project_format::atomic::commit(&staged, target) {
+        record(root, op, target, content.len(), false, Some(&e.to_string()));
+        return Err(StudioError::Io(format!(
+            "写入 {} 失败: {e}",
+            target.display()
+        )));
+    }
+    record(root, op, target, content.len(), true, None);
+    Ok(())
+}
+
+/// 暂存写入 + fsync + 回读校验（[`write_verified`] 与 [`commit_verified`]
+/// 共用的第一步）。失败时清理暂存文件并记取证日志。
+fn stage_verified(
+    root: &Path,
+    op: &str,
+    target: &Path,
+    content: &str,
+) -> Result<PathBuf, StudioError> {
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let bytes = content.len();
-    // 回读校验对暂存文件做：通过后才 rename，原文件只在验证通过后被替换
+    // 回读校验对暂存文件做：通过后才落位，原文件只在验证通过后被替换
     let staged = match story_project_format::atomic::write_staged(target, content) {
         Ok(tmp) => tmp,
         Err(e) => {
@@ -99,17 +157,7 @@ pub fn write_verified(
         }
     };
     match std::fs::read(&staged) {
-        Ok(readback) if readback == content.as_bytes() => {
-            if let Err(e) = story_project_format::atomic::commit(&staged, target) {
-                record(root, op, target, bytes, false, Some(&e.to_string()));
-                return Err(StudioError::Io(format!(
-                    "写入 {} 失败: {e}",
-                    target.display()
-                )));
-            }
-            record(root, op, target, bytes, true, None);
-            Ok(())
-        }
+        Ok(readback) if readback == content.as_bytes() => Ok(staged),
         other => {
             let note = match other {
                 Ok(b) => format!("回读 {} 字节，与写入的 {} 字节不一致", b.len(), bytes),
@@ -130,6 +178,209 @@ pub fn write_verified(
                 note
             )))
         }
+    }
+}
+
+/// 带预期旧内容的提交结局
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// 已提交：目标位置上被替换掉的正是 `expected_old`
+    Committed,
+    /// 提交前目标已不是预期版本：我们的内容未落盘。`found` = 核对 /
+    /// 换回时目标位置上的内容（None = 读不到 / 已消失）
+    Conflict { found: Option<String> },
+}
+
+/// = [`write_staged`](story_project_format::atomic::write_staged) + 回读校验
+/// + 核对目标仍是 `expected_old` + **保留被替换版本的提交**。
+///
+/// 这是批量替换五条写入路径（正向写 / 回滚 / 恢复续做 / 恢复回退 / 撤销）
+/// 的唯一写出口。除「提交窗口」的竞写保护外，其余行为与 [`write_verified`]
+/// 完全一致（暂存 + fsync + 回读校验 + 取证日志）。
+///
+/// # 提交窗口的竞写保护
+///
+/// 暂存校验之后、落位之前有一段窗口，不守锁的外部编辑器会在这段时间里
+/// 保存（原子 rename 换入新稿）。顺序与对策：
+///
+/// 1. 暂存写入 + fsync，回读 == content；
+/// 2. 核对目标 == `expected_old`（此时被外部改过 → 清理暂存，未覆盖）；
+/// 3. **保留式提交**：交换原语（macOS `renamex_np(RENAME_SWAP)` / Linux
+///    `renameat2(RENAME_EXCHANGE)` / Windows `ReplaceFileW`）在同一个原子
+///    操作里完成「目标 ← 新内容、被换下版本 → displaced」。核对 displaced：
+///    是 `expected_old` → 删除，提交成功；是外部写者换进来的新稿 → 换回
+///    目标（外部内容一字不丢），我们的内容不落盘，报告冲突。极端情况下
+///    换不干净的外部版本会先存进 `.novelstudio/replace/raced/`，绝不删除
+///    任何未知版本。
+///
+/// 平台 / 文件系统没有交换原语时退回「硬链接留底 + 核对 + rename」：
+/// 硬链接之后、rename 之前仍有极短窗口可能覆盖外部写入（macOS APFS 与
+/// Linux 主流文件系统都走交换，不受此限）。
+pub fn commit_verified(
+    root: &Path,
+    op: &str,
+    target: &Path,
+    content: &str,
+    expected_old: &str,
+) -> Result<CommitOutcome, StudioError> {
+    // 第 1 步：暂存写入 + fsync + 回读校验（与 write_verified 同一逻辑）
+    let staged = stage_verified(root, op, target, content)?;
+    let bytes = content.len();
+    test_hooks::call(target, test_hooks::Stage::AfterStagedVerify);
+
+    // 第 2 步：核对目标仍是预期旧版本。不等 / 读不到 / 已消失 → 未覆盖
+    match std::fs::read_to_string(target) {
+        Ok(c) if c == expected_old => {}
+        found => {
+            let _ = std::fs::remove_file(&staged);
+            record(
+                root,
+                op,
+                target,
+                bytes,
+                false,
+                Some("提交前目标已被外部修改，未覆盖"),
+            );
+            return Ok(CommitOutcome::Conflict { found: found.ok() });
+        }
+    }
+
+    // 第 3 步：保留式提交（钩子：核对目标之后、交换之前）
+    test_hooks::call(target, test_hooks::Stage::BeforeSwap);
+    match story_project_format::atomic::commit_swapped(&staged, target) {
+        Ok(story_project_format::atomic::Swapped::Exchanged { displaced }) => {
+            // 交换瞬间目标位置上的内容落在 displaced：核对它是谁写的
+            let mut displaced_content = std::fs::read_to_string(&displaced).ok();
+            if displaced_content.as_deref() == Some(expected_old) {
+                // 被换下的正是预期旧版本：清理，提交成功
+                let _ = std::fs::remove_file(&displaced);
+                record(root, op, target, bytes, true, None);
+                return Ok(CommitOutcome::Committed);
+            }
+            // 外部写者在第 2 步核对与交换之间落盘：把外部版本换回目标，
+            // 换回后 displaced 上应是我们暂存的内容；期间又有外部写入则
+            // 再换一次，最多 3 次
+            for _attempt in 0..3 {
+                test_hooks::call(target, test_hooks::Stage::BeforeSwap);
+                if let Err(e) = story_project_format::atomic::restore_swapped(&displaced, target) {
+                    let _ = std::fs::remove_file(&staged);
+                    record(root, op, target, bytes, false, Some(&e.to_string()));
+                    return Err(StudioError::Io(format!(
+                        "写入 {} 失败: {e}",
+                        target.display()
+                    )));
+                }
+                displaced_content = std::fs::read_to_string(&displaced).ok();
+                if displaced_content.as_deref() == Some(content) {
+                    // 外部版本已回到目标、我们的内容在 displaced 上：冲突结束
+                    let _ = std::fs::remove_file(&displaced);
+                    record(
+                        root,
+                        op,
+                        target,
+                        bytes,
+                        false,
+                        Some("提交前目标已被外部修改，未覆盖；外部版本已换回目标位置"),
+                    );
+                    return Ok(CommitOutcome::Conflict {
+                        found: displaced_content,
+                    });
+                }
+            }
+            // 3 次仍未把 displaced 上的未知版本换干净：先把竞写版本存到
+            // .novelstudio/replace/raced/（绝不删除未知版本），再清理暂存
+            let raced = save_raced_copy(root, target, displaced_content.as_deref());
+            let note = match &raced {
+                Some(path) => format!(
+                    "提交前目标已被外部修改，未覆盖；竞写版本已保存到 {}",
+                    path.display()
+                ),
+                None => "提交前目标已被外部修改，未覆盖；竞写版本保存失败".to_string(),
+            };
+            record(root, op, target, bytes, false, Some(&note));
+            let _ = std::fs::remove_file(&displaced);
+            Ok(CommitOutcome::Conflict {
+                found: displaced_content,
+            })
+        }
+        Ok(story_project_format::atomic::Swapped::Unsupported) => {
+            // 退路：硬链接留底旧版本 → 核对 → rename。
+            // 注意：硬链接之后、rename 之前仍有极短窗口，外部写入会被
+            // rename 覆盖（主流文件系统都走交换，不受此限）
+            let preserve = preserve_path(target);
+            if let Err(e) = std::fs::hard_link(target, &preserve) {
+                let _ = std::fs::remove_file(&staged);
+                record(root, op, target, bytes, false, Some(&e.to_string()));
+                return Err(StudioError::Io(format!(
+                    "写入 {} 失败: {e}",
+                    target.display()
+                )));
+            }
+            match std::fs::read_to_string(&preserve) {
+                Ok(p) if p == expected_old => {}
+                found => {
+                    let _ = std::fs::remove_file(&preserve);
+                    let _ = std::fs::remove_file(&staged);
+                    record(
+                        root,
+                        op,
+                        target,
+                        bytes,
+                        false,
+                        Some("提交前目标已被外部修改，未覆盖"),
+                    );
+                    return Ok(CommitOutcome::Conflict { found: found.ok() });
+                }
+            }
+            test_hooks::call(target, test_hooks::Stage::BeforeSwap);
+            if let Err(e) = story_project_format::atomic::commit(&staged, target) {
+                let _ = std::fs::remove_file(&preserve);
+                record(root, op, target, bytes, false, Some(&e.to_string()));
+                return Err(StudioError::Io(format!(
+                    "写入 {} 失败: {e}",
+                    target.display()
+                )));
+            }
+            let _ = std::fs::remove_file(&preserve);
+            record(root, op, target, bytes, true, None);
+            Ok(CommitOutcome::Committed)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&staged);
+            record(root, op, target, bytes, false, Some(&e.to_string()));
+            Err(StudioError::Io(format!(
+                "写入 {} 失败: {e}",
+                target.display()
+            )))
+        }
+    }
+}
+
+/// 同目录下的留底临时名：`foo.md.<pid>.<seq>.replace-preserve`
+fn preserve_path(target: &Path) -> PathBuf {
+    let mut name = target
+        .file_name()
+        .map_or_else(|| std::ffi::OsString::from("file"), |n| n.to_os_string());
+    static PRESERVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PRESERVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    name.push(format!(".{}.{}.replace-preserve", std::process::id(), seq));
+    target.with_file_name(name)
+}
+
+/// 把交换中换不干净的竞写版本存到 `.novelstudio/replace/raced/`：
+/// `<fragment文件名>.<时间戳>.md`。best-effort；返回保存路径。
+fn save_raced_copy(root: &Path, target: &Path, content: Option<&str>) -> Option<PathBuf> {
+    let content = content?;
+    let dir = root.join(".novelstudio").join("replace").join("raced");
+    let _ = std::fs::create_dir_all(&dir);
+    let stem = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let path = dir.join(format!("{}.{}.md", stem, now_ms()));
+    match story_project_format::atomic::write(&path, content) {
+        Ok(()) => Some(path),
+        Err(_) => None,
     }
 }
 

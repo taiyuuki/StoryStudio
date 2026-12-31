@@ -15,5 +15,9 @@ toml.workspace = true
 thiserror.workspace = true
 pinyin.workspace = true
 
+# 交换式提交原语：renamex_np(RENAME_SWAP) / syscall(SYS_renameat2)（仅 unix）
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = { workspace = true }

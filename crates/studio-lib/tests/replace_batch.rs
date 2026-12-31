@@ -10,9 +10,12 @@
 //! [`ReplacePlan`]，入口层用 `replace::register_plan` 登记后走真实入口。
 //! 全部用临时项目，绝不触碰用户真实稿件。
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::path::Path;
 
 use story_project_format::{init_project, ProjectPaths, StructureFile};
+use story_studio_lib::journal::test_hooks as journal_hooks;
 use story_studio_lib::replace_batch::{
     self, test_hooks, BatchKind, BatchState, ExecuteOutcome, FragmentBatchStatus, RecoverAction,
     RecoverOutcome, Selection, UndoOutcome,
@@ -270,6 +273,78 @@ impl Drop for FaultGuard {
     fn drop(&mut self) {
         test_hooks::set_faults(Vec::new());
     }
+}
+
+// ============================================================================
+// 提交窗口（P0）：外部编辑器在事务写入期间保存
+// ============================================================================
+
+/// 提交窗口用例里外部编辑器换入的新稿（既不是 before 也不是 after）
+const EXTERNAL_DRAFT: &str = "外部编辑器在提交窗口里保存的新稿。\n";
+
+/// 提交前钩子守卫：测试结束（含 panic）自动卸载
+struct HookGuard;
+
+impl HookGuard {
+    fn install(hook: journal_hooks::BeforeCommitHook) -> Self {
+        journal_hooks::set_before_commit(Some(hook));
+        HookGuard
+    }
+}
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        journal_hooks::set_before_commit(None);
+    }
+}
+
+/// 构造钩子：对 `path` 第 `call_no` 次（1 起，只数 `stage` 这一档）回调时，
+/// 把该文件整体换成 `content`（模拟外部编辑器保存）
+fn nth_call_swaps(
+    path: &Path,
+    stage: journal_hooks::Stage,
+    call_no: usize,
+    content: &str,
+) -> journal_hooks::BeforeCommitHook {
+    let path = path.to_path_buf();
+    let content = content.to_string();
+    let seen = Cell::new(0usize);
+    Box::new(move |t, s| {
+        if *t == path && s == stage {
+            let n = seen.get() + 1;
+            seen.set(n);
+            if n == call_no {
+                let _ = std::fs::write(&path, &content);
+            }
+        }
+    })
+}
+
+/// 构造钩子：对 `path` 的每一次 `stage` 回调都把该文件整体换成 `content`
+/// （模拟外部写者与提交 / 恢复过程反复竞写）
+fn every_call_swaps(
+    path: &Path,
+    stage: journal_hooks::Stage,
+    content: &str,
+) -> journal_hooks::BeforeCommitHook {
+    let path = path.to_path_buf();
+    let content = content.to_string();
+    Box::new(move |t, s| {
+        if *t == path && s == stage {
+            let _ = std::fs::write(&path, &content);
+        }
+    })
+}
+
+/// 探测当前文件系统是否支持交换原语（renamex_np(RENAME_SWAP) /
+/// renameat2(RENAME_EXCHANGE)）；不支持时交换窗口用例须跳过「换回」断言
+fn exchange_supported() -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "甲").unwrap();
+    std::fs::write(&b, "乙").unwrap();
+    matches!(story_project_format::atomic::exchange(&a, &b), Ok(true))
 }
 
 // ============================================================================
@@ -2417,4 +2492,849 @@ fn selected_matches_with_no_change_are_not_written() {
     assert_eq!(batch.total_matches, 1, "只统计替换后正文会变的命中");
     assert_eq!(changed_fragment_ids, vec![fa.clone()]);
     assert_eq!(body_of(&read_frag(&paths, &fa)), "Alpha Alpha\n");
+}
+
+// ============================================================================
+// 提交窗口 P0：五个写入路径在「写前核对通过之后、落位之前」被外部编辑器
+// 换稿时，外部新稿必须一字不动地留在目标位置，我们的内容不得落盘。
+// 每条用例同时断言：磁盘字节、版本历史快照内容、批次记录 / manifest、回执。
+// ============================================================================
+
+/// 五条路径共用：断言提交冲突的版本历史——外部新稿从未成为任何快照
+fn assert_history_keeps_expected_only(
+    paths: &ProjectPaths,
+    id: &str,
+    expected: &str,
+    expect_count: usize,
+) {
+    let versions = history::list_versions(paths, id).unwrap();
+    assert_eq!(versions.len(), expect_count, "片段 {id} 的快照数量不符");
+    for v in &versions {
+        let content = history::read_version(paths, id, v.timestamp).unwrap();
+        assert_ne!(content, EXTERNAL_DRAFT, "片段 {id} 的快照绝不能是外部新稿");
+    }
+    if expect_count == 1 {
+        let latest = history::read_version(paths, id, versions[0].timestamp).unwrap();
+        assert_eq!(latest, expected, "片段 {id} 的快照应是预期内容");
+    }
+}
+
+/// 执行路径 · 暂存校验后换稿（第 1 个片段）：外部新稿保留、零落盘、
+/// 批次 RolledBack、冲突片段标 Conflict
+#[test]
+fn execute_swap_after_staged_verify_keeps_external_draft() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+
+    let plan = build_plan(&paths, &root, "p-cw-1", "旧名", "新名");
+    let hook = nth_call_swaps(
+        &frag_path(&paths, &f1),
+        journal_hooks::Stage::AfterStagedVerify,
+        1,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Failed { batch, message } = outcome else {
+        panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {outcome:?}");
+    };
+    let batch = batch.expect("提交冲突必须附带批次状态");
+    assert!(
+        message.contains("未覆盖") && message.contains("外部内容已保留"),
+        "回执应写明未覆盖且外部内容已保留: {message}"
+    );
+
+    // 磁盘逐字节：f1 == 外部新稿，其余 == before
+    assert_eq!(read_frag(&paths, &f1), EXTERNAL_DRAFT, "外部新稿一字不动");
+    assert_eq!(read_frag(&paths, &f2), befores[1].1);
+    assert_eq!(read_frag(&paths, &f3), befores[2].1);
+
+    // 记录：f1 Conflict，f2/f3 未写入，批次 RolledBack，与盘面一致
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::RolledBack);
+    assert_eq!(detail.fragments[0].status, FragmentBatchStatus::Conflict);
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Pending);
+    assert_eq!(detail.fragments[2].status, FragmentBatchStatus::Pending);
+    assert_eq!(detail.summary.written_fragments, 0);
+
+    // 版本历史：f1 只留了 before 的快照，外部新稿没有成为快照
+    assert_history_keeps_expected_only(&paths, &f1, &befores[0].1, 1);
+    assert!(history::list_versions(&paths, &f2).unwrap().is_empty());
+    assert!(history::list_versions(&paths, &f3).unwrap().is_empty());
+}
+
+/// 执行路径 · 暂存校验后换稿（第 2 个片段）：f1 已写入但在中止时被回滚回
+/// before，f2 保留外部新稿
+#[test]
+fn execute_swap_after_staged_verify_on_second_fragment() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+
+    let plan = build_plan(&paths, &root, "p-cw-2", "旧名", "新名");
+    let hook = nth_call_swaps(
+        &frag_path(&paths, &f2),
+        journal_hooks::Stage::AfterStagedVerify,
+        1,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Failed { batch, message } = outcome else {
+        panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {outcome:?}");
+    };
+    assert!(message.contains("未覆盖"), "回执应写明未覆盖: {message}");
+    assert!(
+        message.contains("第 2 个片段"),
+        "回执应指出是第 2 个片段: {message}"
+    );
+    let batch = batch.expect("提交冲突必须附带批次状态");
+
+    // 磁盘：f1 被回滚回 before，f2 == 外部新稿，f3 == before
+    assert_eq!(read_frag(&paths, &f1), befores[0].1, "已写的 f1 应回滚");
+    assert_eq!(read_frag(&paths, &f2), EXTERNAL_DRAFT, "外部新稿一字不动");
+    assert_eq!(read_frag(&paths, &f3), befores[2].1);
+
+    // 记录：f1 RolledBack，f2 Conflict，f3 Pending
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::RolledBack);
+    assert_eq!(detail.fragments[0].status, FragmentBatchStatus::RolledBack);
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Conflict);
+    assert_eq!(detail.fragments[2].status, FragmentBatchStatus::Pending);
+
+    assert_history_keeps_expected_only(&paths, &f2, &befores[1].1, 1);
+}
+
+/// 撤销路径 · 暂存校验后换稿（第 1 个片段）：外部新稿保留，撤销失败，
+/// 原批次保持 Applied
+#[test]
+fn undo_swap_after_staged_verify_keeps_external_draft() {
+    let AppliedFixture {
+        _dir,
+        paths,
+        root,
+        frags,
+        batch_id: x_id,
+        ..
+    } = applied_replace_project("p-cw-u1");
+    let [f1, f2] = &frags;
+    let afters: Vec<(String, String)> = frags
+        .iter()
+        .map(|id| (id.clone(), read_frag(&paths, id)))
+        .collect();
+
+    let hook = nth_call_swaps(
+        &frag_path(&paths, f1),
+        journal_hooks::Stage::AfterStagedVerify,
+        1,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let undo = replace_batch::undo(&root, &x_id).unwrap();
+    drop(_guard);
+
+    let UndoOutcome::Failed { batch, message } = undo else {
+        panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {undo:?}");
+    };
+    assert!(
+        message.contains("未覆盖"),
+        "撤销回执应写明未覆盖: {message}"
+    );
+    assert!(batch.is_some(), "撤销失败必须附带撤销批次状态");
+
+    // 磁盘：f1 == 外部新稿（不是 before！），f2 未被波及仍是 after
+    assert_eq!(read_frag(&paths, f1), EXTERNAL_DRAFT, "外部新稿一字不动");
+    assert_eq!(read_frag(&paths, f2), afters[1].1);
+
+    // 原批次保持 Applied（现有语义）
+    let detail = replace_batch::batch_detail(&root, &x_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applied);
+
+    // f1 的历史：execute 的 before + 撤销留底的 after，绝没有外部新稿
+    assert_history_keeps_expected_only(&paths, f1, &afters[0].1, 2);
+}
+
+/// 撤销路径 · 暂存校验后换稿（第 2 个片段）：f1 已回写但在中止时被回滚回
+/// after，f2 保留外部新稿，原批次保持 Applied
+#[test]
+fn undo_swap_after_staged_verify_on_second_fragment() {
+    let AppliedFixture {
+        _dir,
+        paths,
+        root,
+        frags,
+        batch_id: x_id,
+        ..
+    } = applied_replace_project("p-cw-u2");
+    let [f1, f2] = &frags;
+    let afters: Vec<(String, String)> = frags
+        .iter()
+        .map(|id| (id.clone(), read_frag(&paths, id)))
+        .collect();
+
+    let hook = nth_call_swaps(
+        &frag_path(&paths, f2),
+        journal_hooks::Stage::AfterStagedVerify,
+        1,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let undo = replace_batch::undo(&root, &x_id).unwrap();
+    drop(_guard);
+
+    let UndoOutcome::Failed { batch, message } = undo else {
+        panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {undo:?}");
+    };
+    let batch = batch.expect("撤销失败必须附带撤销批次状态");
+    assert_eq!(batch.state, BatchState::RolledBack, "撤销事务应已回滚");
+    assert!(message.contains("未覆盖"), "{message}");
+
+    // 磁盘：f1 已被撤销改写又在回滚中回到 after，f2 == 外部新稿
+    assert_eq!(
+        read_frag(&paths, f1),
+        afters[0].1,
+        "已回写的 f1 应回滚回 after"
+    );
+    assert_eq!(read_frag(&paths, f2), EXTERNAL_DRAFT, "外部新稿一字不动");
+
+    // 原批次保持 Applied
+    let detail = replace_batch::batch_detail(&root, &x_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applied);
+
+    // f2 的历史：execute 的 before + 撤销留底的 after，绝没有外部新稿
+    assert_history_keeps_expected_only(&paths, f2, &afters[1].1, 2);
+}
+
+/// 自动回滚 · 回滚提交在暂存校验后被换稿（钩子第 2 次回调 = 回滚阶段）：
+/// 外部新稿保留，批次 FailedPartial，第 1 个片段 Conflict
+#[test]
+fn rollback_swap_after_staged_verify_keeps_external_draft() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+
+    let plan = build_plan(&paths, &root, "p-cw-r", "旧名", "新名");
+    // 钩子第 1 次回调 = f1 的正向提交（放行），第 2 次 = f1 的回滚提交（换稿）
+    let hook = nth_call_swaps(
+        &frag_path(&paths, &f1),
+        journal_hooks::Stage::AfterStagedVerify,
+        2,
+        EXTERNAL_DRAFT,
+    );
+    let _hook_guard = HookGuard::install(hook);
+    let _guard = FaultGuard::single(test_hooks::Fault::FragmentWrite { nth: 2 });
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    drop(_hook_guard);
+
+    let ExecuteOutcome::Failed { batch, message } = outcome else {
+        panic!("回滚提交被外部换稿必须失败而不是覆盖，实际: {outcome:?}");
+    };
+    let batch = batch.expect("必须附带批次状态");
+    assert_eq!(batch.state, BatchState::FailedPartial);
+    assert!(
+        message.contains("未覆盖") && message.contains("需人工处理"),
+        "回执应写明外部内容已保留、需人工处理: {message}"
+    );
+
+    // 磁盘：f1 == 外部新稿（回滚绝不能覆盖它），f2/f3 == before
+    assert_eq!(read_frag(&paths, &f1), EXTERNAL_DRAFT, "外部新稿一字不动");
+    assert_eq!(read_frag(&paths, &f2), befores[1].1);
+    assert_eq!(read_frag(&paths, &f3), befores[2].1);
+
+    // 记录：f1 Conflict（盘面既非 before 也非 after），f2/f3 Pending
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::FailedPartial);
+    assert_eq!(detail.fragments[0].status, FragmentBatchStatus::Conflict);
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Pending);
+    assert_eq!(detail.fragments[2].status, FragmentBatchStatus::Pending);
+}
+
+/// 崩溃续做 · 第 6 个片段的续做提交在暂存校验后被换稿：Conflict、外部新稿
+/// 保留、前 5 个 == after、批次仍未完成
+#[test]
+fn recover_complete_swap_after_staged_verify_keeps_external_draft() {
+    let fx = crashed_replace_project(1);
+    // 前提：f1 == after，f2..f6 == before；续做的写入顺序是 f2..f6
+    assert_eq!(read_frag(&fx.paths, &fx.frags[0]), fx.afters[0].1);
+
+    let hook = nth_call_swaps(
+        &frag_path(&fx.paths, &fx.frags[5]),
+        journal_hooks::Stage::AfterStagedVerify,
+        1,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
+    drop(_guard);
+
+    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+        panic!("续做提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
+    };
+    assert_eq!(
+        conflicts
+            .iter()
+            .map(|c| c.fragment_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![fx.frags[5].as_str()],
+        "冲突恰为被换稿的片段"
+    );
+    assert!(
+        message.contains("已续做 4 个片段后停止") && message.contains("批次仍未完成"),
+        "{message}"
+    );
+
+    // 磁盘：f1..f5 == after，f6 == 外部新稿
+    for i in 0..5 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.afters[i].1);
+    }
+    assert_eq!(
+        read_frag(&fx.paths, &fx.frags[5]),
+        EXTERNAL_DRAFT,
+        "外部新稿一字不动"
+    );
+
+    // 批次仍未完成，已写片段的记录与盘面一致
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+    let written = detail
+        .fragments
+        .iter()
+        .filter(|f| f.status == FragmentBatchStatus::Written)
+        .count();
+    assert_eq!(written, 5);
+    assert_eq!(detail.summary.written_fragments, 5);
+
+    // f6 没有把外部新稿留成快照（留底的是恢复开始时的 before）
+    assert_history_keeps_expected_only(&fx.paths, &fx.frags[5], &fx.befores[5].1, 1);
+}
+
+/// 崩溃回退 · 第 6 个片段的回退提交在暂存校验后被换稿：Conflict、外部新稿
+/// 保留、前 5 个 == before、批次仍未完成
+#[test]
+fn recover_rollback_swap_after_staged_verify_keeps_external_draft() {
+    let fx = crashed_replace_project(6);
+    // 前提：6 个片段全部写完，回退顺序 f1..f6
+    for i in 0..6 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.afters[i].1);
+    }
+
+    let hook = nth_call_swaps(
+        &frag_path(&fx.paths, &fx.frags[5]),
+        journal_hooks::Stage::AfterStagedVerify,
+        1,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Rollback).unwrap();
+    drop(_guard);
+
+    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+        panic!("回退提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
+    };
+    assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
+    assert!(
+        message.contains("已回退 5 个片段后停止") && message.contains("批次仍未完成"),
+        "{message}"
+    );
+
+    // 磁盘：f1..f5 == before，f6 == 外部新稿
+    for i in 0..5 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.befores[i].1);
+    }
+    assert_eq!(read_frag(&fx.paths, &fx.frags[5]), EXTERNAL_DRAFT);
+
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+
+    // f6 的历史：execute 的 before + 回退留底的 after，绝没有外部新稿
+    assert_history_keeps_expected_only(&fx.paths, &fx.frags[5], &fx.befores[5].1, 2);
+}
+
+/// 交换窗口用例的门槛：当前文件系统不支持交换原语（`exchange` 返回
+/// Ok(false)）时打印说明并跳过「换回」断言——硬链接退路下交换前钩子发生
+/// 在核对 preserve 之后，rename 之前落盘的外部写入会被覆盖，这是退路的
+/// 已知窗口（macOS APFS 与 Linux 主流文件系统都走交换，不受此限）。
+/// 明确打印而非静默通过。
+fn require_exchange_support() -> bool {
+    if exchange_supported() {
+        true
+    } else {
+        println!(
+            "[跳过换回断言] 当前文件系统不支持交换原语（exchange == Ok(false)）：走硬链接退路，\
+             交换前钩子窗口内的外部写入会被 rename 覆盖（退路已知窗口）"
+        );
+        false
+    }
+}
+
+/// 执行路径 · 交换前换稿（第 2 个片段，关键用例）：证明交换瞬间落进来的
+/// 外部版本会被换回目标、我们的内容不落盘
+#[test]
+fn execute_swap_before_swap_keeps_external_draft() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+
+    let plan = build_plan(&paths, &root, "p-cw-s2", "旧名", "新名");
+    let hook = nth_call_swaps(
+        &frag_path(&paths, &f2),
+        journal_hooks::Stage::BeforeSwap,
+        1,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Failed { batch, message } = outcome else {
+        panic!("交换瞬间换入的外部版本必须被换回而不是覆盖，实际: {outcome:?}");
+    };
+    let batch = batch.expect("必须附带批次状态");
+    assert!(message.contains("未覆盖"), "{message}");
+
+    // 磁盘：f1 回滚为 before，f2 == 外部新稿（外部版本被换回了目标位置），
+    // f3 == before；不留任何 .tmp 残渣
+    assert_eq!(read_frag(&paths, &f1), befores[0].1);
+    assert_eq!(read_frag(&paths, &f2), EXTERNAL_DRAFT, "外部新稿被换回目标");
+    assert_eq!(read_frag(&paths, &f3), befores[2].1);
+    let leftovers: Vec<_> = std::fs::read_dir(paths.fragments_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let n = name.to_string_lossy();
+            n.ends_with(".tmp") || n.ends_with(".displaced") || n.contains(".replace-preserve")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+
+    // 记录：f1 RolledBack，f2 Conflict，f3 Pending；批次 RolledBack
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::RolledBack);
+    assert_eq!(detail.fragments[0].status, FragmentBatchStatus::RolledBack);
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Conflict);
+    assert_eq!(detail.fragments[2].status, FragmentBatchStatus::Pending);
+
+    assert_history_keeps_expected_only(&paths, &f2, &befores[1].1, 1);
+}
+
+/// 撤销路径 · 交换前换稿（第 2 个片段）：外部新稿换回目标，原批次仍 Applied
+#[test]
+fn undo_swap_before_swap_keeps_external_draft() {
+    if !require_exchange_support() {
+        return;
+    }
+    let AppliedFixture {
+        _dir,
+        paths,
+        root,
+        frags,
+        batch_id: x_id,
+        ..
+    } = applied_replace_project("p-cw-us");
+    let [f1, f2] = &frags;
+    let afters: Vec<(String, String)> = frags
+        .iter()
+        .map(|id| (id.clone(), read_frag(&paths, id)))
+        .collect();
+
+    let hook = nth_call_swaps(
+        &frag_path(&paths, f2),
+        journal_hooks::Stage::BeforeSwap,
+        1,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let undo = replace_batch::undo(&root, &x_id).unwrap();
+    drop(_guard);
+
+    let UndoOutcome::Failed { batch, message } = undo else {
+        panic!("交换瞬间换入的外部版本必须被换回而不是覆盖，实际: {undo:?}");
+    };
+    assert!(batch.is_some());
+    assert!(message.contains("未覆盖"), "{message}");
+
+    // 磁盘：f1 已回写又被回滚回 after，f2 == 外部新稿
+    assert_eq!(
+        read_frag(&paths, f1),
+        afters[0].1,
+        "已回写的 f1 应回滚回 after"
+    );
+    assert_eq!(read_frag(&paths, f2), EXTERNAL_DRAFT, "外部新稿被换回目标");
+
+    // 原批次保持 Applied
+    let detail = replace_batch::batch_detail(&root, &x_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applied);
+
+    assert_history_keeps_expected_only(&paths, f2, &afters[1].1, 2);
+}
+
+/// 自动回滚 · 回滚提交在交换前被换稿（钩子第 2 次回调 = 回滚提交）：
+/// 外部新稿被换回目标，批次 FailedPartial
+#[test]
+fn rollback_swap_before_swap_keeps_external_draft() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+
+    let plan = build_plan(&paths, &root, "p-cw-rs", "旧名", "新名");
+    let hook = nth_call_swaps(
+        &frag_path(&paths, &f1),
+        journal_hooks::Stage::BeforeSwap,
+        2,
+        EXTERNAL_DRAFT,
+    );
+    let _hook_guard = HookGuard::install(hook);
+    let _guard = FaultGuard::single(test_hooks::Fault::FragmentWrite { nth: 2 });
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    drop(_hook_guard);
+
+    let ExecuteOutcome::Failed { batch, message } = outcome else {
+        panic!("回滚提交被外部换稿必须失败而不是覆盖，实际: {outcome:?}");
+    };
+    let batch = batch.expect("必须附带批次状态");
+    assert_eq!(batch.state, BatchState::FailedPartial);
+    assert!(message.contains("未覆盖"), "{message}");
+
+    // 磁盘：f1 == 外部新稿（被换回目标位置，绝没有被回滚覆盖）
+    assert_eq!(read_frag(&paths, &f1), EXTERNAL_DRAFT);
+    assert_eq!(read_frag(&paths, &f2), befores[1].1);
+    assert_eq!(read_frag(&paths, &f3), befores[2].1);
+
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.fragments[0].status, FragmentBatchStatus::Conflict);
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Pending);
+}
+
+/// 崩溃续做 · 第 6 个片段的续做提交在交换前被换稿：外部版本换回目标，
+/// 前 5 个 == after，批次仍未完成
+#[test]
+fn recover_complete_swap_before_swap_keeps_external_draft() {
+    if !require_exchange_support() {
+        return;
+    }
+    let fx = crashed_replace_project(1);
+    assert_eq!(read_frag(&fx.paths, &fx.frags[0]), fx.afters[0].1);
+
+    let hook = nth_call_swaps(
+        &frag_path(&fx.paths, &fx.frags[5]),
+        journal_hooks::Stage::BeforeSwap,
+        1,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
+    drop(_guard);
+
+    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+        panic!("续做提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
+    };
+    assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
+    assert!(message.contains("已续做 4 个片段后停止"), "{message}");
+
+    for i in 0..5 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.afters[i].1);
+    }
+    assert_eq!(read_frag(&fx.paths, &fx.frags[5]), EXTERNAL_DRAFT);
+
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+    assert_history_keeps_expected_only(&fx.paths, &fx.frags[5], &fx.befores[5].1, 1);
+}
+
+/// 崩溃回退 · 第 6 个片段的回退提交在交换前被换稿：外部版本换回目标，
+/// 前 5 个 == before，批次仍未完成
+#[test]
+fn recover_rollback_swap_before_swap_keeps_external_draft() {
+    if !require_exchange_support() {
+        return;
+    }
+    let fx = crashed_replace_project(6);
+    for i in 0..6 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.afters[i].1);
+    }
+
+    let hook = nth_call_swaps(
+        &frag_path(&fx.paths, &fx.frags[5]),
+        journal_hooks::Stage::BeforeSwap,
+        1,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Rollback).unwrap();
+    drop(_guard);
+
+    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+        panic!("回退提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
+    };
+    assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
+    assert!(message.contains("已回退 5 个片段后停止"), "{message}");
+
+    for i in 0..5 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.befores[i].1);
+    }
+    assert_eq!(read_frag(&fx.paths, &fx.frags[5]), EXTERNAL_DRAFT);
+
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+    assert_history_keeps_expected_only(&fx.paths, &fx.frags[5], &fx.befores[5].1, 2);
+}
+
+// ============================================================================
+// 提交窗口 P0：留底之后、暂存之前（ExternalSaveAfterSnapshot 故障注入）
+// ============================================================================
+
+/// 执行路径 · 留底后换稿（第 1 个片段）：外部新稿一字不动
+#[test]
+fn execute_swap_after_history_snapshot_keeps_external_draft() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let befores: Vec<(String, String)> = [&f1, &f2]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+
+    let plan = build_plan(&paths, &root, "p-cw-h1", "旧名", "新名");
+    let _guard = FaultGuard::single(test_hooks::Fault::ExternalSaveAfterSnapshot {
+        nth: 1,
+        content: EXTERNAL_DRAFT.to_string(),
+    });
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Failed { batch, message } = outcome else {
+        panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {outcome:?}");
+    };
+    assert!(message.contains("未覆盖"), "{message}");
+    let batch = batch.expect("必须附带批次状态");
+    assert_eq!(read_frag(&paths, &f1), EXTERNAL_DRAFT, "外部新稿一字不动");
+    assert_eq!(read_frag(&paths, &f2), befores[1].1);
+
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::RolledBack);
+    assert_eq!(detail.fragments[0].status, FragmentBatchStatus::Conflict);
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Pending);
+
+    // 快照是留底时的 before，不是外部新稿
+    assert_history_keeps_expected_only(&paths, &f1, &befores[0].1, 1);
+}
+
+/// 撤销路径 · 留底后换稿：外部新稿保留，原批次仍 Applied
+#[test]
+fn undo_swap_after_history_snapshot_keeps_external_draft() {
+    let AppliedFixture {
+        _dir,
+        paths,
+        root,
+        frags,
+        batch_id: x_id,
+        ..
+    } = applied_replace_project("p-cw-uh");
+    let [f1, _f2] = &frags;
+    let afters: Vec<(String, String)> = frags
+        .iter()
+        .map(|id| (id.clone(), read_frag(&paths, id)))
+        .collect();
+
+    let _guard = FaultGuard::single(test_hooks::Fault::ExternalSaveAfterSnapshot {
+        nth: 1,
+        content: EXTERNAL_DRAFT.to_string(),
+    });
+    let undo = replace_batch::undo(&root, &x_id).unwrap();
+    drop(_guard);
+
+    let UndoOutcome::Failed { batch: _, message } = undo else {
+        panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {undo:?}");
+    };
+    assert!(message.contains("未覆盖"), "{message}");
+    assert_eq!(read_frag(&paths, f1), EXTERNAL_DRAFT, "外部新稿一字不动");
+
+    let detail = replace_batch::batch_detail(&root, &x_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applied);
+    assert_history_keeps_expected_only(&paths, f1, &afters[0].1, 2);
+}
+
+/// 崩溃续做 · 第 6 个片段（续做顺序第 5 个待写）在留底后被换稿：Conflict、
+/// 外部新稿保留、前 5 个 == after
+#[test]
+fn recover_complete_swap_after_history_snapshot_keeps_external_draft() {
+    let fx = crashed_replace_project(1);
+    assert_eq!(read_frag(&fx.paths, &fx.frags[0]), fx.afters[0].1);
+
+    let _guard = FaultGuard::single(test_hooks::Fault::ExternalSaveAfterSnapshot {
+        nth: 5, // 续做顺序：f2,f3,f4,f5,f6 → 第 5 个待写 = f6
+        content: EXTERNAL_DRAFT.to_string(),
+    });
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
+    drop(_guard);
+
+    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+        panic!("续做提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
+    };
+    assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
+    assert!(message.contains("已续做 4 个片段后停止"), "{message}");
+
+    for i in 0..5 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.afters[i].1);
+    }
+    assert_eq!(read_frag(&fx.paths, &fx.frags[5]), EXTERNAL_DRAFT);
+
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+    assert_history_keeps_expected_only(&fx.paths, &fx.frags[5], &fx.befores[5].1, 1);
+}
+
+/// 崩溃回退 · 第 6 个片段在留底后被换稿：Conflict、外部新稿保留、
+/// 前 5 个 == before
+#[test]
+fn recover_rollback_swap_after_history_snapshot_keeps_external_draft() {
+    let fx = crashed_replace_project(6);
+    for i in 0..6 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.afters[i].1);
+    }
+
+    let _guard = FaultGuard::single(test_hooks::Fault::ExternalSaveAfterSnapshot {
+        nth: 6, // 回退顺序 f1..f6 → 第 6 个 = f6
+        content: EXTERNAL_DRAFT.to_string(),
+    });
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Rollback).unwrap();
+    drop(_guard);
+
+    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+        panic!("回退提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
+    };
+    assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
+    assert!(message.contains("已回退 5 个片段后停止"), "{message}");
+
+    for i in 0..5 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.befores[i].1);
+    }
+    assert_eq!(read_frag(&fx.paths, &fx.frags[5]), EXTERNAL_DRAFT);
+
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+    assert_history_keeps_expected_only(&fx.paths, &fx.frags[5], &fx.befores[5].1, 2);
+}
+
+// ============================================================================
+// 提交窗口 P0：冲突版本可找回（双重竞写）
+// ============================================================================
+
+/// 双重竞写：外部写者在「换回」期间又写了一次，导致 3 次换回都没能把
+/// displaced 上的未知版本换干净 → 竞写版本必须被保存到
+/// `.novelstudio/replace/raced/`，绝不删除未知版本；外部新稿留在目标位置
+#[test]
+fn raced_external_version_is_preserved_in_raced_dir() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let befores: Vec<(String, String)> = [&f1, &f2]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+
+    let plan = build_plan(&paths, &root, "p-cw-race", "旧名", "新名");
+    // 每一次交换前回调都写入外部新稿：初次交换换入外部版本，随后每次
+    // 换回期间又被写一次 → 3 次换回都没能把 displaced 换干净
+    let hook = every_call_swaps(
+        &frag_path(&paths, &f2),
+        journal_hooks::Stage::BeforeSwap,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Failed { batch, message } = outcome else {
+        panic!("双重竞写必须报告冲突而不是覆盖，实际: {outcome:?}");
+    };
+    assert!(message.contains("未覆盖"), "{message}");
+
+    // 外部新稿完整留在目标位置
+    assert_eq!(read_frag(&paths, &f1), befores[0].1);
+    assert_eq!(read_frag(&paths, &f2), EXTERNAL_DRAFT);
+
+    // 竞写版本被保存到 raced/，内容就是外部新稿
+    let raced_dir = root.join(".novelstudio").join("replace").join("raced");
+    let entries: Vec<_> = std::fs::read_dir(&raced_dir)
+        .expect("raced 目录应存在")
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(entries.len(), 1, "应恰好保存一份竞写版本");
+    let saved = std::fs::read_to_string(entries[0].path()).unwrap();
+    assert_eq!(saved, EXTERNAL_DRAFT, "raced 文件的内容应是外部新稿");
+    let name = entries[0].file_name().to_string_lossy().to_string();
+    assert!(
+        name.starts_with(&format!("{f2}.md.")) && name.ends_with(".md"),
+        "raced 文件名应为 <片段文件名>.<时间戳>.md: {name}"
+    );
+
+    // 记录：f2 Conflict，批次 RolledBack
+    let batch = batch.expect("必须附带批次状态");
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::RolledBack);
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Conflict);
+    assert_history_keeps_expected_only(&paths, &f2, &befores[1].1, 1);
 }
