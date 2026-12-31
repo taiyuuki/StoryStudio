@@ -81,8 +81,9 @@ pub use prompt_custom::{PromptEntry, PromptSpec, PROMPT_SPECS};
 pub use replace::{
     batch_detail as replace_batch_detail, execute as replace_execute,
     list_batches as replace_list_batches, preview as replace_preview, recover as replace_recover,
-    undo as replace_undo, BatchDetail, BatchKind, BatchState, BatchSummary, ExecuteOutcome,
-    MatchOptions, RecoverAction, RecoverOutcome, ReplacePlan, ReplaceScope, Selection, UndoOutcome,
+    undo as replace_undo, ActionTargets, BatchDetail, BatchKind, BatchState, BatchSummary,
+    ExecuteOutcome, MatchOptions, RecoverAction, RecoverOutcome, ReplacePlan, ReplaceScope,
+    Selection, UndoOutcome,
 };
 pub use review::{
     build_review_overview, issue_key, review_overview, ReviewChapter, ReviewChapterState,

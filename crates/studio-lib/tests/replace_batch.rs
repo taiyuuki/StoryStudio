@@ -563,7 +563,7 @@ fn fragment_write_failure_rolls_back_everything() {
     let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
     drop(_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("期望 Failed，实际: {outcome:?}");
     };
     let batch = batch.expect("写入失败必须附带批次状态");
@@ -622,7 +622,7 @@ fn failed_rollback_is_recoverable() {
     let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
     drop(_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("期望 Failed，实际: {outcome:?}");
     };
     let batch = batch.expect("失败必须附带批次状态");
@@ -690,7 +690,7 @@ fn snapshot_failure_writes_nothing_and_leaves_no_record() {
     let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
     drop(_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("期望 Failed，实际: {outcome:?}");
     };
     assert!(batch.is_none(), "备份失败不应产生批次记录");
@@ -728,7 +728,7 @@ fn history_snapshot_failure_writes_nothing() {
     let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
     drop(_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("期望 Failed，实际: {outcome:?}");
     };
     let batch = batch.expect("留底失败发生在记录建立之后，应附带批次");
@@ -846,7 +846,10 @@ fn recover_stops_on_conflict_without_writing() {
     let manual = read_frag(&paths, f3);
 
     let recovered = replace_batch::recover(&root, &batch_id, RecoverAction::Complete).unwrap();
-    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+    let RecoverOutcome::Conflict {
+        conflicts, message, ..
+    } = recovered
+    else {
         panic!("期望 Conflict，实际: {recovered:?}");
     };
     assert_eq!(conflicts.len(), 1);
@@ -937,7 +940,10 @@ fn undo_conflicts_when_fragments_were_edited() {
     let edited = read_frag(&paths, &f2);
 
     let undo = replace_batch::undo(&root, &batch.id).unwrap();
-    let UndoOutcome::Conflict { conflicts, message } = undo else {
+    let UndoOutcome::Conflict {
+        conflicts, message, ..
+    } = undo
+    else {
         panic!("期望 Conflict，实际: {undo:?}");
     };
     assert_eq!(conflicts.len(), 1);
@@ -1107,6 +1113,7 @@ fn undo_write_failure_keeps_original_applied() {
     let UndoOutcome::Failed {
         batch: undo_batch,
         message,
+        ..
     } = undo
     else {
         panic!("期望 Failed，实际: {undo:?}");
@@ -1865,7 +1872,7 @@ fn transaction_rechecks_disk_before_each_write() {
     let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
     drop(_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("写前盘面被改必须中止，实际: {outcome:?}");
     };
     let batch = batch.expect("中止必须附带批次状态");
@@ -2267,7 +2274,10 @@ fn recover_complete_stops_on_external_change_without_overwriting() {
         replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
     drop(_guard);
 
-    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+    let RecoverOutcome::Conflict {
+        conflicts, message, ..
+    } = recovered
+    else {
         panic!("期望 Conflict，实际: {recovered:?}");
     };
     assert_eq!(
@@ -2350,7 +2360,10 @@ fn recover_rollback_stops_on_external_change_without_overwriting() {
         replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Rollback).unwrap();
     drop(_guard);
 
-    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+    let RecoverOutcome::Conflict {
+        conflicts, message, ..
+    } = recovered
+    else {
         panic!("期望 Conflict，实际: {recovered:?}");
     };
     assert_eq!(conflicts.len(), 1);
@@ -2412,7 +2425,10 @@ fn recover_conflict_on_first_write_writes_nothing() {
         replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
     drop(_guard);
 
-    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+    let RecoverOutcome::Conflict {
+        conflicts, message, ..
+    } = recovered
+    else {
         panic!("期望 Conflict，实际: {recovered:?}");
     };
     assert_eq!(conflicts.len(), 1);
@@ -2545,7 +2561,7 @@ fn execute_swap_after_staged_verify_keeps_external_draft() {
     let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
     drop(_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {outcome:?}");
     };
     let batch = batch.expect("提交冲突必须附带批次状态");
@@ -2599,7 +2615,7 @@ fn execute_swap_after_staged_verify_on_second_fragment() {
     let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
     drop(_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {outcome:?}");
     };
     assert!(message.contains("未覆盖"), "回执应写明未覆盖: {message}");
@@ -2652,7 +2668,7 @@ fn undo_swap_after_staged_verify_keeps_external_draft() {
     let undo = replace_batch::undo(&root, &x_id).unwrap();
     drop(_guard);
 
-    let UndoOutcome::Failed { batch, message } = undo else {
+    let UndoOutcome::Failed { batch, message, .. } = undo else {
         panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {undo:?}");
     };
     assert!(
@@ -2701,7 +2717,7 @@ fn undo_swap_after_staged_verify_on_second_fragment() {
     let undo = replace_batch::undo(&root, &x_id).unwrap();
     drop(_guard);
 
-    let UndoOutcome::Failed { batch, message } = undo else {
+    let UndoOutcome::Failed { batch, message, .. } = undo else {
         panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {undo:?}");
     };
     let batch = batch.expect("撤销失败必须附带撤销批次状态");
@@ -2753,7 +2769,7 @@ fn rollback_swap_after_staged_verify_keeps_external_draft() {
     drop(_guard);
     drop(_hook_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("回滚提交被外部换稿必须失败而不是覆盖，实际: {outcome:?}");
     };
     let batch = batch.expect("必须附带批次状态");
@@ -2795,7 +2811,10 @@ fn recover_complete_swap_after_staged_verify_keeps_external_draft() {
         replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
     drop(_guard);
 
-    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+    let RecoverOutcome::Conflict {
+        conflicts, message, ..
+    } = recovered
+    else {
         panic!("续做提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
     };
     assert_eq!(
@@ -2857,7 +2876,10 @@ fn recover_rollback_swap_after_staged_verify_keeps_external_draft() {
         replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Rollback).unwrap();
     drop(_guard);
 
-    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+    let RecoverOutcome::Conflict {
+        conflicts, message, ..
+    } = recovered
+    else {
         panic!("回退提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
     };
     assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
@@ -2925,7 +2947,7 @@ fn execute_swap_before_swap_keeps_external_draft() {
     let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
     drop(_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("交换瞬间换入的外部版本必须被换回而不是覆盖，实际: {outcome:?}");
     };
     let batch = batch.expect("必须附带批次状态");
@@ -2987,7 +3009,7 @@ fn undo_swap_before_swap_keeps_external_draft() {
     let undo = replace_batch::undo(&root, &x_id).unwrap();
     drop(_guard);
 
-    let UndoOutcome::Failed { batch, message } = undo else {
+    let UndoOutcome::Failed { batch, message, .. } = undo else {
         panic!("交换瞬间换入的外部版本必须被换回而不是覆盖，实际: {undo:?}");
     };
     assert!(batch.is_some());
@@ -3039,7 +3061,7 @@ fn rollback_swap_before_swap_keeps_external_draft() {
     drop(_guard);
     drop(_hook_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("回滚提交被外部换稿必须失败而不是覆盖，实际: {outcome:?}");
     };
     let batch = batch.expect("必须附带批次状态");
@@ -3077,7 +3099,10 @@ fn recover_complete_swap_before_swap_keeps_external_draft() {
         replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
     drop(_guard);
 
-    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+    let RecoverOutcome::Conflict {
+        conflicts, message, ..
+    } = recovered
+    else {
         panic!("续做提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
     };
     assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
@@ -3116,7 +3141,10 @@ fn recover_rollback_swap_before_swap_keeps_external_draft() {
         replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Rollback).unwrap();
     drop(_guard);
 
-    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+    let RecoverOutcome::Conflict {
+        conflicts, message, ..
+    } = recovered
+    else {
         panic!("回退提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
     };
     assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
@@ -3157,7 +3185,7 @@ fn execute_swap_after_history_snapshot_keeps_external_draft() {
     let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
     drop(_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {outcome:?}");
     };
     assert!(message.contains("未覆盖"), "{message}");
@@ -3198,7 +3226,10 @@ fn undo_swap_after_history_snapshot_keeps_external_draft() {
     let undo = replace_batch::undo(&root, &x_id).unwrap();
     drop(_guard);
 
-    let UndoOutcome::Failed { batch: _, message } = undo else {
+    let UndoOutcome::Failed {
+        batch: _, message, ..
+    } = undo
+    else {
         panic!("提交窗口被外部换稿必须失败而不是覆盖，实际: {undo:?}");
     };
     assert!(message.contains("未覆盖"), "{message}");
@@ -3224,7 +3255,10 @@ fn recover_complete_swap_after_history_snapshot_keeps_external_draft() {
         replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
     drop(_guard);
 
-    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+    let RecoverOutcome::Conflict {
+        conflicts, message, ..
+    } = recovered
+    else {
         panic!("续做提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
     };
     assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
@@ -3257,7 +3291,10 @@ fn recover_rollback_swap_after_history_snapshot_keeps_external_draft() {
         replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Rollback).unwrap();
     drop(_guard);
 
-    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+    let RecoverOutcome::Conflict {
+        conflicts, message, ..
+    } = recovered
+    else {
         panic!("回退提交被外部换稿必须停在冲突而不是覆盖，实际: {recovered:?}");
     };
     assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
@@ -3307,7 +3344,7 @@ fn raced_external_version_is_preserved_in_raced_dir() {
     let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
     drop(_guard);
 
-    let ExecuteOutcome::Failed { batch, message } = outcome else {
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
         panic!("双重竞写必须报告冲突而不是覆盖，实际: {outcome:?}");
     };
     assert!(message.contains("未覆盖"), "{message}");
@@ -3337,4 +3374,416 @@ fn raced_external_version_is_preserved_in_raced_dir() {
     assert_eq!(detail.summary.state, BatchState::RolledBack);
     assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Conflict);
     assert_history_keeps_expected_only(&paths, &f2, &befores[1].1, 1);
+}
+
+// ============================================================================
+// 权威操作目标与净改动回执（P1 × 2 + 边界）
+// ============================================================================
+
+/// 本节用例的崩溃现场：3 个片段各 1 处命中，写完第 `nth` 个片段后「崩溃」
+/// （盘面停在 Applying，记录停在最后一次成功重写）
+struct Crash3 {
+    /// 保留临时目录的所有权：解构时丢弃它等于删掉整个测试项目
+    _dir: tempfile::TempDir,
+    paths: ProjectPaths,
+    root: std::path::PathBuf,
+    frags: [String; 3],
+    batch_id: String,
+    befores: Vec<(String, String)>,
+    afters: Vec<(String, String)>,
+}
+
+fn crashed_after(plan_tag: &str, nth: usize) -> Crash3 {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+    let plan = build_plan(&paths, &root, plan_tag, "旧名", "新名");
+    let afters: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), expected_after(&paths, id, &plan)))
+        .collect();
+    let _guard = FaultGuard::single(test_hooks::Fault::CrashAfterWrites { nth });
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    let ExecuteOutcome::Failed { batch, .. } = outcome else {
+        panic!("期望 Failed，实际: {outcome:?}");
+    };
+    let batch = batch.expect("崩溃必须附带批次状态");
+    assert_eq!(batch.state, BatchState::Applying);
+    Crash3 {
+        _dir: dir,
+        paths,
+        root,
+        frags: [f1, f2, f3],
+        batch_id: batch.id,
+        befores,
+        afters,
+    }
+}
+
+/// 2a：部分回滚现场的权威操作目标——第 3 个写入失败、第 2 个回滚也失败 →
+/// FailedPartial，逐片段 rolledBack / written / pending；
+/// actionTargets：complete = [f1, f3]（盘面仍是替换前内容，续做会写它们，
+/// 含已回滚片段）、rollback = [f2]（盘面已是替换后内容，回退会写回）、
+/// undo = []（未完成批次不可撤销）；回执 changedFragmentIds = [f2]（净改动
+/// 恰为仍等于替换后内容的片段）
+#[test]
+fn action_targets_and_changed_ids_on_failed_partial() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let plan = build_plan(&paths, &root, "p-at-partial", "旧名", "新名");
+    let _guard = FaultGuard::many(vec![
+        test_hooks::Fault::FragmentWrite { nth: 3 },
+        test_hooks::Fault::RollbackWrite { nth: 2 },
+    ]);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    let ExecuteOutcome::Failed {
+        batch,
+        changed_fragment_ids,
+        ..
+    } = outcome
+    else {
+        panic!("期望 Failed，实际: {outcome:?}");
+    };
+    let batch = batch.expect("失败必须附带批次状态");
+    assert_eq!(batch.state, BatchState::FailedPartial);
+    assert_eq!(
+        changed_fragment_ids,
+        vec![f2.clone()],
+        "净改动 = 仍 == after 的片段"
+    );
+
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    let statuses: Vec<_> = detail.fragments.iter().map(|f| f.status).collect();
+    assert_eq!(
+        statuses,
+        vec![
+            FragmentBatchStatus::RolledBack,
+            FragmentBatchStatus::Written,
+            FragmentBatchStatus::Pending,
+        ]
+    );
+    assert_eq!(detail.action_targets.undo, Vec::<String>::new());
+    assert_eq!(
+        detail.action_targets.complete,
+        vec![f1.clone(), f3.clone()],
+        "续做目标含已回滚片段（盘面仍是替换前内容）"
+    );
+    assert_eq!(detail.action_targets.rollback, vec![f2.clone()]);
+}
+
+/// 2b：执行失败且全部回滚成功 → 回执净改动为空（盘面未变）；
+/// 批次 RolledBack 终态的 actionTargets 三个目标都为空
+#[test]
+fn execute_rollback_all_reports_empty_changed_ids_and_empty_targets() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let _f1 = make_fragment(&paths, &sc, "旧名一。");
+    let _f2 = make_fragment(&paths, &sc, "旧名二。");
+    let plan = build_plan(&paths, &root, "p-at-rollback", "旧名", "新名");
+    let _guard = FaultGuard::single(test_hooks::Fault::FragmentWrite { nth: 2 });
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    let ExecuteOutcome::Failed {
+        batch,
+        changed_fragment_ids,
+        ..
+    } = outcome
+    else {
+        panic!("期望 Failed，实际: {outcome:?}");
+    };
+    let batch = batch.expect("失败必须附带批次状态");
+    assert_eq!(batch.state, BatchState::RolledBack);
+    assert_eq!(
+        changed_fragment_ids,
+        Vec::<String>::new(),
+        "全部回滚 → 净改动为空"
+    );
+
+    // RolledBack 终态：undo / complete / rollback 都为空
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::RolledBack);
+    assert!(detail.action_targets.undo.is_empty());
+    assert!(detail.action_targets.complete.is_empty());
+    assert!(detail.action_targets.rollback.is_empty());
+}
+
+/// 2b：回退中途冲突——3 片段全部写完（崩溃在第 3 个之后），回退时第 2 个
+/// 待写片段被外部换稿 → Conflict { conflicts: [f2], changedFragmentIds: [f1] }；
+/// f1 已回写为替换前内容，f2 保持外部新稿，f3 未动
+#[test]
+fn recover_rollback_mid_conflict_changed_ids() {
+    let Crash3 {
+        _dir,
+        paths,
+        root,
+        frags,
+        batch_id,
+        befores,
+        afters,
+    } = crashed_after("p-chg-rollback", 3);
+    let [f1, f2, f3] = &frags;
+
+    let _guard = FaultGuard::single(test_hooks::Fault::SwapBeforeRecoverWrite {
+        nth: 2,
+        content: EXTERNAL_DRAFT.to_string(),
+    });
+    let outcome = replace_batch::recover(&root, &batch_id, RecoverAction::Rollback).unwrap();
+    drop(_guard);
+    let RecoverOutcome::Conflict {
+        conflicts,
+        changed_fragment_ids,
+        ..
+    } = outcome
+    else {
+        panic!("期望 Conflict，实际: {outcome:?}");
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].fragment_id, *f2);
+    assert_eq!(
+        changed_fragment_ids,
+        vec![f1.clone()],
+        "净改动 = 已回写的片段"
+    );
+
+    assert_eq!(read_frag(&paths, f1), befores[0].1, "f1 已回写");
+    assert_eq!(read_frag(&paths, f2), EXTERNAL_DRAFT, "f2 保持外部新稿");
+    assert_eq!(read_frag(&paths, f3), afters[2].1, "f3 未动");
+}
+
+/// 2b：续做中途冲突——崩溃在第 1 个片段之后（f1 == after，f2 / f3 ==
+/// before），续做时第 2 个待写片段（f3）被外部换稿 →
+/// Conflict { conflicts: [f3], changedFragmentIds: [f2] }
+#[test]
+fn recover_complete_mid_conflict_changed_ids() {
+    let Crash3 {
+        _dir,
+        paths,
+        root,
+        frags,
+        batch_id,
+        afters,
+        ..
+    } = crashed_after("p-chg-complete", 1);
+    let [f1, f2, f3] = &frags;
+
+    let _guard = FaultGuard::single(test_hooks::Fault::SwapBeforeRecoverWrite {
+        nth: 2,
+        content: EXTERNAL_DRAFT.to_string(),
+    });
+    let outcome = replace_batch::recover(&root, &batch_id, RecoverAction::Complete).unwrap();
+    drop(_guard);
+    let RecoverOutcome::Conflict {
+        conflicts,
+        changed_fragment_ids,
+        ..
+    } = outcome
+    else {
+        panic!("期望 Conflict，实际: {outcome:?}");
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].fragment_id, *f3);
+    assert_eq!(
+        changed_fragment_ids,
+        vec![f2.clone()],
+        "净改动 = 已补写的片段"
+    );
+
+    assert_eq!(read_frag(&paths, f1), afters[0].1, "f1 崩溃前已写入");
+    assert_eq!(read_frag(&paths, f2), afters[1].1, "f2 已补写");
+    assert_eq!(read_frag(&paths, f3), EXTERNAL_DRAFT, "f3 保持外部新稿");
+}
+
+/// 2b：分类阶段就冲突 → 一处不写，净改动为空
+#[test]
+fn recover_classification_conflict_changed_ids_empty() {
+    let Crash3 {
+        _dir,
+        paths,
+        root,
+        frags,
+        batch_id,
+        afters,
+        ..
+    } = crashed_after("p-chg-classify", 3);
+    let [f1, f2, f3] = &frags;
+
+    // 手工把第 3 个片段改成别的内容（分类阶段即冲突）
+    mutations::write_fragment_text(&paths, f3, "手改的内容").unwrap();
+    let manual = read_frag(&paths, f3);
+
+    let outcome = replace_batch::recover(&root, &batch_id, RecoverAction::Rollback).unwrap();
+    let RecoverOutcome::Conflict {
+        conflicts,
+        changed_fragment_ids,
+        ..
+    } = outcome
+    else {
+        panic!("期望 Conflict，实际: {outcome:?}");
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].fragment_id, *f3);
+    assert_eq!(
+        changed_fragment_ids,
+        Vec::<String>::new(),
+        "分类阶段就停 → 净改动为空"
+    );
+
+    // 一处不写
+    assert_eq!(read_frag(&paths, f1), afters[0].1);
+    assert_eq!(read_frag(&paths, f2), afters[1].1);
+    assert_eq!(read_frag(&paths, f3), manual);
+}
+
+/// 2b：撤销失败——自动回滚成功 → 净改动为空；回滚也失败 → 净改动恰为
+/// 仍等于撤销目标（原批次替换前内容）的片段
+#[test]
+fn undo_failure_changed_fragment_ids() {
+    // (a) 撤销第 2 个片段写入失败、自动回滚成功 → 盘面未变，净改动为空
+    let fx = applied_replace_project("p-chg-undo-rollback");
+    let afters: Vec<(String, String)> = fx
+        .frags
+        .iter()
+        .map(|id| (id.clone(), read_frag(&fx.paths, id)))
+        .collect();
+    let _guard = FaultGuard::single(test_hooks::Fault::FragmentWrite { nth: 2 });
+    let undo = replace_batch::undo(&fx.root, &fx.batch_id).unwrap();
+    drop(_guard);
+    let UndoOutcome::Failed {
+        batch,
+        changed_fragment_ids,
+        ..
+    } = undo
+    else {
+        panic!("期望 Failed，实际: {undo:?}");
+    };
+    let batch = batch.expect("撤销失败应附带撤销批次状态");
+    assert_eq!(batch.state, BatchState::RolledBack);
+    assert_eq!(changed_fragment_ids, Vec::<String>::new());
+    for (id, after) in &afters {
+        assert_eq!(read_frag(&fx.paths, id), *after, "盘面未变");
+    }
+
+    // (b) 撤销第 2 个片段写入失败、第 1 个的回滚也失败 → f1 停在撤销目标
+    // （原批次替换前内容），净改动恰为 [f1]
+    let fx = applied_replace_project("p-chg-undo-partial");
+    let befores = fx.befores.clone();
+    let afters: Vec<(String, String)> = fx
+        .frags
+        .iter()
+        .map(|id| (id.clone(), read_frag(&fx.paths, id)))
+        .collect();
+    let _guard = FaultGuard::many(vec![
+        test_hooks::Fault::FragmentWrite { nth: 2 },
+        test_hooks::Fault::RollbackWrite { nth: 1 },
+    ]);
+    let undo = replace_batch::undo(&fx.root, &fx.batch_id).unwrap();
+    drop(_guard);
+    let UndoOutcome::Failed {
+        batch,
+        changed_fragment_ids,
+        ..
+    } = undo
+    else {
+        panic!("期望 Failed，实际: {undo:?}");
+    };
+    let batch = batch.expect("撤销失败应附带撤销批次状态");
+    assert_eq!(batch.state, BatchState::FailedPartial);
+    assert_eq!(
+        changed_fragment_ids,
+        vec![befores[0].0.clone()],
+        "净改动 = 仍 == 撤销目标的片段"
+    );
+    assert_eq!(
+        read_frag(&fx.paths, &befores[0].0),
+        befores[0].1,
+        "f1 停在替换前内容"
+    );
+    assert_eq!(read_frag(&fx.paths, &afters[1].0), afters[1].1, "f2 未动");
+}
+
+/// 2a：终态批次的权威操作目标——Applied 替换批次 undo = 全部片段、另两个
+/// 为空；撤销后原批次 Undone 三个目标都为空，撤销批次（kind Undo 的终态）
+/// 三个目标也都为空
+#[test]
+fn action_targets_on_terminal_batches() {
+    let fx = applied_replace_project("p-at-terminal");
+    let [f1, f2] = &fx.frags;
+
+    // Applied：undo = 全部片段
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applied);
+    assert_eq!(detail.action_targets.undo, vec![f1.clone(), f2.clone()]);
+    assert!(detail.action_targets.complete.is_empty());
+    assert!(detail.action_targets.rollback.is_empty());
+
+    // 撤销 → 原批次 Undone：三个目标都为空
+    let undo = replace_batch::undo(&fx.root, &fx.batch_id).unwrap();
+    let UndoOutcome::Undone { undo_batch_id, .. } = undo else {
+        panic!("期望 Undone，实际: {undo:?}");
+    };
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Undone);
+    assert!(detail.action_targets.undo.is_empty());
+    assert!(detail.action_targets.complete.is_empty());
+    assert!(detail.action_targets.rollback.is_empty());
+
+    // 撤销批次本身（kind Undo，终态 Applied）：undo 目标为空（只对替换批次）
+    let undo_detail = replace_batch::batch_detail(&fx.root, &undo_batch_id).unwrap();
+    assert_eq!(undo_detail.summary.kind, BatchKind::Undo);
+    assert_eq!(undo_detail.summary.state, BatchState::Applied);
+    assert!(undo_detail.action_targets.undo.is_empty());
+    assert!(undo_detail.action_targets.complete.is_empty());
+    assert!(undo_detail.action_targets.rollback.is_empty());
+}
+
+/// 2a：Conflict 片段不在任何操作目标里——崩溃现场把 f4 改成别的内容，
+/// 详情重算后 complete / rollback 都不含它
+#[test]
+fn action_targets_exclude_conflict_fragments() {
+    let fx = crashed_replace_project(2);
+    // 前提：f1、f2 == after（已写入），f3..f6 == before
+    let ids: Vec<String> = fx.frags.clone();
+
+    // 把 f4 改成别的内容 → 盘面既不是 before 也不是 after
+    mutations::write_fragment_text(&fx.paths, &ids[3], "手改的内容").unwrap();
+
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+    let statuses: Vec<_> = detail.fragments.iter().map(|f| f.status).collect();
+    assert_eq!(
+        statuses,
+        vec![
+            FragmentBatchStatus::Written,
+            FragmentBatchStatus::Written,
+            FragmentBatchStatus::Pending,
+            FragmentBatchStatus::Conflict,
+            FragmentBatchStatus::Pending,
+            FragmentBatchStatus::Pending,
+        ]
+    );
+    assert_eq!(detail.action_targets.undo, Vec::<String>::new());
+    assert_eq!(
+        detail.action_targets.complete,
+        vec![ids[2].clone(), ids[4].clone(), ids[5].clone()],
+        "冲突片段不在续做目标里"
+    );
+    assert_eq!(
+        detail.action_targets.rollback,
+        vec![ids[0].clone(), ids[1].clone()],
+        "冲突片段不在回退目标里"
+    );
 }

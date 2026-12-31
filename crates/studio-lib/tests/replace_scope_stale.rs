@@ -9,16 +9,33 @@
 //!   的最后一道防线），执行必须报 `Err` 且一处不写
 //!
 //! chapters.toml / structure.toml 直接改写以模拟用户的移动操作。计划表
-//! （`replace::MAX_PLANS` = 8）是进程级共享：本文件全部用例合计登记 8 份计划
-//! （命中原文用例的基线计划走引擎级 preview，不登记），不会触发淘汰。
+//! （`replace::MAX_PLANS` = 8）是进程级共享：本文件全部用例先取文件级锁
+//! 串行执行，避免并行互相淘汰对方的计划；合计登记 10 份计划，超出上限
+//! 淘汰的只会是早已执行完的最早计划，不影响后续用例（命中原文用例的基线
+//! 计划走引擎级 preview，不登记）。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use replace::{BatchState, ExecuteOutcome, MatchOptions, ReplacePlan, ReplaceScope, Selection};
 use story_project_format::{init_project, ProjectPaths, StructureFile};
 use story_studio_lib::error::StudioError;
 use story_studio_lib::{history, mutations, replace, replace_engine};
+
+// ============================================================================
+// 串行
+// ============================================================================
+
+/// 全部用例串行：进程内计划表只保留最近 8 份计划（`MAX_PLANS` = 8），并行
+/// 测试互相淘汰会让别人的 execute 撞上「预览已失效」；串行后每个用例紧挨着
+/// 预览就执行，被淘汰的计划早已用完。锁毒化不做级联（取内层守卫继续）
+fn lock() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 // ============================================================================
 // 夹具
@@ -179,6 +196,7 @@ fn expected_after(paths: &ProjectPaths, id: &str, plan: &ReplacePlan) -> String 
 /// 逐字节不变，无版本快照，无批次记录
 #[test]
 fn chapter_moved_to_another_volume_makes_volume_plan_stale() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     write_volume_outline(&paths);
@@ -227,6 +245,7 @@ fn chapter_moved_to_another_volume_makes_volume_plan_stale() {
 /// Stale 且只有第一章的片段过期；零写入
 #[test]
 fn chapter_removed_from_reading_order_makes_whole_book_plan_stale() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     let (ch1, sc1) = make_scene(&paths, "第一章");
@@ -267,6 +286,7 @@ fn chapter_removed_from_reading_order_makes_whole_book_plan_stale() {
 /// 只改第二章片段，第一章逐字节不变、无新快照
 #[test]
 fn unselected_chapter_moved_does_not_block_selected_fragments() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     write_volume_outline(&paths);
@@ -329,6 +349,149 @@ fn unselected_chapter_moved_does_not_block_selected_fragments() {
 }
 
 // ============================================================================
+// P1：混合勾选的预检口径 — 入口只核对真的会写入的片段
+// ============================================================================
+
+/// 混合勾选场景：片段一 `Alpha alpha`、片段二 `alpha`，忽略大小写把 `Alpha`
+/// 换成 `Alpha`（原样替换）。片段一里有原样命中（matched == replaced，选中
+/// 它不会写入片段一）与会变命中（alpha → Alpha）各一条，片段二一条会变命中
+struct AlphaScenario {
+    dir: tempfile::TempDir,
+    paths: ProjectPaths,
+    f1: String,
+    f2: String,
+    plan: ReplacePlan,
+    /// 片段一里原样的命中（matched == replaced）
+    f1_same: String,
+    /// 片段一里会变的命中（matched != replaced）
+    f1_change: String,
+    /// 片段二里会变的命中
+    f2_change: String,
+}
+
+fn setup_alpha_scenario() -> AlphaScenario {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch1, sc1) = make_scene(&paths, "第一章");
+    let f1 = mutations::create_fragment(&paths, &sc1, "Alpha alpha").unwrap();
+    let (_ch2, sc2) = make_scene(&paths, "第二章");
+    let f2 = mutations::create_fragment(&paths, &sc2, "alpha").unwrap();
+
+    let plan = replace::preview(&root, &opts("Alpha", "Alpha"), &ReplaceScope::All).unwrap();
+    assert_eq!(plan.summary.total_matches, 3, "片段一 2 处 + 片段二 1 处");
+    assert_eq!(plan.fragments.len(), 2);
+    let mut same: Vec<String> = plan
+        .matches
+        .iter()
+        .filter(|m| m.fragment_id == f1 && m.matched == m.replaced)
+        .map(|m| m.id.clone())
+        .collect();
+    let mut change1: Vec<String> = plan
+        .matches
+        .iter()
+        .filter(|m| m.fragment_id == f1 && m.matched != m.replaced)
+        .map(|m| m.id.clone())
+        .collect();
+    let mut change2: Vec<String> = plan
+        .matches
+        .iter()
+        .filter(|m| m.fragment_id == f2 && m.matched != m.replaced)
+        .map(|m| m.id.clone())
+        .collect();
+    assert_eq!(same.len(), 1, "片段一恰有一条原样命中");
+    assert_eq!(change1.len(), 1, "片段一恰有一条会变命中");
+    assert_eq!(change2.len(), 1, "片段二恰有一条会变命中");
+    AlphaScenario {
+        dir,
+        paths,
+        f1,
+        f2,
+        plan,
+        f1_same: same.remove(0),
+        f1_change: change1.remove(0),
+        f2_change: change2.remove(0),
+    }
+}
+
+/// 片段一里只选原样的 `Alpha`（matched == replaced，不会写入）加片段二的
+/// 会变命中，预览后把片段一整体换稿：入口只核对真的会写入的片段，片段一
+/// 的换稿不得阻塞 → 仍 `Applied`，只写片段二，片段一（连同外部改动）逐
+/// 字节不变、无新快照
+#[test]
+fn selected_no_change_hits_do_not_block_write_scope() {
+    let _serial = lock();
+    let s = setup_alpha_scenario();
+    let ids = vec![s.f1_same.clone(), s.f2_change.clone()];
+
+    // 预览后外部把片段一整体换稿；换稿后的盘面就是执行必须保持的原样
+    let f1_tampered = format!("{}（预览后外部改过）", read_frag(&s.paths, &s.f1));
+    std::fs::write(frag_path(&s.paths, &s.f1), &f1_tampered).unwrap();
+    // 预期的写入结果在执行前算好（执行后盘面已是 after，不能再按盘面算）
+    let f2_before = read_frag(&s.paths, &s.f2);
+    let expected_f2 = expected_after(&s.paths, &s.f2, &s.plan);
+    let f1_versions = version_count(&s.paths, &s.f1);
+    let f2_versions = version_count(&s.paths, &s.f2);
+
+    let outcome =
+        replace::execute(s.dir.path(), &s.plan.plan_id, &Selection::Matches { ids }).unwrap();
+    let ExecuteOutcome::Applied {
+        batch,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Applied，实际：{outcome:?}");
+    };
+    assert_eq!(changed_fragment_ids, vec![s.f2.clone()], "只写片段二");
+    assert_eq!(batch.state, BatchState::Applied);
+    assert_eq!(batch.total_fragments, 1, "写入范围只有片段二");
+    assert_eq!(batch.total_matches, 1, "只统计会变的选中命中");
+
+    // 片段一逐字节不变（外部改动原样保留）、无新版本快照
+    assert_eq!(read_frag(&s.paths, &s.f1), f1_tampered);
+    assert_eq!(version_count(&s.paths, &s.f1), f1_versions);
+    // 片段二恰有一份新快照 == 写入前内容，正文 == 预期写入结果
+    assert_eq!(version_count(&s.paths, &s.f2), f2_versions + 1);
+    let versions = history::list_versions(&s.paths, &s.f2).unwrap();
+    let latest = history::read_version(&s.paths, &s.f2, versions[0].timestamp).unwrap();
+    assert_eq!(latest, f2_before);
+    assert_eq!(read_frag(&s.paths, &s.f2), expected_f2);
+
+    // 批次记录恰好一笔，逐片段只有片段二
+    let names = batch_dir_names(s.dir.path());
+    assert_eq!(names.len(), 1);
+    let detail = replace::batch_detail(s.dir.path(), &names[0]).unwrap();
+    assert_eq!(detail.summary.id, batch.id);
+    assert_eq!(detail.fragments.len(), 1);
+    assert_eq!(detail.fragments[0].fragment_id, s.f2);
+}
+
+/// 对照：选了片段一里会变的那条命中（真的会写入片段一）加片段二的命中、
+/// 再换稿片段一 → 仍 `Stale` 且恰为片段一；零写入
+#[test]
+fn selected_changing_hit_of_tampered_fragment_is_stale() {
+    let _serial = lock();
+    let s = setup_alpha_scenario();
+    let ids = vec![s.f1_change.clone(), s.f2_change.clone()];
+
+    let f1_tampered = format!("{}（预览后外部改过）", read_frag(&s.paths, &s.f1));
+    std::fs::write(frag_path(&s.paths, &s.f1), &f1_tampered).unwrap();
+    let expected_tree = snapshot_tree(s.dir.path());
+    let f1_versions = version_count(&s.paths, &s.f1);
+    let f2_versions = version_count(&s.paths, &s.f2);
+    assert!(batch_dir_names(s.dir.path()).is_empty());
+
+    let outcome =
+        replace::execute(s.dir.path(), &s.plan.plan_id, &Selection::Matches { ids }).unwrap();
+    let stale = expect_stale(outcome);
+    assert_eq!(stale, vec![s.f1.clone()], "会写入的片段被换稿，必须拦下");
+
+    assert_tree_unchanged(s.dir.path(), &expected_tree);
+    assert_eq!(version_count(&s.paths, &s.f1), f1_versions);
+    assert_eq!(version_count(&s.paths, &s.f2), f2_versions);
+    assert!(batch_dir_names(s.dir.path()).is_empty());
+}
+
+// ============================================================================
 // P1-1：预览后片段挪到另一场 → Stale
 // ============================================================================
 
@@ -336,6 +499,7 @@ fn unselected_chapter_moved_does_not_block_selected_fragments() {
 /// （mutations 没有移动片段的 API，structure.toml 直接改写）→ Stale，零写入
 #[test]
 fn fragment_moved_to_another_scene_is_stale() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     let ch = mutations::create_chapter(&paths, "第一章").unwrap();
@@ -391,6 +555,7 @@ fn fragment_moved_to_another_scene_is_stale() {
 /// 计划章节下」这一条能拦——挪走后必须 Stale，零写入
 #[test]
 fn scene_moved_to_another_chapter_is_stale() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     let (ch1, sc1) = make_scene(&paths, "第一章");
@@ -445,6 +610,7 @@ fn scene_moved_to_another_chapter_is_stale() {
 /// 挂着这个场景，阅读序核对必须拦下，否则会按第一卷的旧归属继续改写
 #[test]
 fn scene_moved_into_other_volume_volume_plan_is_stale() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     write_volume_outline(&paths);
@@ -506,6 +672,7 @@ fn scene_moved_into_other_volume_volume_plan_is_stale() {
 /// 磁盘逐字节不变、无批次记录。指纹核对之外这是执行前的最后一道防线
 #[test]
 fn plan_with_stale_matched_text_is_rejected_without_writes() {
+    let _serial = lock();
     let (dir, paths) = setup_project();
     let root = dir.path().to_path_buf();
     let (ch, sc) = make_scene(&paths, "第一章");

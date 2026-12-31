@@ -22,7 +22,7 @@ use crate::replace_batch::{
     list_batches as list_batches_inner, recover as recover_batch, undo as undo_batch,
 };
 pub use crate::replace_batch::{
-    BatchDetail, BatchFragment, BatchKind, BatchState, BatchSummary, ExecuteOutcome,
+    ActionTargets, BatchDetail, BatchFragment, BatchKind, BatchState, BatchSummary, ExecuteOutcome,
     FragmentBatchStatus, FragmentConflict, RecoverAction, RecoverOutcome, Selection, UndoOutcome,
 };
 pub use crate::replace_engine::{
@@ -75,10 +75,11 @@ pub fn preview(
 /// 按计划 ID 执行（调用方持写闸）：
 /// 1. 从计划表取回计划；取不到（已淘汰 / 进程重启）→ `Config`「预览已失效，请重新预览」
 /// 2. `root` 与计划的 `project_root`、`book_id` 必须一致，否则 `Config`
-/// 3. 逐个核对选中命中所在的片段：文件指纹 == 计划指纹，仍挂在计划的场景 /
-///    章节上，章节仍在当前阅读序（`structure.book.chapters`）里，并仍落在所选
-///    范围之内（章 / 场景按 ID 核对；卷归属按当前盘面重算，与预览同口径）；
-///    任一不符 → `Ok(Stale { changed_fragment_ids })`，一处不写
+/// 3. 逐个核对**会写入的片段**（至少有一条「被选中且替换后正文会变」的命中，
+///    与 [`execute_batch`] 的写入范围同口径）：文件指纹 == 计划指纹，仍挂在
+///    计划的场景 / 章节上，章节仍在当前阅读序（`structure.book.chapters`）里，
+///    并仍落在所选范围之内（章 / 场景按 ID 核对；卷归属按当前盘面重算，与
+///    预览同口径）；任一不符 → `Ok(Stale { changed_fragment_ids })`，一处不写
 /// 4. 交给 [`execute_batch`]
 pub fn execute(
     root: &Path,
@@ -126,13 +127,15 @@ pub fn execute(
 
     // 4. 逐片段核对：指纹一致、仍挂在计划的场景 / 章节位置上，且仍在当前
     //    阅读序与所选范围之内（卷归属按当前盘面重算）；任一不符 → Stale
-    //    （只核对会写入的片段：changes == false 或未被选中的片段不在范围内。
+    //    （只核对会写入的片段，与 [`execute_batch`] 的写入范围同口径：至少有
+    //    一条「被选中且替换后正文会变（matched != replaced）」的命中；
+    //    changes == false、未被选中、或选中命中全是原样替换的片段不在范围内。
     //    用户在预览后把章节移卷 / 移出阅读序、把片段挪走，计划就该作废，
     //    不能按旧范围继续改写）
     let selected_fragments: HashSet<&str> = plan
         .matches
         .iter()
-        .filter(|m| selected_ids.contains(&m.id.as_str()))
+        .filter(|m| selected_ids.contains(&m.id.as_str()) && m.matched != m.replaced)
         .map(|m| m.fragment_id.as_str())
         .collect();
     // 卷归属与引擎预览同口径：走 `scene_index::load_volumes`（chapters.toml 的
