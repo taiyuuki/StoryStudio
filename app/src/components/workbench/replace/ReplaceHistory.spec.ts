@@ -1,14 +1,15 @@
 // @vitest-environment merge-test
 // 修改历史 — 打开即拉取 / 列表字段与状态徽标 / 展开详情 / 撤销与恢复入口 /
-// 内联二次确认 / 冲突片段列表 / 拉取失败重试（真实 replace store）
+// 内联二次确认 / 冲突片段列表 / 失败说明就地展开 / 拉取失败重试（真实 replace store）
 //
 // 钉住的契约：挂载即 loadHistory；行内显示时间、query → replacement（正则 /
 // 区分大小写小标）、范围与统计、状态徽标（已替换 / 已撤销 / 已回滚 / 未完成
 // 已写入 N / M / 需人工处理），撤销批次前缀「撤销了」；展开按需拉批次明细
 // （片段 + 逐片段状态）；「撤销」只给 applied + replace；未完成 / 需人工处理给
 // 「继续写入 / 回退已写入部分」并内联二次确认；busyBatchId 在途禁用转圈；冲突
-// 就地展开冲突片段（章节 + 原因）；historyError 显示错误与重试；expandId 进入
-// 即展开对应批次。
+// 就地展开冲突片段（章节 + 原因）；撤销 / 恢复返回 failed 就地展开失败说明全文
+// （含保全路径与「需人工处理」）并重拉明细；historyError 显示错误与重试；
+// expandId 进入即展开对应批次。
 import { h } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
@@ -230,6 +231,97 @@ it('撤销 / 恢复返回 conflict：就地展开冲突片段（章节 + 原因�
     const undoCall = bridge.invoke.mock.calls.find(c => c[0] === 'replace_undo')!
     expect(batchIdFromArgs(undoCall[1])).toBe('b_1')
     void row
+})
+
+// ── 撤销 / 恢复返回 failed：就地展开失败说明（保全路径 +「需人工处理」）+ 重拉明细 ──
+
+const UNDO_FAILED_OUTCOME = {
+    status:             'failed' as const,
+    batch:              REPLACE_BATCHES[5]!,
+    message:            '片段 fr_1：正文在撤销前被外部修改，未写回；外部内容已保全到 /tmp/x/.novelstudio/replace/undo/f_0001.1.md，需人工处理',
+    changedFragmentIds: [] as string[],
+}
+
+it('撤销返回 failed：行内展开失败说明全文（保全路径 + 需人工处理），并重拉详情', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_undo') return Promise.resolve(UNDO_FAILED_OUTCOME)
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area } = await mountHistory()
+
+    handler(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!, 'onClick')()
+    await settle()
+    handler(descendants(area).find(n => n.props['data-action'] === 'undo-confirm:b_1')!, 'onClick')()
+
+    // 撤销链路含明细重拉与历史重拉（store 内 void loadHistory），等整条 await 链落地
+    await flushAsync()
+
+    // 就地展开该批次，说明全文可见
+    const detail = descendants(area).find(n => n.props['data-detail'] === 'b_1')!
+    expect(detail, '失败回执应展开该批次').toBeDefined()
+    expect(detail.content).toContain('/tmp/x/.novelstudio/replace/undo/f_0001.1.md')
+    expect(detail.content).toContain('需人工处理')
+
+    // 重拉详情：预核对已拉过一次 b_1，失败后再拉一次
+    const detailCalls = bridge.invoke.mock.calls.filter(c =>
+        c[0] === 'replace_batch_detail' && batchIdFromArgs(c[1]) === 'b_1')
+    expect(detailCalls.length, '失败后应重拉批次明细').toBeGreaterThanOrEqual(2)
+})
+
+it('恢复（续做）返回 failed：行内展开失败说明全文并重拉详情；conflict 结构不出现', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_recover' && (args as { action?: string }).action === 'complete') {
+            return Promise.resolve({
+                status:             'failed',
+                batch:              REPLACE_BATCHES[4]!,
+                message:            '片段 f_0003：续做时正文与预期不符，未写入；外部内容已保全到 /tmp/x/.novelstudio/replace/recover/f_0003.1.md，需人工处理',
+                changedFragmentIds: [] as string[],
+            })
+        }
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area, row } = await mountHistory()
+
+    handler(row('b_4')!.querySelector('[data-action="recover-ask:b_4:complete"]')!, 'onClick')()
+    await settle()
+    handler(row('b_4')!.querySelector('[data-action="recover:b_4:complete"]')!, 'onClick')()
+    await flushAsync()
+
+    const detail = descendants(area).find(n => n.props['data-detail'] === 'b_4')!
+    expect(detail, '失败回执应展开该批次').toBeDefined()
+    expect(detail.content).toContain('/tmp/x/.novelstudio/replace/recover/f_0003.1.md')
+    expect(detail.content).toContain('需人工处理')
+
+    // failed 与 conflict 是两种回执：冲突列表结构不出现
+    expect(descendants(area).find(n => n.props['data-state'] === 'conflict')).toBeUndefined()
+})
+
+it('恢复（回退）返回 failed：行内展开失败说明全文并重拉详情', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_recover' && (args as { action?: string }).action === 'rollback') {
+            return Promise.resolve({
+                status:             'failed',
+                batch:              REPLACE_BATCHES[4]!,
+                message:            '恢复中止：片段 f_0002 进度记录失败: 磁盘写入失败；外部内容已保全到 /tmp/x/.novelstudio/replace/recover/f_0002.1.md，需人工处理',
+                changedFragmentIds: [] as string[],
+            })
+        }
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area, row } = await mountHistory()
+
+    handler(row('b_4')!.querySelector('[data-action="recover-ask:b_4:rollback"]')!, 'onClick')()
+    await settle()
+    handler(row('b_4')!.querySelector('[data-action="recover:b_4:rollback"]')!, 'onClick')()
+    await flushAsync()
+
+    const detail = descendants(area).find(n => n.props['data-detail'] === 'b_4')!
+    expect(detail, '失败回执应展开该批次').toBeDefined()
+    expect(detail.content).toContain('/tmp/x/.novelstudio/replace/recover/f_0002.1.md')
+    expect(detail.content).toContain('需人工处理')
 })
 
 it('撤销内联二次确认：第一次点击只进入确认态，第二次才调 undo；返回退回；在途禁用', async() => {

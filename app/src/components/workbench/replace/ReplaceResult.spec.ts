@@ -3,8 +3,10 @@
 //
 // 钉住的契约：applied 显示批次统计 + 「查看修改记录」（上抛 viewBatch）+ 「撤销
 // 本次替换」（调 undo(batch.id)，冲突就地展开冲突片段列表）；stale 提示未执行；
-// failed 按批次状态给三种说明（未写入任何内容 / 已全部回滚 / 部分片段需人工处理，
-// 后者给进入历史恢复的入口）。
+// failed 显示 message 全文（含保全路径，不截断），固定说明只描述批次本身、不做
+// 「正文未改动」之类的安全承诺：未写入任何内容 / 已写入部分已全部回滚（外部修改
+// 以后端说明为准）/ 批次未完成需人工处理（后者给进入历史恢复的入口）；message
+// 含「需人工处理」时说明行用醒目警示样式。
 import { h } from 'vue'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
@@ -201,23 +203,84 @@ it('failed：batch 为 null →「未写入任何内容」；无恢复入口', a
     void onViewBatch
 })
 
-it('failed + rolledBack →「已全部回滚，正文未改动」；无恢复入口', async() => {
+it('failed + rolledBack →「本批次已写入的内容已全部回滚」+ 不做安全承诺；无恢复入口', async() => {
     const { replace, result, byAction } = await mountResult()
     replace.lastOutcome = { status: 'failed', batch: REPLACE_BATCHES[5]!, message: REPLACE_BATCHES[5]!.message!, changedFragmentIds: [] }
     await settle()
 
-    expect(result().content).toContain('已全部回滚，正文未改动')
+    expect(result().content).toContain('本批次已写入的内容已全部回滚')
+    expect(result().content).toContain('以上方说明为准')
+    expect(result().content).not.toContain('正文未改动')
     expect(byAction('view-batch')).toBeUndefined()
 })
 
-it('failed + failedPartial →「部分片段已写入，需人工处理」+ 进入历史恢复', async() => {
+it('failed + failedPartial →「批次未完成，需人工处理」+ 进入历史恢复', async() => {
     const { replace, result, byAction, onViewBatch } = await mountResult()
     replace.lastOutcome = { status: 'failed', batch: REPLACE_BATCHES[4]!, message: REPLACE_BATCHES[4]!.message!, changedFragmentIds: ['fr_1', 'fr_2'] }
     await settle()
 
-    expect(result().content).toContain('部分片段已写入，需人工处理')
+    expect(result().content).toContain('批次未完成，需人工处理：按上方说明核对片段与保全文件')
     handler(byAction('view-batch')!, 'onClick')()
     expect(onViewBatch).toHaveBeenCalledWith('b_5')
+})
+
+// ── 真实回执形态：外部稿件竞态的失败说明（保全路径 + 需人工处理） ──────────
+
+const RACED_SAVED_PATH = '/tmp/x/.novelstudio/replace/raced/f_0001.1.md'
+
+it('failed + 外部稿件竞态（failedPartial、一处未写）→ 保全路径完整显示 + 需人工处理，不做安全承诺', async() => {
+    const { replace, result, byAction, onViewBatch } = await mountResult()
+    replace.lastOutcome = {
+        status:             'failed',
+        batch:              { ...REPLACE_BATCHES[4]!, writtenFragments: 0 },
+        message:            `第 1 个片段在提交前被外部修改，未覆盖；目标位置状态不确定（换回失败），外部内容已保全到 ${RACED_SAVED_PATH}，需人工处理`,
+        changedFragmentIds: [],
+    }
+    await settle()
+
+    // 保全路径全文可见（不在行内被截断）
+    expect(result().content).toContain(RACED_SAVED_PATH)
+    expect(result().content).toContain('需人工处理')
+
+    // 状态不确定时不出现安全承诺
+    expect(result().content).not.toContain('正文未改动')
+    expect(result().content).not.toContain('已全部回滚')
+
+    // 说明行换醒目警示样式
+    expect(descendants(result()).find(n => n.props['data-state'] === 'blocked')).toBeDefined()
+
+    // failedPartial 保留进入历史恢复的入口
+    handler(byAction('view-batch')!, 'onClick')()
+    expect(onViewBatch).toHaveBeenCalledWith('b_5')
+})
+
+it('failed + rolledBack + 外部内容已保留 → 不宣称「正文未改动」', async() => {
+    const { replace, result } = await mountResult()
+    replace.lastOutcome = {
+        status:             'failed',
+        batch:              REPLACE_BATCHES[5]!,
+        message:            '第 1 个片段在提交前被外部修改，回退完成，外部内容已保留',
+        changedFragmentIds: [],
+    }
+    await settle()
+
+    expect(result().content).toContain('外部内容已保留')
+    expect(result().content).not.toContain('正文未改动')
+})
+
+it('failed + 连续两份外部稿 →「另一份外部版本已保存到」路径完整显示', async() => {
+    const { replace, result } = await mountResult()
+    replace.lastOutcome = {
+        status:             'failed',
+        batch:              { ...REPLACE_BATCHES[4]!, writtenFragments: 0 },
+        message:            `第 1 个片段在提交前被外部修改，未覆盖；目标位置状态不确定（换回失败），外部内容已保全到 ${RACED_SAVED_PATH}，`
+            + '另一份外部版本已保存到 /tmp/x/.novelstudio/replace/raced/f_0001.2.md，需人工处理',
+        changedFragmentIds: [],
+    }
+    await settle()
+
+    expect(result().content).toContain(RACED_SAVED_PATH)
+    expect(result().content).toContain('另一份外部版本已保存到 /tmp/x/.novelstudio/replace/raced/f_0001.2.md')
 })
 
 it('回执落地就预核对草稿：撤销按钮一开始就禁用并显示原因，点击不进入确认态、不发撤销请求', async() => {

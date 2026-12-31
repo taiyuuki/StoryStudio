@@ -7,7 +7,9 @@ import { useReplaceStore } from '@/stores/replace'
 // 修改历史 — 批次列表 + 逐批次详情。打开历史视图（挂载）即 loadHistory；每行
 // 展开时按需 loadBatchDetail 拉片段明细。「撤销」只给已替换的批次；未完成 /
 // 需人工处理的批次给「继续写入 / 回退已写入部分」（内联二次确认，再点才发）。
-// 撤销 / 恢复返回 conflict 时就地展开冲突片段列表；在途批次按钮禁用转圈。
+// 撤销 / 恢复返回 conflict 时就地展开冲突片段列表，返回 failed 时就地展开失败
+// 说明（保全路径全文 +「需人工处理」）并重拉明细——store 只刷新历史，失败回执
+// 的界面反馈由这里给；在途批次按钮禁用转圈。
 // 列表落地时就预先核对该行可用动作的草稿（store.prepareBatchOperations 只查
 // 不发，同批次只拉一次详情）：store.batchBlocks 命中该批次该动作时按钮从一开
 // 始就禁用并显示原因，确认态复位。展开态与确认态是视图自己的，重挂重置无妨。
@@ -126,6 +128,9 @@ const undoConfirming = reactive(new Set<string>())
 /** 撤销 / 恢复返回 conflict 的批次（就地展开冲突列表，一行一个） */
 const conflictOf = reactive(new Map<string, { message: string; conflicts: FragmentConflictDto[] }>())
 
+/** 撤销 / 恢复返回 failed 的批次（就地展开失败说明全文：保全路径 +「需人工处理」） */
+const failMessageOf = reactive(new Map<string, string>())
+
 // ── 草稿防线：store.batchBlocks 命中该批次该动作 → 按钮禁用 + 原因，确认态复位 ──
 const blockedFor = (batchId: string, kind: BatchOperationKind): string => {
     const b = replace.batchBlockFor(batchId, kind)
@@ -153,10 +158,20 @@ function onUndo(batch: BatchSummaryDto): void {
     undoConfirming.delete(batch.id)
     void (async() => {
         conflictOf.delete(batch.id)
+        failMessageOf.delete(batch.id)
         const result = await replace.undo(batch.id)
         if (result?.status === 'conflict') {
             conflictOf.set(batch.id, { message: result.message, conflicts: result.conflicts })
             expanded.add(batch.id)
+            void ensureDetail(batch.id)
+        }
+        else if (result?.status === 'failed') {
+
+            // 失败回执只走历史刷新，界面反馈在这里给：就地展开说明 + 重拉明细
+            // （片段状态可能已变，缓存的不算数）
+            failMessageOf.set(batch.id, result.message)
+            expanded.add(batch.id)
+            details.delete(batch.id)
             void ensureDetail(batch.id)
         }
     })()
@@ -173,10 +188,20 @@ function onRecover(batch: BatchSummaryDto, action: 'complete' | 'rollback'): voi
     recoverConfirming.delete(key)
     void (async() => {
         conflictOf.delete(batch.id)
+        failMessageOf.delete(batch.id)
         const result = await replace.recover(batch.id, action)
         if (result?.status === 'conflict') {
             conflictOf.set(batch.id, { message: result.message, conflicts: result.conflicts })
             expanded.add(batch.id)
+            void ensureDetail(batch.id)
+        }
+        else if (result?.status === 'failed') {
+
+            // 失败回执只走历史刷新，界面反馈在这里给：就地展开说明 + 重拉明细
+            // （片段状态可能已变，缓存的不算数）
+            failMessageOf.set(batch.id, result.message)
+            expanded.add(batch.id)
+            details.delete(batch.id)
             void ensureDetail(batch.id)
         }
     })()
@@ -337,6 +362,14 @@ const readyDetails = (batchId: string): BatchDetailDto | undefined =>
                 {{ c.chapterTitle }} · {{ c.reason }}
               </li>
             </ul>
+          </div>
+          <!-- 撤销 / 恢复失败：就地展开说明全文（保全路径可换行复制 +「需人工处理」）；与 conflict 互斥 -->
+          <div
+            v-else-if="failMessageOf.get(b.id)"
+            class="rp-his-conflict"
+            data-state="failed"
+          >
+            <p>{{ failMessageOf.get(b.id) }}</p>
           </div>
         </div>
 
