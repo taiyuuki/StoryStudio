@@ -203,6 +203,8 @@ it('撤销 / 恢复返回 conflict：就地展开冲突片段（章节 + 原因�
     const { area, row } = await mountHistory()
 
     handler(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!, 'onClick')()
+    await settle()
+    handler(descendants(area).find(n => n.props['data-action'] === 'undo-confirm:b_1')!, 'onClick')()
 
     // 撤销链路含明细预取与历史重拉（store 内 void loadHistory），等整条 await 链落地
     await flushAsync()
@@ -215,6 +217,60 @@ it('撤销 / 恢复返回 conflict：就地展开冲突片段（章节 + 原因�
     const undoCall = bridge.invoke.mock.calls.find(c => c[0] === 'replace_undo')!
     expect(batchIdFromArgs(undoCall[1])).toBe('b_1')
     void row
+})
+
+it('撤销内联二次确认：第一次点击只进入确认态，第二次才调 undo；返回退回；在途禁用', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_undo') {
+            return Promise.resolve({
+                status:    'conflict',
+                conflicts: [
+                    { fragmentId: 'fr_9', sceneId: 'sc_9', chapterTitle: '雾起', reason: '正文指纹不符' },
+                ],
+                message: '1 个片段与撤销记录不符，本次撤销没有执行',
+            })
+        }
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area, replace, row } = await mountHistory()
+
+    const undoBtn = () => row('b_1')!.querySelector('[data-action="undo:b_1"]')!
+
+    // 第一次点击：只进入确认态，撤销请求未发
+    handler(undoBtn(), 'onClick')()
+    expect(bridge.invoke.mock.calls.some(c => c[0] === 'replace_undo')).toBe(false)
+    await settle()
+    expect(row('b_1')!.content).toContain('确认撤销？')
+    const confirmBtn = () => row('b_1')!.querySelector('[data-action="undo-confirm:b_1"]')!
+    expect(confirmBtn(), '确认态应有 [确认撤销]').toBeDefined()
+    expect(descendants(area).find(n => n.props['data-action'] === 'undo-cancel:b_1')).toBeDefined()
+    expect(undoBtn(), '进入确认态后普通撤销按钮退场').toBeUndefined()
+
+    // 在途：确认按钮禁用（busyBatchId 在途时不可发起第二笔）
+    replace.busyBatchId = 'b_9'
+    await settle()
+    expect(confirmBtn().props.disabled).toBe(true)
+    replace.busyBatchId = null
+    await settle()
+
+    // 返回：退回普通撤销按钮
+    handler(descendants(area).find(n => n.props['data-action'] === 'undo-cancel:b_1')!, 'onClick')()
+    await settle()
+    expect(row('b_1')!.content).not.toContain('确认撤销？')
+    expect(undoBtn()).toBeDefined()
+
+    // 再点两次：第二次才发撤销请求（带批次 ID）；冲突落地后确认态已清掉
+    handler(undoBtn(), 'onClick')()
+    await settle()
+    handler(confirmBtn(), 'onClick')()
+    await flushAsync()
+
+    const undoCall = bridge.invoke.mock.calls.find(c => c[0] === 'replace_undo')!
+    expect(batchIdFromArgs(undoCall[1])).toBe('b_1')
+    expect(descendants(area).find(n => n.props['data-state'] === 'conflict')).toBeDefined()
+    expect(undoBtn(), '冲突后应回到普通撤销按钮').toBeDefined()
+    expect(row('b_1')!.content).not.toContain('确认撤销？')
 })
 
 it('historyError：显示错误与重试；重试成功后错误退场', async() => {
@@ -236,10 +292,14 @@ it('historyError：显示错误与重试；重试成功后错误退场', async()
     expect(descendants(area).find(n => n.props['data-batch'] === 'b_1')).toBeDefined()
 })
 
-it('expandId：进入历史即展开对应批次并拉明细', async() => {
+it('expandId：进入历史即展开对应批次并拉明细，不自动进入撤销确认态', async() => {
     bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
     const { area } = await mountHistory({ expandId: 'b_1' })
 
     expect(bridge.invoke.mock.calls.some(c => c[0] === 'replace_batch_detail')).toBe(true)
     expect(descendants(area).find(n => n.props['data-detail'] === 'b_1')).toBeDefined()
+
+    // 定位展开只展开详情：确认态必须由用户自己点出来
+    expect(area.content).not.toContain('确认撤销？')
+    expect(descendants(area).find(n => n.props['data-action'] === 'undo-confirm:b_1')).toBeUndefined()
 })
