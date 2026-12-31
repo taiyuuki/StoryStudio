@@ -158,3 +158,32 @@ it('executing：确认按钮转圈禁用，文案「正在替换…」', async()
     expect(icon, '在途应转圈').toBeDefined()
     expect(confirmBtn().content).toContain('正在替换…')
 })
+
+it('确认态在 canExecute 翻 false 时退场：计划失效后回普通按钮，一次点击只进确认不执行', async() => {
+    const { bar, replace, byAction, confirmBtn } = await mountBar()
+    const execute = vi.spyOn(replace, 'execute').mockResolvedValue(null)
+
+    // 进入确认态
+    handler(confirmBtn(), 'onClick')()
+    await settle()
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')).toBeDefined()
+
+    // 计划失效（invalidate 是条件变化的同步清场：旧计划不可能被执行）→
+    // canExecute 翻 false → 确认态必须退场，不残留「确认替换 N 处？」
+    replace.invalidate()
+    await settle()
+    expect(descendants(bar).some(n => n.props['data-state'] === 'confirming')).toBe(false)
+    expect(byAction('confirm-cancel')).toBeUndefined()
+    expect(confirmBtn().props.disabled).toBe(true)
+
+    // 新计划就位后：一次点击只进入确认态、execute 未被调——
+    // 用户没对新计划再点过一次「确认替换」，就不能执行它
+    replace.plan = REPLACE_PLAN
+    replace.selectAll()
+    await settle()
+    handler(confirmBtn(), 'onClick')()
+    expect(execute).not.toHaveBeenCalled()
+    await settle()
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')!.content)
+        .toContain('确认替换 4 处？')
+})

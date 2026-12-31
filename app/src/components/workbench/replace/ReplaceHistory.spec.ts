@@ -114,6 +114,27 @@ it('「撤销」只给 applied + replace 的批次；未完成批次给恢复入
     expect(descendants(area).find(n => n.props['data-action'] === 'recover-ask:b_6:complete')).toBeUndefined()
 })
 
+it('已 applied 的撤销批次（kind = undo）不渲染 [撤销]，徽标仍是「已撤销」', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { area, row } = await mountHistory()
+
+    // b_3：state = applied 且 kind = undo。撤销一笔撤销批次没有意义——后端会拒绝，
+    // 按钮不该出现；整个动作行（撤销 / 恢复入口的容器）都不给这一批次渲染
+    const rowNode = row('b_3')!
+    expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_3')).toBeUndefined()
+    expect(descendants(rowNode).find(n => n.props['data-actions'] === 'b_3')).toBeUndefined()
+
+    // 完成态徽标照常：「已撤销」
+    const badge = descendants(rowNode).find(n => n.props['data-badge'] === 'ok')!
+    expect(badge, 'applied 的撤销批次应有完成态徽标').toBeDefined()
+    expect(badge.props['data-state']).toBe('applied')
+    expect(badge.content).toBe('已撤销')
+    expect(rowNode.content).toContain('撤销了')
+
+    // 对照：b_1（applied + replace）照常有 [撤销]
+    expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')).toBeDefined()
+})
+
 it('展开行：按需拉批次明细，逐片段状态渲染；再点收起', async() => {
     bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
     const { area, row } = await mountHistory()
