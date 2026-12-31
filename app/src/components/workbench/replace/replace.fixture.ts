@@ -1,0 +1,207 @@
+// 查找替换工作台组件测试夹具 — 一份稳定的 ReplacePlanDto（2 卷 / 3 章 / 3 片段 /
+// 5 处命中 + 1 个无法处理片段）、按需造长清单的构造器与一批不同状态的批次摘要 /
+// 详情。字段完整对齐 backend.ts 的 DTO：组件与 spec 都从这里取数据，避免每份测试
+// 各写一份漂移的计划。match 的 id 是 `<fragmentId>#<ordinal>`（ordinal 0 起）。
+import type {
+    BatchDetailDto,
+    BatchSummaryDto,
+    PlanFragmentDto,
+    PlanMatchDto,
+    ReplacePlanDto,
+} from '@/api/backend'
+
+const CONTEXT_BEFORE = '他推开雾里的门，看见'
+const CONTEXT_AFTER = '还亮着灯。'
+
+const match = (fragmentId: string, ordinal: number, matched: string, replaced: string): PlanMatchDto =>
+    ({
+        id:             `${fragmentId}#${ordinal}`,
+        fragmentId,
+        ordinal,
+        start:          10 + ordinal * 8,
+        end:            14 + ordinal * 8,
+        matched,
+        replaced,
+        contextBefore:  CONTEXT_BEFORE,
+        contextAfter:   CONTEXT_AFTER,
+    })
+
+const fragment = (over: Partial<PlanFragmentDto> & Pick<PlanFragmentDto, 'chapterId' | 'chapterNo' | 'fragmentId' | 'sceneId'>): PlanFragmentDto =>
+    ({
+        sceneTitle:   null,
+        sceneNo:      1,
+        chapterTitle: '',
+        volumeOrder:  0,
+        volumeName:   null,
+        fingerprint:  `fp_${over.fragmentId}`,
+        matchCount:   1,
+        changes:      true,
+        ...over,
+    })
+
+/** 旧城 → 新城：2 卷 3 章 3 片段 5 处命中（fr_2 替换后无变化），1 个无法处理片段 */
+export const REPLACE_PLAN: ReplacePlanDto = {
+    planId:      'plan_1',
+    projectRoot: '/book',
+    bookId:      'b_root',
+    createdMs:   1_760_000_000_000,
+    options:     { query: '旧城', replacement: '新城', caseSensitive: false, regex: false },
+    scope:       { kind: 'all' },
+    summary:     {
+        totalMatches:        5,
+        matchedFragments:    3,
+        changedFragments:    2,
+        scenes:              3,
+        chapters:            3,
+        volumes:             2,
+        unchangedFragments:  1,
+        unreadableFragments: 1,
+    },
+    fragments: [
+        fragment({ fragmentId: 'fr_1', sceneId: 'sc_1_1', sceneTitle: '雾夜来客', sceneNo: 1, chapterId: 'ch_1', chapterTitle: '雾起', chapterNo: 1, volumeOrder: 1, volumeName: '第一卷·风起', matchCount: 3 }),
+        fragment({ fragmentId: 'fr_2', sceneId: 'sc_2_1', sceneTitle: '渡口夜话', sceneNo: 1, chapterId: 'ch_2', chapterTitle: '渡口', chapterNo: 2, volumeOrder: 1, volumeName: '第一卷·风起', matchCount: 1, changes: false }),
+        fragment({ fragmentId: 'fr_3', sceneId: 'sc_3_1', sceneTitle: null, sceneNo: 2, chapterId: 'ch_3', chapterTitle: '灯下旧约', chapterNo: 3, volumeOrder: 0, volumeName: null, matchCount: 1 }),
+    ],
+    matches: [
+        match('fr_1', 0, '旧城', '新城'),
+        match('fr_1', 1, '旧城', '新城'),
+        match('fr_1', 2, '旧城', '新城'),
+        match('fr_2', 0, '旧城', '旧城'),
+        match('fr_3', 0, '旧城', '新城'),
+    ],
+    unreadable: [
+        { fragmentId: 'fr_bad', sceneId: 'sc_1_2', chapterId: 'ch_1', reason: '文件解析失败：损坏的场景头' },
+    ],
+    planHash: 'ph_1',
+}
+
+/** 造一份命中数换成长清单的计划（其余结构同 REPLACE_PLAN）：分页测试用 */
+export function planWithMatches(count: number): ReplacePlanDto {
+    const matches = Array.from({ length: count }, (_, i) =>
+        match('fr_1', i, '旧城', '新城'))
+    const frags = REPLACE_PLAN.fragments.map(f =>
+        f.fragmentId === 'fr_1' ? { ...f, matchCount: count, changes: true } : f)
+
+    return {
+        ...REPLACE_PLAN,
+        summary:    { ...REPLACE_PLAN.summary, totalMatches: count },
+        fragments:  frags,
+        matches,
+        unreadable: [],
+    }
+}
+
+/** 批次摘要时间（夹具统一，断言不依赖时区） */
+export const BATCH_MS = 1_760_000_012_345
+
+const batchOptions = { query: '旧城', replacement: '新城', caseSensitive: false, regex: false }
+
+/** 六种状态的批次：applied / undone / 撤销批次 / applying / failedPartial / rolledBack */
+export const REPLACE_BATCHES: BatchSummaryDto[] = [
+    {
+        id:               'b_1',
+        kind:             'replace',
+        createdMs:        BATCH_MS,
+        finishedMs:       BATCH_MS + 100,
+        state:            'applied',
+        options:          batchOptions,
+        scope:            { kind: 'all' },
+        totalMatches:     327,
+        totalFragments:   241,
+        writtenFragments: 241,
+        chapters:         86,
+        message:          null,
+        undoneBy:         null,
+        undoes:           null,
+    },
+    {
+        id:               'b_2',
+        kind:             'replace',
+        createdMs:        BATCH_MS + 1000,
+        finishedMs:       BATCH_MS + 1100,
+        state:            'undone',
+        options:          batchOptions,
+        scope:            { kind: 'all' },
+        totalMatches:     12,
+        totalFragments:   8,
+        writtenFragments: 8,
+        chapters:         4,
+        message:          null,
+        undoneBy:         'b_3',
+        undoes:           'b_1',
+    },
+    {
+        id:               'b_3',
+        kind:             'undo',
+        createdMs:        BATCH_MS + 2000,
+        finishedMs:       BATCH_MS + 2100,
+        state:            'applied',
+        options:          batchOptions,
+        scope:            { kind: 'all' },
+        totalMatches:     12,
+        totalFragments:   8,
+        writtenFragments: 8,
+        chapters:         4,
+        message:          null,
+        undoneBy:         null,
+        undoes:           'b_2',
+    },
+    {
+        id:               'b_4',
+        kind:             'replace',
+        createdMs:        BATCH_MS + 3000,
+        finishedMs:       null,
+        state:            'applying',
+        options:          batchOptions,
+        scope:            { kind: 'volume', order: 1 },
+        totalMatches:     40,
+        totalFragments:   24,
+        writtenFragments: 10,
+        chapters:         3,
+        message:          null,
+        undoneBy:         null,
+        undoes:           null,
+    },
+    {
+        id:               'b_5',
+        kind:             'replace',
+        createdMs:        BATCH_MS + 4000,
+        finishedMs:       BATCH_MS + 4100,
+        state:            'failedPartial',
+        options:          { ...batchOptions, regex: true, caseSensitive: true },
+        scope:            { kind: 'chapter', id: 'ch_1' },
+        totalMatches:     9,
+        totalFragments:   5,
+        writtenFragments: 2,
+        chapters:         1,
+        message:          '保存第 3 个片段时磁盘写入失败',
+        undoneBy:         null,
+        undoes:           null,
+    },
+    {
+        id:               'b_6',
+        kind:             'replace',
+        createdMs:        BATCH_MS + 5000,
+        finishedMs:       BATCH_MS + 5100,
+        state:            'rolledBack',
+        options:          batchOptions,
+        scope:            { kind: 'scene', id: 'sc_1_1' },
+        totalMatches:     3,
+        totalFragments:   1,
+        writtenFragments: 0,
+        chapters:         1,
+        message:          '正文指纹与预览不符，已全部回滚',
+        undoneBy:         null,
+        undoes:           null,
+    },
+]
+
+/** b_1 的批次详情：3 个片段，逐片段状态（冲突 / 已写入 / 已回滚） */
+export const REPLACE_BATCH_DETAIL: BatchDetailDto = {
+    summary:   REPLACE_BATCHES[0]!,
+    fragments: [
+        { fragmentId: 'fr_1', sceneId: 'sc_1_1', chapterId: 'ch_1', chapterTitle: '雾起', matchCount: 2, status: 'conflict' },
+        { fragmentId: 'fr_2', sceneId: 'sc_2_1', chapterId: 'ch_2', chapterTitle: '渡口', matchCount: 1, status: 'written' },
+        { fragmentId: 'fr_3', sceneId: 'sc_3_1', chapterId: 'ch_3', chapterTitle: '灯下旧约', matchCount: 2, status: 'rolledBack' },
+    ],
+}

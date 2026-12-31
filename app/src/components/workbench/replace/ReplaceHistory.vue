@@ -1,0 +1,664 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, watch } from 'vue'
+import type { BatchDetailDto, BatchSummaryDto, FragmentConflictDto, ReplaceScopeDto } from '@/api/backend'
+import { useReplaceStore } from '@/stores/replace'
+
+// 修改历史 — 批次列表 + 逐批次详情。打开历史视图（挂载）即 loadHistory；每行
+// 展开时按需 loadBatchDetail 拉片段明细。「撤销」只给已替换的批次；未完成 /
+// 需人工处理的批次给「继续写入 / 回退已写入部分」（内联二次确认，再点才发）。
+// 撤销 / 恢复返回 conflict 时就地展开冲突片段列表；在途批次按钮禁用转圈。
+// 展开态与确认态是视图自己的，重挂重置无妨。
+const replace = useReplaceStore()
+
+const props = defineProps<{ expandId?: string | null }>()
+
+// 打开历史视图即拉取（v-if 挂载；根视图的「查看修改记录」也走这里）
+onMounted(() => { void replace.loadHistory() })
+
+// ── 展开与详情 ────────────────────────────────────────────
+const expanded = reactive(new Set<string>())
+const details = reactive(new Map<string, BatchDetailDto>())
+
+async function ensureDetail(batchId: string): Promise<void> {
+    if (details.has(batchId)) return
+    const detail = await replace.loadBatchDetail(batchId)
+    if (detail) details.set(batchId, detail)
+}
+
+function toggleRow(batch: BatchSummaryDto): void {
+    if (expanded.has(batch.id)) {
+        expanded.delete(batch.id)
+
+        return
+    }
+    expanded.add(batch.id)
+    void ensureDetail(batch.id)
+}
+
+// 「查看修改记录」带进来的批次：展开它（挂载时 expandId 已就位）
+watch(() => props.expandId, id => {
+    if (!id) return
+    expanded.add(id)
+    void ensureDetail(id)
+}, { immediate: true })
+
+// ── 行内容 ────────────────────────────────────────────────
+
+/** 状态徽标：applied / undone 是完成态，applying 未完成（已写入 N / M），failedPartial 要人管 */
+function stateBadge(batch: BatchSummaryDto): { label: string; kind: 'danger' | 'muted' | 'ok' | 'warn' } {
+    if (batch.state === 'applied') return batch.kind === 'undo' ? { label: '已撤销', kind: 'ok' } : { label: '已替换', kind: 'ok' }
+    if (batch.state === 'undone') return { label: '已撤销', kind: 'ok' }
+    if (batch.state === 'rolledBack') return { label: '已回滚', kind: 'muted' }
+    if (batch.state === 'applying') return { label: `未完成（已写入 ${batch.writtenFragments} / ${batch.totalFragments}）`, kind: 'warn' }
+
+    return { label: '需人工处理', kind: 'danger' }
+}
+
+function scopeText(scope: ReplaceScopeDto): string {
+    if (scope.kind === 'all') return '全书'
+    if (scope.kind === 'volume') return scope.order === 0 ? '未分卷' : `第${scope.order}卷`
+
+    return scope.kind === 'chapter' ? '当前章节' : '当前场景'
+}
+
+/** 时间列：本地时间 YYYY-MM-DD HH:mm（不依赖运行环境的 locale） */
+function timeText(ms: number): string {
+    const d = new Date(ms)
+    const p = (n: number): string => String(n).padStart(2, '0')
+
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+const FRAG_STATUS: Record<string, string> = {
+    written:    '已写入',
+    pending:    '待写入',
+    rolledBack: '已回滚',
+    conflict:   '冲突',
+}
+
+/** 未完成 / 需人工处理的批次给恢复入口 */
+function showRecover(batch: BatchSummaryDto): boolean {
+    return batch.state === 'applying' || batch.state === 'failedPartial'
+}
+
+/** 有动作入口的批次（撤销 / 恢复）才渲染动作行 */
+function hasActions(batch: BatchSummaryDto): boolean {
+    return batch.state === 'applied' && batch.kind === 'replace' || showRecover(batch)
+}
+
+// ── 撤销 / 恢复 ───────────────────────────────────────────
+
+/** 恢复动作的内联二次确认（batchId:action 记一次，再点同键才执行） */
+const recoverConfirming = reactive(new Set<string>())
+
+/** 撤销 / 恢复返回 conflict 的批次（就地展开冲突列表，一行一个） */
+const conflictOf = reactive(new Map<string, { message: string; conflicts: FragmentConflictDto[] }>())
+
+function onUndo(batch: BatchSummaryDto): void {
+    if (replace.busyBatchId) return
+    void (async() => {
+        conflictOf.delete(batch.id)
+        const result = await replace.undo(batch.id)
+        if (result?.status === 'conflict') {
+            conflictOf.set(batch.id, { message: result.message, conflicts: result.conflicts })
+            expanded.add(batch.id)
+            void ensureDetail(batch.id)
+        }
+    })()
+}
+
+function onRecover(batch: BatchSummaryDto, action: 'complete' | 'rollback'): void {
+    if (replace.busyBatchId) return
+    const key = `${batch.id}:${action}`
+    if (!recoverConfirming.has(key)) {
+        recoverConfirming.add(key)
+
+        return
+    }
+    recoverConfirming.delete(key)
+    void (async() => {
+        conflictOf.delete(batch.id)
+        const result = await replace.recover(batch.id, action)
+        if (result?.status === 'conflict') {
+            conflictOf.set(batch.id, { message: result.message, conflicts: result.conflicts })
+            expanded.add(batch.id)
+            void ensureDetail(batch.id)
+        }
+    })()
+}
+
+const busy = computed(() => replace.busyBatchId)
+
+const readyDetails = (batchId: string): BatchDetailDto | undefined =>
+    details.get(batchId)
+</script>
+
+<template>
+  <div
+    class="rp-his"
+    data-area="history"
+  >
+    <div class="rp-his-bar">
+      <p class="rp-his-title">
+        修改记录
+      </p>
+      <button
+        type="button"
+        class="ink-btn ink-btn--sm"
+        data-action="history-refresh"
+        :disabled="replace.historyLoading"
+        @click="void replace.loadHistory()"
+      >
+        <i :class="replace.historyLoading ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-rotate'" />刷新
+      </button>
+    </div>
+
+    <!-- 拉取失败：错误说明 + 重试 -->
+    <div
+      v-if="replace.historyError"
+      class="rp-his-state"
+      data-state="error"
+    >
+      <i class="fa-solid fa-triangle-exclamation" />
+      <p>暂时无法读取修改记录：{{ replace.historyError }}</p>
+      <button
+        type="button"
+        class="ink-btn ink-btn--sm"
+        data-action="history-retry"
+        :disabled="replace.historyLoading"
+        @click="void replace.loadHistory()"
+      >
+        重试
+      </button>
+    </div>
+
+    <div
+      v-else-if="replace.historyLoading && replace.history.length === 0"
+      class="rp-his-state"
+      data-state="loading"
+    >
+      <i class="fa-solid fa-circle-notch fa-spin" />
+      <p>正在读取修改记录…</p>
+    </div>
+
+    <div
+      v-else-if="replace.history.length === 0"
+      class="rp-his-state"
+      data-state="empty"
+    >
+      <i class="fa-solid fa-clock-rotate-left" />
+      <p>还没有批量替换的记录</p>
+    </div>
+
+    <ul
+      v-else
+      class="rp-his-rows"
+    >
+      <li
+        v-for="b in replace.history"
+        :key="b.id"
+        class="rp-his-item"
+        :data-batch="b.id"
+      >
+        <button
+          type="button"
+          class="rp-his-row"
+          :data-action="`toggle:${b.id}`"
+          :aria-expanded="expanded.has(b.id)"
+          @click="toggleRow(b)"
+        >
+          <i
+            class="fa-solid fa-angle-right chev"
+            :class="{ 'is-open': expanded.has(b.id) }"
+          />
+          <span class="rp-his-time num">{{ timeText(b.createdMs) }}</span>
+          <span class="rp-his-op">
+            <template v-if="b.kind === 'undo'">撤销了</template>
+            <span class="rp-his-query">{{ b.options.query }}</span>
+            <i class="fa-solid fa-arrow-right-long" />
+            <span class="rp-his-replacement">{{ b.options.replacement || '（空）' }}</span>
+            <span
+              v-if="b.options.regex"
+              class="rp-his-flag"
+            >正则</span>
+            <span
+              v-if="b.options.caseSensitive"
+              class="rp-his-flag"
+            >区分大小写</span>
+          </span>
+          <span class="rp-his-meta">{{ scopeText(b.scope) }} · {{ b.totalMatches }} 处 / {{ b.totalFragments }} 片段 / {{ b.chapters }} 章</span>
+          <span
+            class="rp-his-state"
+            :data-state="b.state"
+            :data-badge="stateBadge(b).kind"
+          >{{ stateBadge(b).label }}</span>
+        </button>
+
+        <!-- 详情：片段列表 + 逐片段状态 -->
+        <div
+          v-if="expanded.has(b.id)"
+          class="rp-his-detail"
+          :data-detail="b.id"
+        >
+          <p
+            v-if="!readyDetails(b.id)"
+            class="rp-his-detail-loading"
+          >
+            <i class="fa-solid fa-circle-notch fa-spin" />正在读取片段明细…
+          </p>
+          <template v-else>
+            <ul class="rp-his-frags">
+              <li
+                v-for="f in readyDetails(b.id)!.fragments"
+                :key="f.fragmentId"
+                class="rp-his-frag"
+                :data-frag="f.fragmentId"
+              >
+                <span
+                  class="rp-his-frag-title"
+                  :title="f.fragmentId"
+                >{{ f.chapterTitle }}</span>
+                <span class="rp-his-frag-count">{{ f.matchCount }} 处</span>
+                <span
+                  class="rp-his-frag-state"
+                  :data-status="f.status"
+                >{{ FRAG_STATUS[f.status] ?? f.status }}</span>
+              </li>
+            </ul>
+          </template>
+          <!-- 撤销 / 恢复冲突：就地展开冲突片段（章节 + 原因）；不依赖明细就绪 -->
+          <div
+            v-if="conflictOf.get(b.id)"
+            class="rp-his-conflict"
+            data-state="conflict"
+          >
+            <p>{{ conflictOf.get(b.id)!.message || '以下片段在操作前被改动，一处未改' }}</p>
+            <ul>
+              <li
+                v-for="c in conflictOf.get(b.id)!.conflicts"
+                :key="c.fragmentId"
+                :data-conflict="c.fragmentId"
+              >
+                {{ c.chapterTitle }} · {{ c.reason }}
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- 动作：撤销（只给已替换的批次）；恢复（未完成 / 需人工处理） -->
+        <div
+          v-if="hasActions(b)"
+          class="rp-his-actions"
+          :data-actions="b.id"
+        >
+          <button
+            v-if="b.state === 'applied' && b.kind === 'replace'"
+            type="button"
+            class="ink-btn ink-btn--sm"
+            :data-action="`undo:${b.id}`"
+            :disabled="busy !== null"
+            @click="onUndo(b)"
+          >
+            <i :class="busy === b.id ? 'fa-solid fa-circle-notch fa-spin' : 'fa-solid fa-arrow-rotate-left'" />撤销
+          </button>
+          <template v-if="showRecover(b)">
+            <template v-if="recoverConfirming.has(`${b.id}:complete`)">
+              <span class="rp-his-confirm">继续写入剩余片段？</span>
+              <button
+                type="button"
+                class="ink-btn ink-btn--sm"
+                :data-action="`recover-cancel:${b.id}:complete`"
+                @click="recoverConfirming.delete(`${b.id}:complete`)"
+              >
+                返回
+              </button>
+              <button
+                type="button"
+                class="ink-btn ink-btn--sm ink-btn--primary"
+                :data-action="`recover:${b.id}:complete`"
+                :disabled="busy !== null"
+                @click="onRecover(b, 'complete')"
+              >
+                <i :class="busy === b.id ? 'fa-solid fa-circle-notch fa-spin' : ''" />确认继续写入
+              </button>
+            </template>
+            <button
+              v-else
+              type="button"
+              class="ink-btn ink-btn--sm"
+              :data-action="`recover-ask:${b.id}:complete`"
+              :disabled="busy !== null"
+              @click="onRecover(b, 'complete')"
+            >
+              <i class="fa-solid fa-forward" />继续写入
+            </button>
+            <template v-if="recoverConfirming.has(`${b.id}:rollback`)">
+              <span class="rp-his-confirm">回退已写入的部分？</span>
+              <button
+                type="button"
+                class="ink-btn ink-btn--sm"
+                :data-action="`recover-cancel:${b.id}:rollback`"
+                @click="recoverConfirming.delete(`${b.id}:rollback`)"
+              >
+                返回
+              </button>
+              <button
+                type="button"
+                class="ink-btn ink-btn--sm ink-btn--danger"
+                :data-action="`recover:${b.id}:rollback`"
+                :disabled="busy !== null"
+                @click="onRecover(b, 'rollback')"
+              >
+                <i :class="busy === b.id ? 'fa-solid fa-circle-notch fa-spin' : ''" />确认回退
+              </button>
+            </template>
+            <button
+              v-else
+              type="button"
+              class="ink-btn ink-btn--sm ink-btn--danger"
+              :data-action="`recover-ask:${b.id}:rollback`"
+              :disabled="busy !== null"
+              @click="onRecover(b, 'rollback')"
+            >
+              <i class="fa-solid fa-arrow-rotate-left" />回退已写入部分
+            </button>
+          </template>
+        </div>
+      </li>
+    </ul>
+  </div>
+</template>
+
+<style scoped lang="scss">
+.rp-his {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px;
+  font-size: 12px;
+}
+
+.rp-his-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.rp-his-title {
+  margin: 0;
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--ink-sec);
+}
+
+.rp-his-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px 16px;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  text-align: center;
+
+  &[data-state='error'] {
+    color: var(--state-danger);
+
+    i {
+      font-size: 20px;
+    }
+  }
+
+  > i {
+    font-size: 22px;
+    color: var(--ink-disabled);
+  }
+
+  p {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+}
+
+.rp-his-rows {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rp-his-item {
+  border: 1px solid var(--divider);
+  border-radius: 9px;
+  background: var(--surface-1);
+  padding: 6px 10px;
+}
+
+.rp-his-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+  width: 100%;
+  padding: 3px 2px;
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 11.5px;
+  color: var(--ink-sec);
+  text-align: left;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--ink-main);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ink-accent);
+    outline-offset: -2px;
+  }
+}
+
+.rp-his-time {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.rp-his-op {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--ink-main);
+
+  .rp-his-query {
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .rp-his-replacement {
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink-sec);
+  }
+
+  i {
+    flex-shrink: 0;
+    font-size: 9px;
+    color: var(--ink-muted);
+  }
+}
+
+.rp-his-flag {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  font-size: 10px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.rp-his-meta {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.rp-his-state {
+  flex-shrink: 0;
+  padding: 0 7px;
+  border-radius: 8px;
+  font-size: 10px;
+  line-height: 17px;
+  white-space: nowrap;
+
+  &[data-badge='ok'] {
+    background: color-mix(in srgb, var(--state-success) 14%, transparent);
+    color: var(--state-success);
+  }
+
+  &[data-badge='warn'] {
+    background: color-mix(in srgb, var(--state-warning) 16%, transparent);
+    color: var(--state-warning);
+  }
+
+  &[data-badge='danger'] {
+    background: color-mix(in srgb, var(--state-danger) 14%, transparent);
+    color: var(--state-danger);
+  }
+
+  &[data-badge='muted'] {
+    background: var(--surface-2);
+    color: var(--ink-muted);
+  }
+}
+
+.rp-his-detail {
+  padding: 4px 2px 2px 24px;
+}
+
+.rp-his-detail-loading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.rp-his-frags {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rp-his-frag {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  font-size: 11px;
+  color: var(--ink-sec);
+}
+
+.rp-his-frag-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-his-frag-count {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+}
+
+.rp-his-frag-state {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 6px;
+  font-size: 10px;
+  white-space: nowrap;
+
+  &[data-status='written'] {
+    color: var(--state-success);
+  }
+
+  &[data-status='pending'] {
+    color: var(--ink-muted);
+  }
+
+  &[data-status='rolledBack'] {
+    color: var(--ink-disabled);
+  }
+
+  &[data-status='conflict'] {
+    color: var(--state-warning);
+  }
+}
+
+.rp-his-conflict {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--state-warning);
+
+  p {
+    margin: 0 0 2px;
+    overflow-wrap: anywhere;
+  }
+
+  ul {
+    margin: 0;
+    padding-left: 16px;
+    color: var(--ink-sec);
+
+    li {
+      overflow-wrap: anywhere;
+    }
+  }
+}
+
+.rp-his-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 2px 2px;
+}
+
+.rp-his-confirm {
+  font-size: 11.5px;
+  color: var(--ink-main);
+}
+
+.chev {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--ink-muted);
+  transition: transform 0.15s;
+
+  &.is-open {
+    transform: rotate(90deg);
+  }
+}
+</style>

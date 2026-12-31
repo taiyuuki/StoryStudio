@@ -137,6 +137,18 @@ async function saveSummary() {
               >{{ store.errorCount > 99 ? '99+' : store.errorCount }}</span>
             </button>
 
+            <!-- 查找替换工作台：全书批量查找替换，预览勾选后执行（与审稿并列的覆盖层入口） -->
+            <button
+              class="ink-btn ink-btn--sm"
+              :class="{ 'is-on': ui.replaceOpen }"
+              data-action="replace-toggle"
+              title="查找替换：全书批量查找替换，预览勾选后执行（Ctrl+H / ⌥⌘F）"
+              @click="ui.replaceOpen = !ui.replaceOpen"
+            >
+              <i class="fa-solid fa-repeat" />
+              <span class="tool-label">查找替换</span>
+            </button>
+
             <button
               class="ink-btn ink-btn--sm"
               title="整章连读：连续阅读本章全部场景（Esc 回到编辑）"

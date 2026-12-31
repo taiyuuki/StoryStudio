@@ -12,6 +12,7 @@ import ChapterReadView from '@/components/workbench/ChapterReadView.vue'
 import TimelineView from '@/components/workbench/timeline/TimelineView.vue'
 import ThreadBoard from '@/components/workbench/threadboard/ThreadBoard.vue'
 import ReviewView from '@/components/workbench/review/ReviewView.vue'
+import ReplaceView from '@/components/workbench/replace/ReplaceView.vue'
 import UndoToast from '@/components/common/UndoToast.vue'
 
 const store = useWorkspaceStore()
@@ -100,18 +101,73 @@ watch(() => ui.boardOpen, open => {
     if (open && ui.reviewOpen) ui.reviewOpen = false
 })
 
+// ── 查找替换工作台（盖在中央栏，与时间线 / 看板 / 审稿互斥） ──
+// replaceMounted 首开即恒真：之后用 v-show 保留条件 / 勾选 / 游标 / 滚动位置
+// （都在 replace store 与视图自身）。z-index 高于审稿（7）、低于整章阅读（120）。
+// 预览 / 执行 / 历史的编排全在 replace store，这里只接线挂载、焦点与互斥
+const replaceMounted = ref(false)
+
+const replaceView = ref<{ $el: HTMLElement | null } | null>(null)
+
+watch(() => ui.replaceOpen, open => {
+    if (!open) return
+    replaceMounted.value = true
+
+    // 打开即把焦点移进工作台（根节点 tabindex="-1"）：Esc 关得掉、Tab 进得去
+    void nextTick(() => replaceView.value?.$el?.focus())
+    if (ui.timelineOpen) ui.timelineOpen = false
+    if (ui.boardOpen) ui.boardOpen = false
+    if (ui.reviewOpen) ui.reviewOpen = false
+})
+
+// 反向互斥：时间线 / 看板 / 审稿任一打开都关掉查找替换
+watch(() => ui.timelineOpen, open => {
+    if (open && ui.replaceOpen) ui.replaceOpen = false
+})
+watch(() => ui.boardOpen, open => {
+    if (open && ui.replaceOpen) ui.replaceOpen = false
+})
+watch(() => ui.reviewOpen, open => {
+    if (open && ui.replaceOpen) ui.replaceOpen = false
+})
+
 function toggleTimeline() {
     ui.timelineOpen = !ui.timelineOpen
 }
 
-// 快捷键 Ctrl/Cmd+Shift+T：时间线未挂载时也要能打开，监听挂在窗口上；
-// 输入法组合期间（isComposing）的按键不属于用户指令
+function toggleReplace() {
+    ui.replaceOpen = !ui.replaceOpen
+}
+
+// macOS 的 Cmd+H 是系统隐藏窗口，不能占用：查找替换在 Mac 上用 Alt+Cmd+F
+// （Option+F 的 e.key 是 'ƒ'，按物理键位 code 判断）。检测与 AppTitleBar 同法
+const isMac = /mac/i.test(navigator.userAgent)
+
+// 快捷键 Ctrl/Cmd+Shift+T 与 Ctrl+H（Mac: Alt+Cmd+F）：视图未挂载时也要能打开，
+// 监听挂在窗口上；输入法组合期间（isComposing）的按键不属于用户指令
 function onKeydown(e: KeyboardEvent): void {
     if (e.isComposing) return
-    if (ui.chapterRead) return // 整章阅读盖在最上层，此时不开关时间线
+    if (ui.chapterRead) return // 整章阅读盖在最上层，此时不响应覆盖层快捷键
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'T' || e.key === 't')) {
         e.preventDefault()
         toggleTimeline()
+
+        return
+    }
+    if (isMac) {
+
+        // Cmd+H 不拦截（交给系统隐藏窗口）
+        if (e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey
+            && (e.code === 'KeyF' || e.key === 'f' || e.key === 'F')) {
+            e.preventDefault()
+            toggleReplace()
+        }
+
+        return
+    }
+    if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && (e.key === 'h' || e.key === 'H')) {
+        e.preventDefault()
+        toggleReplace()
     }
 }
 
@@ -130,7 +186,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       <div class="wb-center">
         <SceneEditor
           class="wb-editor"
-          :inert="ui.timelineOpen || ui.boardOpen || ui.reviewOpen"
+          :inert="ui.timelineOpen || ui.boardOpen || ui.reviewOpen || ui.replaceOpen"
         />
         <TimelineView
           v-if="timelineMounted"
@@ -160,6 +216,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           v-show="ui.reviewOpen"
           ref="reviewView"
           class="wb-review"
+          tabindex="-1"
+        />
+        <ReplaceView
+          v-if="replaceMounted"
+          v-show="ui.replaceOpen"
+          ref="replaceView"
+          class="wb-replace"
           tabindex="-1"
         />
       </div>
@@ -233,6 +296,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   position: absolute;
   inset: 0;
   z-index: 7;
+}
+
+// 查找替换工作台：高于审稿（7）、低于整章阅读（120）
+.wb-replace {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
 }
 
 .wb-dock {
