@@ -65,6 +65,10 @@ export const useUiStore = defineStore(
          *  筛选条件与浏览位置在 review store 里，关掉再开原样保留 */
         const reviewOpen = ref(false)
 
+        /** 查找替换工作台开关（盖在中央栏，与时间线 / 看板 / 审稿互斥）。不入持久化，
+         *  理由同 reviewOpen：条件与勾选在 replace store 里，关掉再开原样保留 */
+        const replaceOpen = ref(false)
+
         function applyTheme() {
             const el = document.documentElement
             el.classList.remove('theme-ink', 'theme-dark')
@@ -133,6 +137,7 @@ export const useUiStore = defineStore(
             timelineOpen,
             boardOpen,
             reviewOpen,
+            replaceOpen,
             skippedVersion,
             toggleTheme,
             rememberProject,

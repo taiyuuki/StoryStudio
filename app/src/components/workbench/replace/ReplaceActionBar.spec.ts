@@ -1,0 +1,160 @@
+// @vitest-environment merge-test
+// 底部固定操作区 — 影响范围一句话 / 阻塞原因 / 过期重试 / 两步确认 / 在途转圈
+// （真实 replace + workspace store）
+//
+// 钉住的契约：影响范围一句话的数字来自 impact（受影响命中 / 章 / 片段）；本地
+// 草稿阻止时显示 blockReason 且「确认替换」禁用；stale 显示「请重新预览」+ 重试
+// 按钮；第一次点击只进入确认态（确认 N 处？+ 返回），第二次才调 execute，返回
+// 可退回；executing 时按钮转圈禁用；「取消」收起 ui.replaceOpen。
+import { expect, it, onTestFinished, vi } from 'vitest'
+
+vi.mock('@tauri-apps/api/core', () => ({
+    invoke: vi.fn(async(cmd: string) => {
+        throw new Error(`unexpected: ${cmd}`)
+    }),
+}))
+vi.mock('element-plus', () => ({
+    ElMessage:    { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
+    ElMessageBox: {},
+}))
+
+vi.hoisted(() => {
+    vi.stubGlobal('localStorage', {
+        getItem:    () => null,
+        setItem:    () => {},
+        removeItem: () => {},
+        clear:      () => {},
+    })
+})
+
+import { createPinia, disposePinia, setActivePinia } from 'pinia'
+import ReplaceActionBar from './ReplaceActionBar.vue'
+import { REPLACE_PLAN } from './replace.fixture'
+import { HostNode, descendants, handler, renderer, settle } from './host'
+import { useReplaceStore } from '@/stores/replace'
+import { useUiStore } from '@/stores/ui'
+import { useWorkspaceStore } from '@/stores/workspace'
+
+async function mountBar(opts: { blockDraft?: boolean } = {}) {
+    vi.stubGlobal('document', { documentElement: { classList: { remove: vi.fn(), add: vi.fn() } } })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const replace = useReplaceStore()
+    const ui = useUiStore()
+    const workspace = useWorkspaceStore()
+    workspace.root = '/book'
+
+    // 阻塞场景：受影响片段一律记为未保存草稿（须在计划就位前装好，block 计算
+    // 结果才落到 spy 上）
+    if (opts.blockDraft) {
+        vi.spyOn(workspace, 'draftStateOf')
+            .mockReturnValue(opts.blockDraft ? 'dirty' : null)
+    }
+
+    const root = new HostNode('root')
+    const app = renderer.createApp(ReplaceActionBar)
+    app.use(pinia)
+    app.mount(root)
+    onTestFinished(() => {
+        app.unmount()
+        disposePinia(pinia)
+    })
+    await settle()
+
+    // 挂载后的首拍会话重置（flush pre）已跑完，这里再放计划，避免被 invalidate 清掉
+    replace.plan = REPLACE_PLAN
+    replace.selectAll()
+    await settle()
+
+    const bar = descendants(root).find(n => n.props['data-area'] === 'action-bar')!
+    const byAction = (action: string) => descendants(bar).find(n => n.props['data-action'] === action)
+    const confirmBtn = () => descendants(bar).filter(n => n.props['data-action'] === 'confirm')
+        .at(-1)!
+
+    return { bar, replace, ui, byAction, confirmBtn }
+}
+
+it('影响范围一句话：数字来自 impact（勾选全部 → 4 处 / 2 章 / 2 片段）', async() => {
+    const { bar, replace } = await mountBar()
+
+    expect(descendants(bar).find(n => n.props['data-state'] === 'impact')!.content)
+        .toContain('即将替换 4 处内容，涉及 2 章、2 个片段。此次操作将自动创建恢复记录。')
+
+    // 勾选减少 → 一句话跟着变
+    replace.toggleMatch('fr_3#0', false)
+    await settle()
+    expect(bar.content).toContain('即将替换 3 处内容，涉及 1 章、1 个片段')
+})
+
+it('取消按钮收起 ui.replaceOpen；无勾选时确认禁用', async() => {
+    const { bar, replace, ui, confirmBtn, byAction } = await mountBar()
+
+    expect(confirmBtn().props.disabled).toBe(false)
+    handler(byAction('cancel')!, 'onClick')()
+    expect(ui.replaceOpen).toBe(false)
+
+    replace.selectNone()
+    await settle()
+    expect(confirmBtn().props.disabled).toBe(true)
+    expect(bar.content).toContain('在清单里勾选要替换的内容')
+})
+
+it('本地草稿阻止：显示 blockReason，确认按钮禁用', async() => {
+    const { bar, byAction, confirmBtn } = await mountBar({ blockDraft: true })
+
+    const note = descendants(bar).find(n => n.props['data-state'] === 'blocked')!
+    expect(note.content).toContain('3 个片段存在未保存的修改')
+    expect(confirmBtn().props.disabled).toBe(true)
+    void byAction
+})
+
+it('stale：提示「请重新预览」，重试按钮调 runPreview，确认禁用', async() => {
+    const { bar, replace, byAction, confirmBtn } = await mountBar()
+
+    replace.stale = true
+    await settle()
+    const note = descendants(bar).find(n => n.props['data-state'] === 'stale')!
+    expect(note.content).toContain('预览后正文有了变化，请重新预览')
+    expect(confirmBtn().props.disabled).toBe(true)
+
+    const runPreview = vi.spyOn(replace, 'runPreview').mockResolvedValue()
+    handler(byAction('repreview')!, 'onClick')()
+    expect(runPreview).toHaveBeenCalledTimes(1)
+})
+
+it('二次确认：第一次点击只进入确认态，第二次才调 execute；返回可退回', async() => {
+    const { bar, replace, byAction, confirmBtn } = await mountBar()
+
+    const execute = vi.spyOn(replace, 'execute').mockResolvedValue(null)
+
+    // 第一次点击：只出现「确认替换 4 夀？」+ 返回，execute 未被调
+    handler(confirmBtn(), 'onClick')()
+    expect(execute).not.toHaveBeenCalled()
+    await settle()
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')!.content)
+        .toContain('确认替换 4 处？')
+    expect(byAction('confirm-cancel')).toBeDefined()
+
+    // 返回：退回普通确认按钮
+    handler(byAction('confirm-cancel')!, 'onClick')()
+    await settle()
+    expect(descendants(bar).some(n => n.props['data-state'] === 'confirming')).toBe(false)
+    expect(byAction('confirm-cancel')).toBeUndefined()
+
+    // 再点两次：第二次真正执行
+    handler(confirmBtn(), 'onClick')()
+    handler(confirmBtn(), 'onClick')()
+    expect(execute).toHaveBeenCalledTimes(1)
+})
+
+it('executing：确认按钮转圈禁用，文案「正在替换…」', async() => {
+    const { replace, confirmBtn } = await mountBar()
+
+    replace.executing = true
+    await settle()
+
+    expect(confirmBtn().props.disabled).toBe(true)
+    const icon = descendants(confirmBtn()).find(n => String(n.props.class ?? '').includes('fa-spin'))
+    expect(icon, '在途应转圈').toBeDefined()
+    expect(confirmBtn().content).toContain('正在替换…')
+})

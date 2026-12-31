@@ -3,12 +3,14 @@ import { nextTick, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import type { SearchHitDto } from '@/api/backend'
 import { api } from '@/api/backend'
+import { useReplaceStore } from '@/stores/replace'
 import { useUiStore } from '@/stores/ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { requestFragmentReveal } from '@/composables/useFragmentReveal'
 
 const ui = useUiStore()
 const store = useWorkspaceStore()
+const replace = useReplaceStore()
 
 // 与后端 command 的 max_hits 一致（达到即截断摘录）
 const MAX_HITS = 200
@@ -77,6 +79,13 @@ async function jumpTo(hit: SearchHitDto) {
     }
     ui.searchOpen = false
     requestFragmentReveal(hit.fragmentId, quote)
+}
+
+/** 批量替换：当前关键词带进查找替换工作台（预览与执行都在那边编排） */
+function openReplace() {
+    replace.setConditions({ query: query.value })
+    ui.searchOpen = false
+    ui.replaceOpen = true
 }
 </script>
 
@@ -148,6 +157,21 @@ async function jumpTo(hit: SearchHitDto) {
             </template>
           </span>
         </button>
+      </div>
+
+      <!-- 批量替换入口：当前关键词带进工作台，预览勾选后整批执行 -->
+      <div class="sd-foot">
+        <button
+          class="ink-btn ink-btn--sm"
+          data-action="bulk-replace"
+          :disabled="!store.root"
+          title="打开查找替换工作台，把当前关键词带进去批量替换"
+          @click="openReplace"
+        >
+          <i class="fa-solid fa-repeat" />
+          批量替换…
+        </button>
+        <span class="sd-foot-note">逐条预览、勾选后整批替换，可撤销</span>
       </div>
     </div>
   </ElDialog>
@@ -247,5 +271,19 @@ async function jumpTo(hit: SearchHitDto) {
     padding: 0 1px;
     border-radius: 2px;
   }
+}
+
+.sd-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--divider);
+}
+
+.sd-foot-note {
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--ink-muted);
 }
 </style>

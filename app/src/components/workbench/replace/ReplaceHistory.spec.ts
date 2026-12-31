@@ -1,0 +1,224 @@
+// @vitest-environment merge-test
+// 修改历史 — 打开即拉取 / 列表字段与状态徽标 / 展开详情 / 撤销与恢复入口 /
+// 内联二次确认 / 冲突片段列表 / 拉取失败重试（真实 replace store）
+//
+// 钉住的契约：挂载即 loadHistory；行内显示时间、query → replacement（正则 /
+// 区分大小写小标）、范围与统计、状态徽标（已替换 / 已撤销 / 已回滚 / 未完成
+// 已写入 N / M / 需人工处理），撤销批次前缀「撤销了」；展开按需拉批次明细
+// （片段 + 逐片段状态）；「撤销」只给 applied + replace；未完成 / 需人工处理给
+// 「继续写入 / 回退已写入部分」并内联二次确认；busyBatchId 在途禁用转圈；冲突
+// 就地展开冲突片段（章节 + 原因）；historyError 显示错误与重试；expandId 进入
+// 即展开对应批次。
+import { h } from 'vue'
+import { expect, it, onTestFinished, vi } from 'vitest'
+
+const bridge = vi.hoisted(() => ({ invoke: vi.fn() }))
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }))
+vi.mock('element-plus', () => ({
+    ElMessage:    { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
+    ElMessageBox: {},
+}))
+
+vi.hoisted(() => {
+    vi.stubGlobal('localStorage', {
+        getItem:    () => null,
+        setItem:    () => {},
+        removeItem: () => {},
+        clear:      () => {},
+    })
+})
+
+import { createPinia, disposePinia, setActivePinia } from 'pinia'
+import ReplaceHistory from './ReplaceHistory.vue'
+import { REPLACE_BATCHES, REPLACE_BATCH_DETAIL } from './replace.fixture'
+import { HostNode, descendants, flushAsync, handler, renderer, settle } from './host'
+import { useReplaceStore } from '@/stores/replace'
+import { useWorkspaceStore } from '@/stores/workspace'
+
+const detailOf = (batchId: string): typeof REPLACE_BATCH_DETAIL =>
+    batchId === 'b_1' ? REPLACE_BATCH_DETAIL : { summary: REPLACE_BATCHES.find(b => b.id === batchId)!, fragments: [] }
+
+function defaultInvoke(cmd: string, args: { batchId?: string } = {}): Promise<unknown> {
+    if (cmd === 'replace_batches') return Promise.resolve(REPLACE_BATCHES)
+    if (cmd === 'replace_batch_detail') return Promise.resolve(detailOf(args.batchId ?? ''))
+
+    return Promise.reject(new Error(`unexpected: ${cmd}`))
+}
+
+async function mountHistory(opts: { expandId?: string | null } = {}) {
+    vi.stubGlobal('document', { documentElement: { classList: { remove: vi.fn(), add: vi.fn() } } })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const replace = useReplaceStore()
+    const workspace = useWorkspaceStore()
+    workspace.root = '/book'
+
+    const root = new HostNode('root')
+    const app = renderer.createApp({ render: () => h(ReplaceHistory, { expandId: opts.expandId ?? null }) })
+    app.use(pinia)
+    app.mount(root)
+    onTestFinished(() => {
+        app.unmount()
+        disposePinia(pinia)
+    })
+    await settle()
+    await settle()
+
+    const area = descendants(root).find(n => n.props['data-area'] === 'history')!
+    const row = (batchId: string) => descendants(area).find(n => n.props['data-batch'] === batchId)
+
+    return { root, area, replace, row }
+}
+
+function batchIdFromArgs(args: unknown): string {
+    return (args as { batchId?: string }).batchId ?? ''
+}
+
+it('打开历史视图即拉取：列表渲染各状态批次与徽标', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { row } = await mountHistory()
+
+    expect(bridge.invoke.mock.calls.some(c => c[0] === 'replace_batches')).toBe(true)
+    expect(row('b_1')).toBeDefined()
+
+    // 行内容：query → replacement、范围与统计、正则 / 大小写小标
+    expect(row('b_1')!.content).toContain('旧城')
+    expect(row('b_1')!.content).toContain('新城')
+    expect(row('b_1')!.content).toContain('全书 · 327 处 / 241 片段 / 86 章')
+
+    // 状态徽标：各批次各一枚
+    expect(row('b_1')!.content).toContain('已替换')
+    expect(row('b_2')!.content).toContain('已撤销')
+    expect(row('b_4')!.content).toContain('未完成（已写入 10 / 24）')
+    expect(row('b_5')!.content).toContain('需人工处理')
+    expect(row('b_5')!.content).toContain('正则')
+    expect(row('b_5')!.content).toContain('区分大小写')
+    expect(row('b_6')!.content).toContain('已回滚')
+
+    // 撤销批次（kind = undo）前缀「撤销了」
+    expect(row('b_3')!.content).toContain('撤销了')
+})
+
+it('「撤销」只给 applied + replace 的批次；未完成批次给恢复入口', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { area } = await mountHistory()
+
+    expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')).toBeDefined()
+    expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_2')).toBeUndefined()
+    expect(descendants(area).find(n => n.props['data-action'] === 'undo:b_3')).toBeUndefined()
+
+    expect(descendants(area).find(n => n.props['data-action'] === 'recover-ask:b_4:complete')).toBeDefined()
+    expect(descendants(area).find(n => n.props['data-action'] === 'recover-ask:b_4:rollback')).toBeDefined()
+    expect(descendants(area).find(n => n.props['data-action'] === 'recover-ask:b_5:complete')).toBeDefined()
+    expect(descendants(area).find(n => n.props['data-action'] === 'recover-ask:b_6:complete')).toBeUndefined()
+})
+
+it('展开行：按需拉批次明细，逐片段状态渲染；再点收起', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { area, row } = await mountHistory()
+
+    handler(row('b_1')!.querySelector('[data-action="toggle:b_1"]')!, 'onClick')()
+    await settle()
+    await settle()
+
+    expect(bridge.invoke.mock.calls.some(c => c[0] === 'replace_batch_detail')).toBe(true)
+    expect(descendants(area).find(n => n.props['data-detail'] === 'b_1')).toBeDefined()
+    const frag = descendants(area).find(n => n.props['data-frag'] === 'fr_1')!
+    expect(frag.content).toContain('雾起')
+    expect(frag.content).toContain('2 处')
+    expect(frag.content).toContain('冲突')
+
+    handler(row('b_1')!.querySelector('[data-action="toggle:b_1"]')!, 'onClick')()
+    await settle()
+    expect(descendants(area).find(n => n.props['data-detail'] === 'b_1')).toBeUndefined()
+})
+
+it('恢复入口内联二次确认：第一次点击不请求，第二次才调 recover；busyBatchId 禁用转圈', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { area, replace, row } = await mountHistory()
+
+    const ask = () => row('b_4')!.querySelector('[data-action="recover-ask:b_4:complete"]')!
+    handler(ask(), 'onClick')()
+    expect(bridge.invoke.mock.calls.some(c => c[0] === 'replace_recover')).toBe(false)
+    await settle()
+    expect(row('b_4')!.content).toContain('继续写入剩余片段？')
+
+    handler(row('b_4')!.querySelector('[data-action="recover:b_4:complete"]')!, 'onClick')()
+    await flushAsync()
+    const recoverCall = bridge.invoke.mock.calls.find(c => c[0] === 'replace_recover')
+    expect(recoverCall, '确认后才发恢复请求').toBeDefined()
+    expect((recoverCall![1] as { batchId: string }).batchId).toBe('b_4')
+
+    // 在途批次：所有动作按钮禁用，撤销按钮转圈（先把上一次恢复的回执等完，
+    // 免得 store 的 finally 把 busyBatchId 清掉）
+    replace.busyBatchId = 'b_9'
+    await settle()
+    expect(ask().props.disabled).toBe(true)
+
+    const undoBtn = descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!
+    expect(undoBtn.props.disabled).toBe(true)
+    expect(descendants(undoBtn).some(n => String(n.props.class ?? '').includes('fa-spin'))).toBe(false)
+    replace.busyBatchId = 'b_1'
+    await settle()
+    expect(descendants(undoBtn).some(n => String(n.props.class ?? '').includes('fa-spin'))).toBe(true)
+    replace.busyBatchId = null
+})
+
+it('撤销 / 恢复返回 conflict：就地展开冲突片段（章节 + 原因）', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => {
+        if (cmd === 'replace_undo') {
+            return Promise.resolve({
+                status:    'conflict',
+                conflicts: [
+                    { fragmentId: 'fr_9', sceneId: 'sc_9', chapterTitle: '雾起', reason: '正文指纹不符' },
+                ],
+                message: '1 个片段与撤销记录不符，本次撤销没有执行',
+            })
+        }
+
+        return defaultInvoke(cmd as string, args as { batchId?: string })
+    })
+    const { area, row } = await mountHistory()
+
+    handler(descendants(area).find(n => n.props['data-action'] === 'undo:b_1')!, 'onClick')()
+
+    // 撤销链路含明细预取与历史重拉（store 内 void loadHistory），等整条 await 链落地
+    await flushAsync()
+
+    const conflicts = descendants(area).find(n => n.props['data-state'] === 'conflict')!
+    expect(conflicts.content).toContain('本次撤销没有执行')
+    expect(conflicts.content).toContain('雾起 · 正文指纹不符')
+
+    // 撤销请求带了批次 ID
+    const undoCall = bridge.invoke.mock.calls.find(c => c[0] === 'replace_undo')!
+    expect(batchIdFromArgs(undoCall[1])).toBe('b_1')
+    void row
+})
+
+it('historyError：显示错误与重试；重试成功后错误退场', async() => {
+    bridge.invoke.mockImplementation((cmd: string) =>
+        cmd === 'replace_batches' ? Promise.reject(new Error('读取失败')) : Promise.reject(new Error(`unexpected: ${cmd}`)))
+    const { area, replace } = await mountHistory()
+
+    const errorState = descendants(area).find(n => n.props['data-state'] === 'error')!
+
+    // call 包装层把异常串成 String(err)，这里如实断言
+    expect(errorState.content).toContain('暂时无法读取修改记录：Error: 读取失败')
+
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    handler(descendants(area).find(n => n.props['data-action'] === 'history-retry')!, 'onClick')()
+    await settle()
+    await settle()
+
+    expect(replace.historyError).toBe('')
+    expect(descendants(area).find(n => n.props['data-batch'] === 'b_1')).toBeDefined()
+})
+
+it('expandId：进入历史即展开对应批次并拉明细', async() => {
+    bridge.invoke.mockImplementation((cmd, args) => defaultInvoke(cmd as string, args as { batchId?: string }))
+    const { area } = await mountHistory({ expandId: 'b_1' })
+
+    expect(bridge.invoke.mock.calls.some(c => c[0] === 'replace_batch_detail')).toBe(true)
+    expect(descendants(area).find(n => n.props['data-detail'] === 'b_1')).toBeDefined()
+})

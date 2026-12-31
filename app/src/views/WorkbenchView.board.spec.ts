@@ -74,6 +74,11 @@ vi.mock('@/components/common/UndoToast.vue', async() => {
 
     return { default: { name: 'undo-toast', render: () => h('div', { 'data-stub': 'undo-toast' }) } }
 })
+vi.mock('@/components/workbench/replace/ReplaceView.vue', async() => {
+    const { h } = await import('vue')
+
+    return { default: { name: 'replace-view', inheritAttrs: false, setup: (_p: unknown, { attrs }: { attrs: Record<string, unknown> }) => () => h('section', { 'data-view': 'replace', ...attrs }) } }
+})
 vi.mock('@/components/workbench/review/ReviewView.vue', async() => {
     const { h } = await import('vue')
 

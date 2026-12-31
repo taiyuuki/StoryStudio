@@ -78,6 +78,11 @@ vi.mock('@/components/workbench/threadboard/ThreadBoard.vue', async() => {
 
     return { default: { name: 'thread-board', inheritAttrs: false, setup: (_p: unknown, { attrs }: { attrs: Record<string, unknown> }) => () => h('section', { 'data-view': 'thread-board', ...attrs }) } }
 })
+vi.mock('@/components/workbench/replace/ReplaceView.vue', async() => {
+    const { h } = await import('vue')
+
+    return { default: { name: 'replace-view', inheritAttrs: false, setup: (_p: unknown, { attrs }: { attrs: Record<string, unknown> }) => () => h('section', { 'data-view': 'replace', ...attrs }) } }
+})
 vi.mock('@/components/workbench/review/ReviewView.vue', () => ({
     default: {
         name:         'ReviewViewStub',
