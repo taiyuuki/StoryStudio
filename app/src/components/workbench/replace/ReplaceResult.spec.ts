@@ -199,3 +199,71 @@ it('failed + failedPartial →「部分片段已写入，需人工处理」+ 进
     handler(byAction('view-batch')!, 'onClick')()
     expect(onViewBatch).toHaveBeenCalledWith('b_5')
 })
+
+it('撤销被未保存草稿阻止（batchBlock 命中本批次）：按钮禁用、显示原因、确认态复位', async() => {
+    const { replace, result, byAction } = await mountResult()
+    replace.lastOutcome = {
+        status:             'applied',
+        batch:              REPLACE_BATCHES[0]!,
+        changedFragmentIds: [],
+    }
+    await settle()
+
+    // 先进入撤销确认态
+    handler(byAction('undo-result')!, 'onClick')()
+    await settle()
+    expect(descendants(result()).find(n => n.props['data-state'] === 'undo-confirming')).toBeDefined()
+
+    // store 侧草稿防线命中 b_1（撤销会把片段写回，草稿会被顶掉）
+    replace.batchBlock = {
+        batchId: 'b_1',
+        ids:     ['fr_1'],
+        states:  { fr_1: 'dirty' },
+        reason:  '有 1 个片段存在未保存的修改，请先保存或处理后再替换',
+    }
+    await settle()
+
+    // 确认态复位；普通撤销按钮禁用 + 原因可见
+    expect(descendants(result()).some(n => n.props['data-state'] === 'undo-confirming')).toBe(false)
+    expect(byAction('undo-result')!.props.disabled).toBe(true)
+    expect(descendants(result()).find(n => n.props['data-state'] === 'blocked')!.content)
+        .toContain('未保存的修改')
+
+    // 草稿处理完（store 清空 batchBlock）→ 按钮恢复可用，原因退场
+    replace.batchBlock = null
+    await settle()
+    expect(byAction('undo-result')!.props.disabled).toBe(false)
+    expect(descendants(result()).some(n => n.props['data-state'] === 'blocked')).toBe(false)
+})
+
+it('冲突草稿阻止给对应文案；阻止只命中对应批次', async() => {
+    const { replace, result, byAction } = await mountResult()
+    replace.lastOutcome = {
+        status:             'applied',
+        batch:              REPLACE_BATCHES[0]!,
+        changedFragmentIds: [],
+    }
+    await settle()
+
+    replace.batchBlock = {
+        batchId: 'b_1',
+        ids:     ['fr_1'],
+        states:  { fr_1: 'conflict' },
+        reason:  '有 1 个片段存在未解决的修改冲突，请先处理',
+    }
+    await settle()
+    expect(byAction('undo-result')!.props.disabled).toBe(true)
+    expect(descendants(result()).find(n => n.props['data-state'] === 'blocked')!.content)
+        .toContain('冲突')
+
+    // batchBlock 指向别的批次：本回执的撤销不受影响
+    replace.batchBlock = {
+        batchId: 'b_9',
+        ids:     ['fr_9'],
+        states:  { fr_9: 'conflict' },
+        reason:  '有 1 个片段存在未解决的修改冲突，请先处理',
+    }
+    await settle()
+    expect(byAction('undo-result')!.props.disabled).toBe(false)
+    expect(descendants(result()).some(n => n.props['data-state'] === 'blocked')).toBe(false)
+})

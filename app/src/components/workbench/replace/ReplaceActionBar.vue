@@ -6,16 +6,33 @@ import { useUiStore } from '@/stores/ui'
 // 底部固定操作区 — 影响范围一句话、阻塞原因、过期重试与两步确认。所有判定
 // （canExecute / blockReason / impact / stale）都来自 store，这里只做展示与
 // 确认流程：第一次点「确认替换」只进入确认态，再点才真正执行，返回可退回。
+// 确认绑定 selectionKey（计划 ID + 排序后的选中 ID）：重新预览、交换勾选、
+// 切换会话都会让它退回第一步，第二次点击前再核对一次（双保险）。
 const replace = useReplaceStore()
 const ui = useUiStore()
 
 /** 二次确认态（null = 未确认） */
 const confirming = ref(false)
 
+/** 进入确认态那一刻记下的指纹与数量：提示不随外部变化漂移 */
+const confirmedKey = ref('')
+const confirmedMatches = ref(0)
+
 // 条件一变 canExecute 翻 false（重新预览、被阻塞、清空勾选）：确认态退场，
 // 不让「确认替换 N 处」的 N 与实际勾选脱节
 watch(() => replace.canExecute, ok => {
     if (!ok) confirming.value = false
+})
+
+// 确认只对「这份计划 + 这组勾选」有效：指纹一变（重新预览换计划、相同数量
+// 交换勾选、会话切换清场）就退回第一步——数量相同也不再是同一笔确认
+watch(() => replace.selectionKey, () => {
+    if (confirming.value) resetConfirm()
+})
+
+// 工作台是 v-show 常驻挂载（组件不卸载）：关闭时退回第一步，重开不带旧确认
+watch(() => ui.replaceOpen, open => {
+    if (!open && confirming.value) resetConfirm()
 })
 
 const impactText = computed(() => {
@@ -25,13 +42,28 @@ const impactText = computed(() => {
     return `即将替换 ${matches} 处内容，涉及 ${chapters} 章、${fragments} 个片段。此次操作将自动创建恢复记录。`
 })
 
+function resetConfirm(): void {
+    confirming.value = false
+    confirmedKey.value = ''
+    confirmedMatches.value = 0
+}
+
 function onConfirm(): void {
     if (!confirming.value) {
         confirming.value = true
+        confirmedKey.value = replace.selectionKey
+        confirmedMatches.value = replace.impact.matches
 
         return
     }
-    confirming.value = false
+
+    // 双保险：指纹与记下的不一致就不执行（理论上前面的 watch 已退场）
+    if (confirmedKey.value !== replace.selectionKey) {
+        resetConfirm()
+
+        return
+    }
+    resetConfirm()
     void replace.execute()
 }
 </script>
@@ -95,12 +127,12 @@ function onConfirm(): void {
         <span
           class="rp-confirm"
           data-state="confirming"
-        >确认替换 {{ replace.impact.matches }} 处？</span>
+        >确认替换 {{ confirmedMatches }} 处？</span>
         <button
           type="button"
           class="ink-btn ink-btn--sm"
           data-action="confirm-cancel"
-          @click="confirming = false"
+          @click="resetConfirm"
         >
           返回
         </button>
