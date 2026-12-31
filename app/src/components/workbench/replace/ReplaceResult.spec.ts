@@ -246,8 +246,8 @@ it('failed + 外部稿件竞态（failedPartial、一处未写）→ 保全路�
     expect(result().content).not.toContain('正文未改动')
     expect(result().content).not.toContain('已全部回滚')
 
-    // 说明行换醒目警示样式
-    expect(descendants(result()).find(n => n.props['data-state'] === 'blocked')).toBeDefined()
+    // 说明行换醒目警示样式（data-state 仍是 failed-note，醒目另记 data-manual）
+    expect(descendants(result()).find(n => n.props['data-state'] === 'failed-note')!.props['data-manual']).toBe('true')
 
     // failedPartial 保留进入历史恢复的入口
     handler(byAction('view-batch')!, 'onClick')()

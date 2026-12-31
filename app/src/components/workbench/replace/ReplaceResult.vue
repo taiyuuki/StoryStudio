@@ -28,7 +28,8 @@ const failedNote = computed(() => {
     return '批次未完成，需人工处理：按上方说明核对片段与保全文件'
 })
 
-/** 后端说明里点了「需人工处理」→ 说明行换醒目样式（与草稿阻止同款警示色） */
+/** 后端说明里点了「需人工处理」→ 说明行换醒目样式（与草稿阻止同款警示色）。
+ *  说明行的 data-state 固定是 failed-note（验收脚本按它定位），醒目与否另记 data-manual */
 const needsManual = computed(() => outcome.value?.status === 'failed' && outcome.value.message.includes('需人工处理'))
 
 // ── 撤销回执：冲突片段就地展开（成功与普通失败由 store 走历史刷新与全局提示） ──
@@ -169,7 +170,8 @@ async function undoThisBatch(): Promise<void> {
       </p>
       <p
         class="rp-result-note"
-        :data-state="needsManual ? 'blocked' : 'failed-note'"
+        data-state="failed-note"
+        :data-manual="needsManual ? 'true' : undefined"
       >
         {{ failedNote }}
       </p>
@@ -254,7 +256,7 @@ async function undoThisBatch(): Promise<void> {
   overflow-wrap: anywhere;
 
   // 需人工处理：与草稿阻止（data-state="blocked"）同款警示色，加重字重醒目
-  &[data-state='blocked'] {
+  &[data-manual='true'] {
     color: var(--state-danger);
     font-weight: 600;
   }
