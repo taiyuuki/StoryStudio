@@ -228,6 +228,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         refreshWordsFloor = 0
         refreshPendingWords.clear()
         refreshWordsActive = false
+
+        // 外部重置代数同理：切书后旧会话在途批次的标记永远等不到回执来消耗
+        // （回执不落地），而片段 ID 只在项目内唯一（f_0001 每本书都有）——
+        // 残留的代数会让新书同 ID 片段的首次外部写入无谓重置撤销栈，一并清掉
+        externalEpochs.clear()
     }
 
     async function openRoot(dir: string): Promise<boolean> {

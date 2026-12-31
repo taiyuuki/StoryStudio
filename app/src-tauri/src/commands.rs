@@ -35,6 +35,14 @@ fn write_gate(root: &str) -> lib::project_lock::ProjectWriteGuard {
     lib::project_lock::ProjectLock::for_root(Path::new(root)).write()
 }
 
+/// 读入口闸门（与 [`write_gate`] 同构，取共享读锁）。全书查找替换的预览要
+/// 扫全书正文、历史与详情要读批次目录：走同一把项目锁获得一致的快照，
+/// 不与写命令（含外部 Agent）的写入交错。守卫一样在阻塞线程里取、随
+/// 闭包存活。
+fn read_gate(root: &str) -> lib::project_lock::ProjectReadGuard {
+    lib::project_lock::ProjectLock::for_root(Path::new(root)).read()
+}
+
 // ============================================================================
 // 项目
 // ============================================================================
@@ -1522,6 +1530,108 @@ pub fn scene_of_fragment(root: String, fragment_id: String) -> R<String> {
 #[tauri::command]
 pub fn search_text(root: String, query: String) -> R<Vec<lib::search::SearchHit>> {
     lib::search::search_text(Path::new(&root), &query, 200).map_err(e)
+}
+
+// ============================================================================
+// 全书查找替换（RFC-0020）
+// ============================================================================
+//
+// 命令名与前端 `api.replace*` 一一对应；类型直接透传 studio-lib 的
+// replace_engine / replace_batch（serde camelCase，前端 DTO 与之逐字段对应）。
+// 计划由后端计算并保管，执行只回传 planId 与勾选的匹配项 ID。
+//
+// 预览可能扫百万字、执行要做整段事务：全部放线程池（不卡主线程），
+// 读 / 写守卫在阻塞线程里取、随闭包存活——整个操作持锁，与 MCP、CLI 的
+// 读写同一把项目锁排队。
+
+/// 预览（只读，不改正文）：完整匹配集合、上下文与影响范围。计划登记在
+/// 进程内计划表，执行只回传计划 ID。
+#[tauri::command]
+pub async fn replace_preview(
+    root: String,
+    options: lib::MatchOptions,
+    scope: lib::ReplaceScope,
+) -> R<lib::ReplacePlan> {
+    tauri::async_runtime::spawn_blocking(move || -> R<lib::ReplacePlan> {
+        let _gate = read_gate(&root);
+        lib::replace_preview(Path::new(&root), &options, &scope).map_err(e)
+    })
+    .await
+    .map_err(|err| format!("替换预览任务异常结束：{err}"))?
+}
+
+/// 执行批量替换（写守卫）。`match_ids` None = 全部匹配项；Some(空数组) 原样
+/// 传给库层，由库层报「没有选中任何匹配项」。
+#[tauri::command]
+pub async fn replace_execute(
+    root: String,
+    plan_id: String,
+    match_ids: Option<Vec<String>>,
+) -> R<lib::ExecuteOutcome> {
+    tauri::async_runtime::spawn_blocking(move || -> R<lib::ExecuteOutcome> {
+        let _gate = write_gate(&root);
+        let selection = match match_ids {
+            None => lib::Selection::All,
+            Some(ids) => lib::Selection::Matches { ids },
+        };
+        lib::replace_execute(Path::new(&root), &plan_id, &selection).map_err(e)
+    })
+    .await
+    .map_err(|err| format!("替换执行任务异常结束：{err}"))?
+}
+
+/// 撤销一笔已完成的替换（写守卫；全有或全无，内容已变则 conflict）
+#[tauri::command]
+pub async fn replace_undo(root: String, batch_id: String) -> R<lib::UndoOutcome> {
+    tauri::async_runtime::spawn_blocking(move || -> R<lib::UndoOutcome> {
+        let _gate = write_gate(&root);
+        lib::replace_undo(Path::new(&root), &batch_id).map_err(e)
+    })
+    .await
+    .map_err(|err| format!("替换撤销任务异常结束：{err}"))?
+}
+
+/// 批量替换历史（按创建时间倒序，含未完成批次）
+#[tauri::command]
+pub async fn replace_batches(root: String) -> R<Vec<lib::BatchSummary>> {
+    tauri::async_runtime::spawn_blocking(move || -> R<Vec<lib::BatchSummary>> {
+        let _gate = read_gate(&root);
+        lib::replace_list_batches(Path::new(&root)).map_err(e)
+    })
+    .await
+    .map_err(|err| format!("替换历史任务异常结束：{err}"))?
+}
+
+/// 单笔批次详情（逐片段状态按盘面现状给出）
+#[tauri::command]
+pub async fn replace_batch_detail(root: String, batch_id: String) -> R<lib::BatchDetail> {
+    tauri::async_runtime::spawn_blocking(move || -> R<lib::BatchDetail> {
+        let _gate = read_gate(&root);
+        lib::replace_batch_detail(Path::new(&root), &batch_id).map_err(e)
+    })
+    .await
+    .map_err(|err| format!("替换详情任务异常结束：{err}"))?
+}
+
+/// 恢复未完成批次（Applying / FailedPartial）：续做（complete）或回退（rollback），
+/// 写守卫内按盘面现状逐片段核对，遇冲突即停
+#[tauri::command]
+pub async fn replace_recover(
+    root: String,
+    batch_id: String,
+    action: String,
+) -> R<lib::RecoverOutcome> {
+    tauri::async_runtime::spawn_blocking(move || -> R<lib::RecoverOutcome> {
+        let action = match action.as_str() {
+            "complete" => lib::RecoverAction::Complete,
+            "rollback" => lib::RecoverAction::Rollback,
+            other => return Err(format!("无效的恢复方式: {other}")),
+        };
+        let _gate = write_gate(&root);
+        lib::replace_recover(Path::new(&root), &batch_id, action).map_err(e)
+    })
+    .await
+    .map_err(|err| format!("替换恢复任务异常结束：{err}"))?
 }
 
 // ── Git 版本档案 ─────────────────────────────────────────
