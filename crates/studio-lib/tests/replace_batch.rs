@@ -2054,6 +2054,69 @@ fn external_swap_on_second_fragment_leaves_first_untouched() {
     assert!(history::list_versions(&paths, &f2).unwrap().is_empty());
 }
 
+/// P0-1 补充：入口预检通过之后、事务构造读取之前，第 1 个片段被删掉
+/// → 整批 Stale（读不到的片段不得静默跳过）；零写入、无批次记录、无版本历史
+#[test]
+fn external_removal_after_validation_is_stale_and_writes_nothing() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "沈清秋在门外。");
+    let f2 = make_fragment(&paths, &sc, "屋里也有沈清秋的伞。");
+    let f1_path = frag_path(&paths, &f1);
+    let f2_before = read_frag(&paths, &f2);
+
+    let plan = preview_all(&root, "沈清秋", "李明月");
+    let _guard = FaultGuard::single(test_hooks::Fault::RemoveBeforePrepare { nth: 1 });
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Stale {
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Stale，实际: {outcome:?}");
+    };
+    assert_eq!(changed_fragment_ids, vec![f1.clone()]);
+    // f1 仍不存在（没有任何内容被写回去）；f2 逐字节不变
+    assert!(!f1_path.exists(), "f1 应保持不存在");
+    assert_eq!(read_frag(&paths, &f2), f2_before);
+    assert_no_batches(&root);
+    assert!(history::list_versions(&paths, &f1).unwrap().is_empty());
+    assert!(history::list_versions(&paths, &f2).unwrap().is_empty());
+}
+
+/// P0-1 补充：删第 2 个片段的变体 → Stale，且第 1 个片段不被写
+#[test]
+fn external_removal_on_second_fragment_leaves_first_untouched() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "沈清秋在门外。");
+    let f2 = make_fragment(&paths, &sc, "屋里也有沈清秋的伞。");
+    let f1_before = read_frag(&paths, &f1);
+    let f2_path = frag_path(&paths, &f2);
+
+    let plan = preview_all(&root, "沈清秋", "李明月");
+    let _guard = FaultGuard::single(test_hooks::Fault::RemoveBeforePrepare { nth: 2 });
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Stale {
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Stale，实际: {outcome:?}");
+    };
+    assert_eq!(changed_fragment_ids, vec![f2.clone()]);
+    // Stale 判定之前零写入：第 1 个片段仍是原文；第 2 个保持不存在
+    assert_eq!(read_frag(&paths, &f1), f1_before);
+    assert!(!f2_path.exists(), "f2 应保持不存在");
+    assert_no_batches(&root);
+    assert!(history::list_versions(&paths, &f1).unwrap().is_empty());
+    assert!(history::list_versions(&paths, &f2).unwrap().is_empty());
+}
+
 /// 恢复测试现场（全链路）：6 个片段各 1 处命中，execute 在写完第
 /// `crash_nth` 个片段后「崩溃」——盘面停在 Applying，记录停在最后一次重写
 struct RecoverFixture {
