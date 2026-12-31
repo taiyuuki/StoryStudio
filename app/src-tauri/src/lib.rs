@@ -197,6 +197,13 @@ pub fn run() {
             commands::ai_anchor_fragment,
             commands::scene_of_fragment,
             commands::search_text,
+            // 全书查找替换（RFC-0020）
+            commands::replace_preview,
+            commands::replace_execute,
+            commands::replace_undo,
+            commands::replace_batches,
+            commands::replace_batch_detail,
+            commands::replace_recover,
             commands::git_status,
             commands::git_init,
             commands::git_commit,
