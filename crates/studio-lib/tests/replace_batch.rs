@@ -2,7 +2,9 @@
 //!
 //! 覆盖：正常执行、部分选择、未变更片段、写入失败回滚、回滚失败需人工恢复、
 //! 备份失败零写入、版本留底失败零写入、崩溃识别与恢复、恢复遇冲突、撤销
-//! （重启后 / 冲突 / 顺序 / 拒绝 / 失败）、保留策略、记录损坏容忍、入口校验。
+//! （重启后 / 冲突 / 顺序 / 拒绝 / 失败）、保留策略、记录损坏容忍、入口校验、
+//! 预检之后换稿（整批 Stale 零写入）、恢复期间换稿（停在冲突不覆盖）、
+//! 所选命中替换后无变化不写入。
 //!
 //! 引擎（replace_engine）由并行任务实现：测试自行按当前盘面构造
 //! [`ReplacePlan`]，入口层用 `replace::register_plan` 登记后走真实入口。
@@ -1859,4 +1861,497 @@ fn rollback_skips_externally_tampered_fragment() {
     assert_eq!(detail.fragments[0].status, FragmentBatchStatus::Conflict);
     assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Pending);
     assert_eq!(detail.fragments[2].status, FragmentBatchStatus::Pending);
+}
+
+// ============================================================================
+// P0 复核：入口预检之后换稿 / 恢复期间换稿 / 所选命中无变化
+// （全链路 replace::preview → replace::execute，让入口预检真的跑过）
+// ============================================================================
+
+/// 全链路计划：真实 preview 计算并登记计划表；执行用 `replace::execute`
+/// 走完整入口校验。注意 preview 在返回前的最后一步才登记计划，与紧随其
+/// 后的 execute 之间只有纳秒级窗口
+fn preview_all(
+    root: &std::path::Path,
+    query: &str,
+    replacement: &str,
+) -> replace_engine::ReplacePlan {
+    let options = replace_engine::MatchOptions {
+        query: query.to_string(),
+        replacement: replacement.to_string(),
+        case_sensitive: true,
+        regex: false,
+    };
+    replace::preview(root, &options, &replace_engine::ReplaceScope::All).unwrap()
+}
+
+/// 没有任何批次记录目录（或目录为空）
+fn assert_no_batches(root: &std::path::Path) {
+    assert!(
+        !batches_root(root).exists()
+            || std::fs::read_dir(batches_root(root))
+                .unwrap()
+                .next()
+                .is_none(),
+        "不应留下批次记录目录"
+    );
+}
+
+/// P0-1：入口预检通过之后、事务构造读取之前，第 1 个片段被**同长度**新稿
+/// 整体换掉 → 整批 Stale；零写入、无批次记录、无版本历史
+#[test]
+fn external_swap_after_validation_same_length_is_stale_and_writes_nothing() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "沈清秋在门外。");
+    let f2 = make_fragment(&paths, &sc, "屋里也有沈清秋的伞。");
+    let f2_before = read_frag(&paths, &f2);
+
+    let plan = preview_all(&root, "沈清秋", "李明月");
+
+    // 同长度新稿（正文 7 字换 7 字）：经典的「肉眼看不出变了」换稿
+    let new_draft = "李明月在屋内。";
+    let _guard = FaultGuard::single(test_hooks::Fault::SwapBeforePrepare {
+        nth: 1,
+        content: new_draft.to_string(),
+    });
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Stale {
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Stale，实际: {outcome:?}");
+    };
+    assert_eq!(changed_fragment_ids, vec![f1.clone()]);
+
+    // 磁盘逐字节：f1 == 外部新稿（一字节未被覆盖），f2 == 原文
+    assert_eq!(read_frag(&paths, &f1), new_draft);
+    assert_eq!(read_frag(&paths, &f2), f2_before);
+    // 不建批次记录；两片段版本历史都无新增快照
+    assert_no_batches(&root);
+    assert!(history::list_versions(&paths, &f1).unwrap().is_empty());
+    assert!(history::list_versions(&paths, &f2).unwrap().is_empty());
+}
+
+/// P0-1：换稿内容长度不同 → 同样整批 Stale、零写入
+#[test]
+fn external_swap_after_validation_different_length_is_stale() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "沈清秋在门外。");
+    let f2 = make_fragment(&paths, &sc, "屋里也有沈清秋的伞。");
+    let f1_before = read_frag(&paths, &f1);
+    let f2_before = read_frag(&paths, &f2);
+
+    let plan = preview_all(&root, "沈清秋", "李明月");
+
+    let new_draft = "外部写者换进来的新稿，比原稿长得多。";
+    let _guard = FaultGuard::single(test_hooks::Fault::SwapBeforePrepare {
+        nth: 1,
+        content: new_draft.to_string(),
+    });
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Stale {
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Stale，实际: {outcome:?}");
+    };
+    assert_eq!(changed_fragment_ids, vec![f1.clone()]);
+    assert_ne!(new_draft, f1_before);
+    assert_eq!(read_frag(&paths, &f1), new_draft);
+    assert_eq!(read_frag(&paths, &f2), f2_before);
+    assert_no_batches(&root);
+    assert!(history::list_versions(&paths, &f1).unwrap().is_empty());
+    assert!(history::list_versions(&paths, &f2).unwrap().is_empty());
+}
+
+/// P0-1：换稿只改 frontmatter（正文分毫不动）也必须整批 Stale；
+/// 磁盘保留新 frontmatter，正文未被碰过
+#[test]
+fn external_swap_after_validation_frontmatter_change_is_stale() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "沈清秋在门外。");
+    let f2 = make_fragment(&paths, &sc, "屋里也有沈清秋的伞。");
+    let f1_before = read_frag(&paths, &f1);
+    let f2_before = read_frag(&paths, &f2);
+
+    let plan = preview_all(&root, "沈清秋", "李明月");
+
+    // 新稿 = 原 frontmatter 里加一行注释，正文部分分毫不动
+    let end = f1_before
+        .find("\n---")
+        .expect("片段应有 frontmatter 结束标记");
+    let mut swapped = String::with_capacity(f1_before.len() + 32);
+    swapped.push_str(&f1_before[..end]);
+    swapped.push_str("\n# 外部写者在预检后改了 frontmatter");
+    swapped.push_str(&f1_before[end..]);
+    assert_eq!(body_of(&swapped), body_of(&f1_before), "测试前提：正文不变");
+
+    let _guard = FaultGuard::single(test_hooks::Fault::SwapBeforePrepare {
+        nth: 1,
+        content: swapped.clone(),
+    });
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Stale {
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Stale，实际: {outcome:?}");
+    };
+    assert_eq!(changed_fragment_ids, vec![f1.clone()]);
+    // 磁盘保留新 frontmatter（没有被覆盖回旧稿），正文未被碰过
+    assert_eq!(read_frag(&paths, &f1), swapped);
+    assert_eq!(body_of(&read_frag(&paths, &f1)), body_of(&f1_before));
+    assert_eq!(read_frag(&paths, &f2), f2_before);
+    assert_no_batches(&root);
+    assert!(history::list_versions(&paths, &f1).unwrap().is_empty());
+}
+
+/// P0-1：换稿发生在第 2 个片段 → Stale，且第 1 个片段仍是原文
+/// （证明 Stale 判定之前零写入）
+#[test]
+fn external_swap_on_second_fragment_leaves_first_untouched() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "沈清秋在门外。");
+    let f2 = make_fragment(&paths, &sc, "屋里也有沈清秋的伞。");
+    let f1_before = read_frag(&paths, &f1);
+    let f2_before = read_frag(&paths, &f2);
+
+    let plan = preview_all(&root, "沈清秋", "李明月");
+    let _guard = FaultGuard::single(test_hooks::Fault::SwapBeforePrepare {
+        nth: 2,
+        content: "另一份新稿。".to_string(),
+    });
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Stale {
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Stale，实际: {outcome:?}");
+    };
+    assert_eq!(changed_fragment_ids, vec![f2.clone()]);
+    // 第 1 个片段在 Stale 判定之前零写入，仍是原文
+    assert_eq!(read_frag(&paths, &f1), f1_before);
+    assert_ne!(f2_before, "另一份新稿。");
+    assert_eq!(read_frag(&paths, &f2), "另一份新稿。");
+    assert_no_batches(&root);
+    assert!(history::list_versions(&paths, &f1).unwrap().is_empty());
+    assert!(history::list_versions(&paths, &f2).unwrap().is_empty());
+}
+
+/// 恢复测试现场（全链路）：6 个片段各 1 处命中，execute 在写完第
+/// `crash_nth` 个片段后「崩溃」——盘面停在 Applying，记录停在最后一次重写
+struct RecoverFixture {
+    /// 保留临时目录的所有权：解构时丢弃它等于删掉整个测试项目
+    _dir: tempfile::TempDir,
+    paths: ProjectPaths,
+    root: std::path::PathBuf,
+    frags: Vec<String>,
+    batch_id: String,
+    befores: Vec<(String, String)>,
+    afters: Vec<(String, String)>,
+}
+
+fn crashed_replace_project(crash_nth: usize) -> RecoverFixture {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let frags: Vec<String> = (1..=6)
+        .map(|i| make_fragment(&paths, &sc, &format!("旧名{i}。")))
+        .collect();
+    let befores: Vec<(String, String)> = frags
+        .iter()
+        .map(|id| (id.clone(), read_frag(&paths, id)))
+        .collect();
+    // after 内容按字面替换直接算出（每片段恰 1 处命中、frontmatter 不含
+    // 命中文本），preview 与 execute 之间不留多余的盘面窗口
+    let afters: Vec<(String, String)> = frags
+        .iter()
+        .map(|id| {
+            let content = read_frag(&paths, id);
+            (id.clone(), content.replace("旧名", "新名"))
+        })
+        .collect();
+    let plan = preview_all(&root, "旧名", "新名");
+    assert_eq!(plan.matches.len(), 6, "测试前提：6 个片段各 1 处命中");
+    let _guard = FaultGuard::single(test_hooks::Fault::CrashAfterWrites { nth: crash_nth });
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    drop(_guard);
+    let ExecuteOutcome::Failed { batch, .. } = outcome else {
+        panic!("期望 Failed，实际: {outcome:?}");
+    };
+    let batch = batch.expect("崩溃必须附带批次状态");
+    assert_eq!(batch.state, BatchState::Applying);
+    RecoverFixture {
+        _dir: dir,
+        paths,
+        root,
+        frags,
+        batch_id: batch.id,
+        befores,
+        afters,
+    }
+}
+
+/// P0-2：续做期间最后一个待写片段被外部换稿 → 停在 Conflict，新稿一字
+/// 不动、不留快照；已写片段的 manifest / progress / 盘面一致，批次仍未完成
+#[test]
+fn recover_complete_stops_on_external_change_without_overwriting() {
+    let fx = crashed_replace_project(1);
+    // 前提：f1 == after（execute 已写入），f2..f6 == before
+    assert_eq!(read_frag(&fx.paths, &fx.frags[0]), fx.afters[0].1);
+    for i in 1..6 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.befores[i].1);
+    }
+
+    // 恢复的写入顺序是 f2..f6：第 5 个待写片段 = f6
+    let new_draft = "李明月在屋内。";
+    let _guard = FaultGuard::single(test_hooks::Fault::SwapBeforeRecoverWrite {
+        nth: 5,
+        content: new_draft.to_string(),
+    });
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
+    drop(_guard);
+
+    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+        panic!("期望 Conflict，实际: {recovered:?}");
+    };
+    assert_eq!(
+        conflicts
+            .iter()
+            .map(|c| c.fragment_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![fx.frags[5].as_str()],
+        "冲突恰为被换稿的片段"
+    );
+    assert!(
+        conflicts[0].reason.contains("恢复期间"),
+        "{}",
+        conflicts[0].reason
+    );
+    assert!(message.contains("已续做 4 个片段后停止"), "{message}");
+    assert!(
+        message.contains("批次仍未完成") && message.contains("再次恢复"),
+        "{message}"
+    );
+
+    // 磁盘：f6 保留外部新稿（一个字节都没被覆盖），其余 5 个片段 == after
+    assert_eq!(read_frag(&fx.paths, &fx.frags[5]), new_draft);
+    for i in 0..5 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.afters[i].1);
+    }
+
+    // 批次状态仍未完成；manifest 的 Written 数 == 盘面 == after 的数量 == 5
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+    let written_manifest = detail
+        .fragments
+        .iter()
+        .filter(|f| f.status == FragmentBatchStatus::Written)
+        .count();
+    let written_disk = fx
+        .frags
+        .iter()
+        .enumerate()
+        .filter(|(i, id)| read_frag(&fx.paths, id) == fx.afters[*i].1)
+        .count();
+    assert_eq!(written_manifest, 5);
+    assert_eq!(written_disk, 5);
+    assert_eq!(detail.summary.written_fragments, 5);
+
+    // progress.log 只含真正写过的片段：f1（execute）+ f2..f5（recover）
+    let lines = progress_lines(&fx.root, &fx.batch_id);
+    assert_eq!(lines.len(), 5);
+    for (idx, frag) in fx.frags.iter().take(5).enumerate() {
+        assert!(
+            lines[idx].contains("written") && lines[idx].contains(frag.as_str()),
+            "第 {idx} 行应是 {frag} 的 written 记录: {}",
+            lines[idx]
+        );
+    }
+
+    // 没有给外部新稿留版本历史快照
+    assert!(history::list_versions(&fx.paths, &fx.frags[5])
+        .unwrap()
+        .is_empty());
+}
+
+/// P0-2：回退期间最后一个待回退片段被外部换稿 → 停在 Conflict，其余片段
+/// 已回退成 before，批次仍未完成
+#[test]
+fn recover_rollback_stops_on_external_change_without_overwriting() {
+    let fx = crashed_replace_project(6);
+    // 前提：6 个片段全部写完（盘面 == after），批次停在 Applying
+    for i in 0..6 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.afters[i].1);
+    }
+    assert_eq!(progress_lines(&fx.root, &fx.batch_id).len(), 6);
+
+    let new_draft = "李明月在屋内。";
+    let _guard = FaultGuard::single(test_hooks::Fault::SwapBeforeRecoverWrite {
+        nth: 6,
+        content: new_draft.to_string(),
+    });
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Rollback).unwrap();
+    drop(_guard);
+
+    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+        panic!("期望 Conflict，实际: {recovered:?}");
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].fragment_id, fx.frags[5]);
+    assert!(
+        conflicts[0].reason.contains("恢复期间"),
+        "{}",
+        conflicts[0].reason
+    );
+    assert!(message.contains("已回退 5 个片段后停止"), "{message}");
+    assert!(
+        message.contains("批次仍未完成") && message.contains("再次恢复"),
+        "{message}"
+    );
+
+    // 磁盘：f1..f5 == before（已回退），f6 == 外部新稿（未被覆盖成 before）
+    for i in 0..5 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.befores[i].1);
+    }
+    assert_eq!(read_frag(&fx.paths, &fx.frags[5]), new_draft);
+
+    // 状态仍未完成
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+
+    // progress.log：6 written（execute）+ 5 rolledback（recover），f6 没有回退记录
+    let lines = progress_lines(&fx.root, &fx.batch_id);
+    assert_eq!(lines.len(), 11);
+    assert!(!lines[..6].iter().any(|l| l.contains("rolledback")));
+    let rolled = &lines[6..];
+    for (idx, frag) in fx.frags.iter().take(5).enumerate() {
+        assert!(
+            rolled[idx].contains("rolledback") && rolled[idx].contains(frag.as_str()),
+            "第 {idx} 条回退记录应是 {frag}: {}",
+            rolled[idx]
+        );
+    }
+
+    // f6 的历史只有 execute 留底的那一份 before，没有给新稿留快照
+    let versions = history::list_versions(&fx.paths, &fx.frags[5]).unwrap();
+    assert_eq!(versions.len(), 1);
+    let latest = history::read_version(&fx.paths, &fx.frags[5], versions[0].timestamp).unwrap();
+    assert_eq!(latest, fx.befores[5].1);
+}
+
+/// P0-2：恢复写入的第 1 个片段就被换稿 → Conflict，零写入
+#[test]
+fn recover_conflict_on_first_write_writes_nothing() {
+    let fx = crashed_replace_project(1);
+    let before_recover: Vec<String> = fx.frags.iter().map(|id| read_frag(&fx.paths, id)).collect();
+
+    // 第 1 个待写片段 = f2
+    let new_draft = "李明月在屋内。";
+    let _guard = FaultGuard::single(test_hooks::Fault::SwapBeforeRecoverWrite {
+        nth: 1,
+        content: new_draft.to_string(),
+    });
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
+    drop(_guard);
+
+    let RecoverOutcome::Conflict { conflicts, message } = recovered else {
+        panic!("期望 Conflict，实际: {recovered:?}");
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].fragment_id, fx.frags[1]);
+    assert!(message.contains("已续做 0 个片段后停止"), "{message}");
+
+    // 零写入：除 f2 保留外部新稿外，其余片段与恢复前完全一致
+    for i in 0..6 {
+        if i == 1 {
+            assert_eq!(read_frag(&fx.paths, &fx.frags[1]), new_draft);
+        } else {
+            assert_eq!(read_frag(&fx.paths, &fx.frags[i]), before_recover[i]);
+        }
+    }
+    // progress.log 只有 execute 写 f1 的那一行
+    let lines = progress_lines(&fx.root, &fx.batch_id);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("written") && lines[0].contains(&fx.frags[0]));
+    // f2 没有留下任何版本历史快照
+    assert!(history::list_versions(&fx.paths, &fx.frags[1])
+        .unwrap()
+        .is_empty());
+    // 批次仍未完成
+    let detail = replace_batch::batch_detail(&fx.root, &fx.batch_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applying);
+}
+
+/// P2-3：选中的命中替换后正文无变化——忽略大小写 Alpha→Alpha，原文
+/// `Alpha alpha`，只选第 0 处 → Err，磁盘不变、无批次；选两处 → Applied，
+/// 只统计真的改变正文的那 1 处
+#[test]
+fn selected_matches_with_no_change_are_not_written() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let fa = make_fragment(&paths, &sc, "Alpha alpha");
+    let before = read_frag(&paths, &fa);
+
+    // 忽略大小写：真实 preview 算出的两处命中里，第 0 处 Alpha→Alpha 不变
+    let options = replace_engine::MatchOptions {
+        query: "alpha".to_string(),
+        replacement: "Alpha".to_string(),
+        case_sensitive: false,
+        regex: false,
+    };
+    let plan = replace::preview(&root, &options, &replace_engine::ReplaceScope::All).unwrap();
+    assert_eq!(plan.matches.len(), 2);
+    assert_eq!(plan.matches[0].matched, "Alpha");
+    assert_eq!(plan.matches[0].replaced, "Alpha");
+    assert_eq!(plan.matches[1].matched, "alpha");
+
+    // 只选第 0 处：正文无变化 → Config，磁盘一字不动、无批次记录
+    let err = replace::execute(
+        &root,
+        &plan.plan_id,
+        &Selection::Matches {
+            ids: vec![format!("{fa}#0")],
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, story_studio_lib::error::StudioError::Config(ref m) if m.contains("无变化")),
+        "{err}"
+    );
+    assert_eq!(read_frag(&paths, &fa), before, "磁盘一字不动");
+    assert_no_batches(&root);
+
+    // 选两处：只有第 1 处（alpha → Alpha）真的改变正文
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    let ExecuteOutcome::Applied {
+        batch,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Applied，实际: {outcome:?}");
+    };
+    assert_eq!(batch.total_matches, 1, "只统计替换后正文会变的命中");
+    assert_eq!(changed_fragment_ids, vec![fa.clone()]);
+    assert_eq!(body_of(&read_frag(&paths, &fa)), "Alpha Alpha\n");
 }

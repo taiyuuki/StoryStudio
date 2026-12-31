@@ -15,6 +15,11 @@
 //!   progress.log     追加式进度日志：每写完 / 回滚一个片段追加一行并 fsync
 //! ```
 //!
+//! 入口（[`crate::replace::execute`]）按计划指纹预检之后，[`execute`] 构造
+//! 事务时会再次读盘，并按同一指纹逐片段复核：读到的内容不是预检通过的那
+//! 一份（预检与构造之间被外部换稿 / 读不到）→ 整批 [`ExecuteOutcome::Stale`]，
+//! 零写入、不建批次记录、不留版本历史。
+//!
 //! 事务顺序（[`execute`]）：
 //! 1. 建目录，写 `snapshots.json`（全部 before / after）→ fsync → 回读核对；
 //!    写 `manifest.json`（state = Applying）。任一步失败：零写入，不产生批次记录
@@ -30,7 +35,10 @@
 //! 进程崩溃只会停在 Applying：`list_batches` / `batch_detail` 读到 Applying 的
 //! 记录时按盘面重算每片段的真实状态（== after 写过、== before 未写、其它冲突），
 //! 界面据此显示「未完成」；[`recover`] 在写闸内按同一判定续做（Complete）或
-//! 回退（Rollback），遇冲突即停、一处不写。
+//! 回退（Rollback），遇冲突即停、一处不写。每个待写片段动手前还会重读核对
+//! （必须仍是分类时看到的内容）：恢复期间被外部改动的片段记为冲突、绝不
+//! 覆盖，也不给它留版本历史快照；已写片段如实记录，批次保持未完成、可在
+//! 历史里再次恢复。
 //!
 //! 撤销（[`undo`]）：只对 Applied 批次；对每个片段核对当前磁盘 == after，
 //! 全部一致才动手（当前内容留进版本历史，再写回 before），并记成一笔
@@ -179,7 +187,8 @@ pub enum ExecuteOutcome {
         batch: BatchSummary,
         changed_fragment_ids: Vec<String>,
     },
-    /// 预览后被选中的片段在盘上变了或不在原位置：一处都没写，列出变化的片段
+    /// 预览后被选中的片段在盘上变了或不在原位置（入口预检或事务构造时的
+    /// 指纹复核发现内容不是通过校验的那一份）：一处都没写，列出变化的片段
     Stale { changed_fragment_ids: Vec<String> },
     /// 写入过程出错，附带批次的真实状态：
     /// `RolledBack` = 已全部回滚、盘面未变；`FailedPartial` = 需人工恢复
@@ -674,7 +683,9 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
 
 /// 按计划执行批量替换（调用方持写闸，且已按指纹核对过计划）。
 ///
-/// 只写 `selection` 选中的命中所在的片段；每个片段只应用它被选中的命中。
+/// 只写 `selection` 选中的命中所在的片段；每个片段只应用它被选中的命中，
+/// 且只统计「替换后正文会变」的选中命中。构造事务时会按计划指纹再次复核
+/// 每个要写的片段：预检之后盘面被换稿 / 读不到 → 整批 `Stale`，零写入。
 /// 永远返回 `Ok(ExecuteOutcome)`——写入失败通过 `Failed` 如实报告，不伪装成功。
 pub fn execute(
     root: &Path,
@@ -706,8 +717,12 @@ pub fn execute(
         }
     }
 
-    // 写入范围：有选中命中、且替换后正文真的会变的片段（阅读序）
+    // 写入范围：选中的命中里替换后正文真的会变的片段（阅读序）。
+    // 读到的盘面必须仍是入口预检通过的那一份——预检与构造之间被外部换稿
+    // 的片段整批作废，一行都不写
     let mut pendings: Vec<PendingWrite> = Vec::new();
+    let mut stale: Vec<String> = Vec::new();
+    let mut read_nth = 0usize; // 走到读盘这一步的片段序号（1 起，阅读序）
     for pf in &plan.fragments {
         if !pf.changes {
             continue; // 正文不变的片段不写（nothing to do）
@@ -717,14 +732,39 @@ pub fn execute(
         };
         let mut matches: Vec<&PlanMatch> = matches.clone();
         matches.sort_by_key(|m| m.start); // 防御性按正文顺序排列
+
+        // 按所选子集核对：只有「替换后正文会变」的命中才算数，全部选中项
+        // 都原样替换（matched == replaced）的片段不写入、不计数
+        let changing = matches.iter().filter(|m| m.matched != m.replaced).count();
+        if changing == 0 {
+            continue;
+        }
         let Some(frag_path) = paths.file_for_id(&pf.fragment_id) else {
             return Err(StudioError::Config(format!(
                 "无效的片段 ID: {}",
                 pf.fragment_id
             )));
         };
-        let before = std::fs::read_to_string(&frag_path)
-            .map_err(|e| StudioError::Io(format!("读取片段 {} 失败: {e}", pf.fragment_id)))?;
+        read_nth += 1;
+        // 故障点：模拟「入口预检通过之后、事务构造读取之前」不守锁的外部
+        // 写者把该片段整体换成新稿
+        for fault in test_hooks::current_faults() {
+            if let test_hooks::Fault::SwapBeforePrepare { nth, content } = fault {
+                if nth == read_nth {
+                    let _ = std::fs::write(&frag_path, &content);
+                }
+            }
+        }
+        // 预检之后盘面可能已被换掉：按计划指纹复核，读不到同样按过期处理
+        // （预检刚通过，这里读不到说明内容变了）
+        let Ok(before) = std::fs::read_to_string(&frag_path) else {
+            stale.push(pf.fragment_id.clone());
+            continue;
+        };
+        if crate::replace_engine::content_fingerprint(&before) != pf.fingerprint {
+            stale.push(pf.fragment_id.clone());
+            continue;
+        }
         // 新文件内容 = frontmatter 前缀（分毫不动）++ 应用选中命中后的新正文
         let body = crate::fragment::fragment_body(&before);
         let offset = before.len() - body.len();
@@ -732,18 +772,28 @@ pub fn execute(
         let mut after = String::with_capacity(offset + after_body.len());
         after.push_str(&before[..offset]);
         after.push_str(&after_body);
+        if after == before {
+            continue; // 防御：正文仍无变化就不写
+        }
         pendings.push(PendingWrite {
             fragment_id: pf.fragment_id.clone(),
             scene_id: pf.scene_id.clone(),
             chapter_id: pf.chapter_id.clone(),
             chapter_title: pf.chapter_title.clone(),
-            match_count: matches.len(),
+            match_count: changing,
             before,
             after,
         });
     }
+    // 有任何片段在构造时发现内容不是通过校验的那一份：整批 Stale，
+    // 一行都没写、不建批次记录、不留版本历史
+    if !stale.is_empty() {
+        return Ok(ExecuteOutcome::Stale {
+            changed_fragment_ids: stale,
+        });
+    }
     if pendings.is_empty() {
-        return Err(StudioError::Config("没有选中任何会改变正文的匹配项".into()));
+        return Err(StudioError::Config("所选匹配项替换后正文无变化".into()));
     }
     let chapters = pendings
         .iter()
@@ -1005,7 +1055,11 @@ pub fn batch_detail(root: &Path, batch_id: &str) -> Result<BatchDetail, StudioEr
     })
 }
 
-/// 恢复未完成的批次（Applying / FailedPartial）：续做或回退（调用方持写闸）
+/// 恢复未完成的批次（Applying / FailedPartial）：续做或回退（调用方持写闸）。
+///
+/// 每个待写片段动手前都会重读核对（必须仍是分类时看到的内容）：恢复期间
+/// 被外部改动的片段记入 `Conflict`、绝不覆盖，也不给它留版本历史快照；
+/// 已写片段如实记录，批次保持未完成、可在历史里再次恢复。
 pub fn recover(
     root: &Path,
     batch_id: &str,
@@ -1094,12 +1148,41 @@ pub fn recover(
     let progress = dir.join("progress.log");
     let mut changed = Vec::new();
     let mut fail_message: Option<String> = None;
+    // 写入途中发现恢复期间被外部改动的片段（写前重读核对不通过）
+    let mut write_conflict: Option<FragmentConflict> = None;
+    let mut write_nth = 0usize; // 待写入片段的序号（1 起，按 Step::Write 顺序）
     for (i, step) in steps.into_iter().enumerate() {
         let fragment_id = manifest.fragments[i].fragment_id.clone();
         match step {
             Step::SkipWritten => manifest.fragments[i].status = FragmentBatchStatus::Written,
             Step::SkipUnwritten => manifest.fragments[i].status = FragmentBatchStatus::RolledBack,
             Step::Write { current, path } => {
+                write_nth += 1;
+                // 故障点：模拟「分类核对之后、恢复写入之前」不守锁的外部
+                // 写者把该片段整体换成新稿
+                for fault in test_hooks::current_faults() {
+                    if let test_hooks::Fault::SwapBeforeRecoverWrite { nth, content } = fault {
+                        if nth == write_nth {
+                            let _ = std::fs::write(&path, &content);
+                        }
+                    }
+                }
+                // 写前重读核对 == 分类时看到的内容：恢复期间被外部改动的
+                // 文件绝不覆盖，也不给它留版本历史快照；立即停止
+                let stopped_reason = match std::fs::read_to_string(&path) {
+                    Ok(c) if c == current => None,
+                    Ok(_) => Some("恢复期间被修改，与恢复开始时的内容不一致，未覆盖".to_string()),
+                    Err(e) => Some(format!("恢复期间读取失败（{e}），未覆盖")),
+                };
+                if let Some(reason) = stopped_reason {
+                    write_conflict = Some(FragmentConflict {
+                        fragment_id: fragment_id.clone(),
+                        scene_id: manifest.fragments[i].scene_id.clone(),
+                        chapter_title: manifest.fragments[i].chapter_title.clone(),
+                        reason,
+                    });
+                    break;
+                }
                 // 留底当前内容：恢复也是一次正文覆写，同样可回退
                 if let Err(e) = crate::history::snapshot_content(&paths, &fragment_id, &current) {
                     fail_message = Some(format!(
@@ -1147,6 +1230,22 @@ pub fn recover(
         .iter()
         .filter(|f| f.status == FragmentBatchStatus::Written)
         .count();
+    if let Some(conflict) = write_conflict {
+        // 已写片段的记录与盘面保持一致后如实报告：外部新稿一字未动，批次
+        // 仍未完成，可在历史里再次恢复
+        let _ = write_manifest(root, &dir, &manifest);
+        let action_word = match action {
+            RecoverAction::Complete => "续做",
+            RecoverAction::Rollback => "回退",
+        };
+        return Ok(RecoverOutcome::Conflict {
+            conflicts: vec![conflict],
+            message: format!(
+                "已{action_word} {} 个片段后停止，批次仍未完成，可在历史里再次恢复",
+                changed.len()
+            ),
+        });
+    }
     if fail_message.is_none() {
         manifest.summary.state = match action {
             RecoverAction::Complete => BatchState::Applied,
@@ -1440,6 +1539,14 @@ pub mod test_hooks {
         /// 第 n 个（1 起）片段写入后，立刻把它改成别的内容
         /// （模拟不守锁的外部编辑器与写入竞速）
         TamperAfterWrite { nth: usize },
+        /// 「入口预检通过之后、事务构造读取之前」，第 n 个（1 起，按阅读序
+        /// 走到读盘这一步的片段计）片段文件被不守锁的外部写者**整体换成
+        /// content**（模拟预检与构造之间换入新稿；验证事务按计划指纹复核）
+        SwapBeforePrepare { nth: usize, content: String },
+        /// 「恢复分类核对之后、写入之前」，第 n 个（1 起，按 Step::Write 的
+        /// 顺序计）片段文件被不守锁的外部写者**整体换成 content**
+        /// （模拟恢复期间换稿；验证恢复写入前的重读核对）
+        SwapBeforeRecoverWrite { nth: usize, content: String },
     }
 
     thread_local! {
