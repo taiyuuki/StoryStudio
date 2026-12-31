@@ -1711,3 +1711,191 @@ fn set_dir_writable(dir: &std::path::Path) {
     perms.set_mode(0o755);
     let _ = std::fs::set_permissions(dir, perms);
 }
+
+/// 保全副本随批次记录持久（命令层）：崩溃后续做遇换回失败 → 回执的 batch、
+/// `replace_batches` 行、`replace_batch_detail` 三处带同一份副本记录；`path`
+/// 是相对项目根的路径（拼上 root 直接读到副本内容）、`absolutePath` 指向同一
+/// 文件、note 含人工核对提示；反复重读（进度重算）不覆盖；不自动写回
+#[cfg(unix)]
+#[test]
+fn preserved_copy_recorded_in_receipt_list_and_detail_through_commands() {
+    let _serial = lock();
+    let (_dir, paths, root, ids, befores, plan_id) = crash_project("保全副本·命令层");
+    let (summary, _, _) = expect_failed(execute_with_fault(
+        root.clone(),
+        plan_id,
+        test_hooks::Fault::CrashAfterWrites { nth: 1 },
+    ));
+    let external = befores[1].replace("旧名二。", "李明月在屋内。");
+    let target = paths.file_for_id(&ids[1]).unwrap();
+    let frags = paths.fragments_dir();
+    let hook_target = target.clone();
+    let hook_external = external.clone();
+    let hook_frags = frags.clone();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_hits = hits.clone();
+    let outcome = recover_with_commit_hook(
+        root.clone(),
+        summary.id.clone(),
+        RecoverAction::Complete,
+        move |path, stage| {
+            if path != hook_target || stage != Stage::BeforeSwap {
+                return;
+            }
+            let n = hook_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n == 1 {
+                let tmp = hook_target.with_extension("external-new");
+                std::fs::write(&tmp, &hook_external).unwrap();
+                std::fs::rename(&tmp, &hook_target).unwrap();
+            } else if n == 2 {
+                set_dir_readonly(&hook_frags);
+            }
+        },
+    );
+    set_dir_writable(&frags);
+    let RecoverOutcome::Failed {
+        batch: Some(receipt),
+        message,
+        ..
+    } = outcome
+    else {
+        panic!("换回失败必须明确报告失败并带批次，实际：{outcome:?}")
+    };
+    assert!(message.contains("需人工处理"), "{message}");
+
+    // 回执里的批次：恰一份副本，对应第 2 个片段
+    assert_eq!(receipt.preserved_copies.len(), 1, "{receipt:?}");
+    let copy = receipt.preserved_copies[0].clone();
+    assert_eq!(copy.fragment_id, ids[1]);
+    assert!(
+        !copy.path.starts_with('/'),
+        "项目内的副本记相对路径：{}",
+        copy.path
+    );
+    assert!(
+        copy.path.starts_with(".novelstudio/replace/raced/"),
+        "副本落在正常保全目录：{}",
+        copy.path
+    );
+    assert!(copy.note.contains("人工核对"), "{}", copy.note);
+    // 相对路径拼上项目根 == 绝对路径，且文件内容就是外部新稿（未被改动）
+    let by_rel = root.join(&copy.path);
+    assert_eq!(by_rel.display().to_string(), copy.absolute_path);
+    assert_eq!(std::fs::read_to_string(&by_rel).unwrap(), external);
+    // 盘面：片段是我们的内容（换回失败），外部稿只存在于副本 —— 未自动写回
+    assert_eq!(
+        read_frag(&paths, &ids[1]),
+        befores[1].replace("旧名二。", "新名二。")
+    );
+
+    // 列表行与详情：与回执一致；反复重读（每次都走进度重算）不被覆盖
+    for _ in 0..3 {
+        let batches = block(commands::replace_batches(root.display().to_string())).unwrap();
+        let row = batches
+            .iter()
+            .find(|b| b.id == receipt.id)
+            .expect("列表里有本批次");
+        assert_eq!(row.preserved_copies, receipt.preserved_copies);
+        let detail = block(commands::replace_batch_detail(
+            root.display().to_string(),
+            receipt.id.clone(),
+        ))
+        .unwrap();
+        assert_eq!(detail.summary.preserved_copies, receipt.preserved_copies);
+        assert_eq!(detail.summary.state, BatchState::Applying, "批次仍未完成");
+    }
+    // 清单 JSON 里确实落了盘（不是只在内存里）
+    let manifest = std::fs::read_to_string(
+        root.join(".novelstudio/replace/batches")
+            .join(&receipt.id)
+            .join("manifest.json"),
+    )
+    .unwrap();
+    assert!(manifest.contains("\"preservedCopies\""), "{manifest}");
+    assert!(manifest.contains(&copy.path), "{manifest}");
+}
+
+/// 多份副本（命令层）：同一未完成批次两次续做各遇一次换回失败 → 两份副本
+/// 追加进同一批次记录（按产生顺序 f2、f3），各自路径都能读到对应的外部稿
+#[cfg(unix)]
+#[test]
+fn two_preserved_copies_accumulate_in_one_batch_through_commands() {
+    let _serial = lock();
+    let (_dir, paths, root, ids, befores, plan_id) = crash_project("保全副本·多份");
+    let (summary, _, _) = expect_failed(execute_with_fault(
+        root.clone(),
+        plan_id,
+        test_hooks::Fault::CrashAfterWrites { nth: 1 },
+    ));
+    let frags = paths.fragments_dir();
+    let externals: Vec<String> = vec![
+        befores[1].replace("旧名二。", "李明月在屋内。"),
+        befores[2].replace("旧名三。", "柳如烟在廊下。"),
+    ];
+    let targets: Vec<PathBuf> = ids[1..3]
+        .iter()
+        .map(|id| paths.file_for_id(id).unwrap())
+        .collect();
+    // 两次续做：第 k 次在第 k+1 个片段上先外部保存，再在换回时把目录设为只读
+    for k in 0..2 {
+        let hook_target = targets[k].clone();
+        let hook_external = externals[k].clone();
+        let hook_frags = frags.clone();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_hits = hits.clone();
+        let outcome = recover_with_commit_hook(
+            root.clone(),
+            summary.id.clone(),
+            RecoverAction::Complete,
+            move |path, stage| {
+                if path != hook_target || stage != Stage::BeforeSwap {
+                    return;
+                }
+                let n = hook_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let tmp = hook_target.with_extension("external-new");
+                    std::fs::write(&tmp, &hook_external).unwrap();
+                    std::fs::rename(&tmp, &hook_target).unwrap();
+                } else if n == 2 {
+                    set_dir_readonly(&hook_frags);
+                }
+            },
+        );
+        set_dir_writable(&frags);
+        let RecoverOutcome::Failed {
+            changed_fragment_ids,
+            ..
+        } = outcome
+        else {
+            panic!("第 {} 次续做应报换回失败，实际：{outcome:?}", k + 1)
+        };
+        assert_eq!(
+            changed_fragment_ids,
+            ids[k + 1..k + 2],
+            "第 {} 次只改写了一个片段",
+            k + 1
+        );
+    }
+    let detail = block(commands::replace_batch_detail(
+        root.display().to_string(),
+        summary.id.clone(),
+    ))
+    .unwrap();
+    let copies = &detail.summary.preserved_copies;
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    assert_eq!(copies[0].fragment_id, ids[1]);
+    assert_eq!(copies[1].fragment_id, ids[2]);
+    for (copy, external) in copies.iter().zip(&externals) {
+        assert_eq!(
+            std::fs::read_to_string(root.join(&copy.path)).unwrap(),
+            *external
+        );
+    }
+    assert_ne!(copies[0].path, copies[1].path, "两份副本各有自己的路径");
+    let batches = block(commands::replace_batches(root.display().to_string())).unwrap();
+    let row = batches
+        .iter()
+        .find(|b| b.id == summary.id)
+        .expect("列表里有本批次");
+    assert_eq!(row.preserved_copies.len(), 2);
+}

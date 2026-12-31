@@ -5402,6 +5402,64 @@ fn legacy_manifest_without_preserved_field_reads_empty() {
     assert!(json.contains("\"preservedCopies\":[]"), "{json}");
 }
 
+/// 清单的 `preserved` 是权威记录，摘要里的 `preservedCopies` 只是写时同步出的
+/// 一份拷贝：两者不一致（清单被外部工具改写、或由别的版本写出）时，列表行与
+/// 详情一律以 `preserved` 为准（读时回填）——两个方向都钉住
+#[test]
+fn manifest_preserved_field_is_authoritative_over_stale_summary() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let summary = |copies: &str| {
+        format!(
+            r#"{{"id":"b-123-46","kind":"replace","createdMs":1,"finishedMs":2,"state":"rolledBack","options":{{"query":"旧","replacement":"新","caseSensitive":false,"regex":false}},"scope":{{"kind":"all"}},"totalMatches":1,"totalFragments":1,"writtenFragments":0,"chapters":1,"message":null,"undoneBy":null,"undoes":null,"preservedCopies":{copies}}}"#
+        )
+    };
+    let fragments = format!(
+        r#"[{{"fragmentId":"{f1}","sceneId":"sc_01","chapterId":"ch_01","chapterTitle":"第一章","matchCount":1,"status":"conflict"}}]"#
+    );
+    let copy = format!(
+        r#"{{"fragmentId":"{f1}","path":".novelstudio/replace/raced/{f1}.md.1.0.md","absolutePath":"/elsewhere/.novelstudio/replace/raced/{f1}.md.1.0.md","note":"人工核对"}}"#
+    );
+    let manifest_dir = batches_root(&root).join("b-123-46");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+
+    // 方向一：摘要里的列表过期（空），清单 preserved 有一条 → 读到那一条
+    std::fs::write(
+        manifest_dir.join("manifest.json"),
+        format!(
+            r#"{{"summary":{},"fragments":{fragments},"preserved":[{copy}]}}"#,
+            summary("[]")
+        ),
+    )
+    .unwrap();
+    let rows = replace::list_batches(&root).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].preserved_copies.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].preserved_copies[0].path,
+        format!(".novelstudio/replace/raced/{f1}.md.1.0.md")
+    );
+    assert_eq!(rows[0].preserved_copies[0].note, "人工核对");
+    let detail = replace::batch_detail(&root, "b-123-46").unwrap();
+    assert_eq!(detail.summary.preserved_copies, rows[0].preserved_copies);
+
+    // 方向二：清单 preserved 为空，摘要里残留一条 → 以清单为准，空
+    std::fs::write(
+        manifest_dir.join("manifest.json"),
+        format!(
+            r#"{{"summary":{},"fragments":{fragments},"preserved":[]}}"#,
+            summary(&format!("[{copy}]"))
+        ),
+    )
+    .unwrap();
+    let rows = replace::list_batches(&root).unwrap();
+    assert!(rows[0].preserved_copies.is_empty(), "清单为权威：{rows:?}");
+    let detail = replace::batch_detail(&root, "b-123-46").unwrap();
+    assert!(detail.summary.preserved_copies.is_empty());
+}
+
 /// 重开项目（一）：重新 list_batches + batch_detail（都从盘读）+ 副本内容
 /// 仍可读；重开项目（二）：把整个项目目录拷到另一个位置后读，记录的路径
 /// 仍是相对路径，在新位置直接定位到同一份内容
