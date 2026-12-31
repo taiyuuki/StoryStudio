@@ -25,11 +25,17 @@
 //!
 //! 契约（接口冻结）：类型字段不得增删改名，函数签名不变。
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use story_project_format::{FragmentFile, ProjectPaths, StructureFile};
 
 use crate::error::StudioError;
+use crate::journal;
+use crate::scene_index::load_volumes;
 
 /// 上下文窗（每个匹配项前后各取的字符数，与全书检索同宽）
 pub const CONTEXT_CHARS: usize = 40;
@@ -189,8 +195,12 @@ pub fn preview(
     options: &MatchOptions,
     scope: &ReplaceScope,
 ) -> Result<ReplacePlan, StudioError> {
-    let _ = (root, options, scope);
-    Err(StudioError::Config("契约桩：待任务 A 实现".into()))
+    // 进程内递增序号保证 `p-<毫秒>-<序号>` 在同进程内唯一（毫秒可能重复，
+    // 序号不会）；登记由调用方（crate::replace）负责，这里只生成
+    static PLAN_SEQ: AtomicU64 = AtomicU64::new(0);
+    let now = journal::now_ms();
+    let plan_id = format!("p-{now}-{}", PLAN_SEQ.fetch_add(1, Ordering::Relaxed));
+    build_plan(root, options, scope, plan_id, now)
 }
 
 /// 计算计划但不登记（给定 `plan_id` 与时间；测试与事务层重算用）
@@ -201,8 +211,407 @@ pub fn plan_with_id(
     plan_id: &str,
     created_ms: u64,
 ) -> Result<ReplacePlan, StudioError> {
-    let _ = (root, options, scope, plan_id, created_ms);
-    Err(StudioError::Config("契约桩：待任务 A 实现".into()))
+    build_plan(root, options, scope, plan_id.to_string(), created_ms)
+}
+
+// ============================================================================
+// 实现
+// ============================================================================
+
+/// 预览的核心：条件编译 → 范围校验 → 按阅读序扫一遍 → 汇总。
+/// `preview` / `plan_with_id` 是同一份实现，只差 `plan_id` / `created_ms` 的来源
+fn build_plan(
+    root: &Path,
+    options: &MatchOptions,
+    scope: &ReplaceScope,
+    plan_id: String,
+    created_ms: u64,
+) -> Result<ReplacePlan, StudioError> {
+    // 查找内容按 trim 后解释（与全书检索同口径）：纯空白视为无效
+    let query = options.query.trim();
+    if query.is_empty() {
+        return Err(StudioError::Config("查找内容不能为空".into()));
+    }
+
+    // 两种模式都走 regex 引擎：`(?m)` 打开多行（^ $ 匹配每行边界），跨行由
+    // 表达式自己用 (?s)；大小写不敏感加 `(?i)`——引擎内部做 Unicode 简单大小写
+    // 折叠，定位在原文上，不会像 `to_lowercase` 那样因折叠改变字节长度而串位
+    let mut pattern = String::from("(?m)");
+    if !options.case_sensitive {
+        pattern.push_str("(?i)");
+    }
+    if options.regex {
+        pattern.push_str(query);
+    } else {
+        // 普通文本按字面转义：用户输入里的 . * $ 等不解释
+        pattern.push_str(&regex::escape(query));
+    }
+    let re =
+        Regex::new(&pattern).map_err(|e| StudioError::Config(format!("正则表达式无效：{e}")))?;
+
+    let paths = ProjectPaths::new(root);
+    let structure = load_structure_for_replace(&paths)?;
+    // 卷归属与审稿工作台同口径（chapters.toml 的 volume_order + outline.toml 卷名）；
+    // 卷数据损坏只影响卷号归零（同 build_scene_index 的宽容语义），预览不因此失败
+    let mut volume_warnings = Vec::new();
+    let (volumes, chapter_volumes) = load_volumes(&paths, &mut volume_warnings);
+    validate_scope(&structure, &chapter_volumes, scope)?;
+
+    let mut plan = ReplacePlan {
+        plan_id,
+        project_root: root.display().to_string(),
+        book_id: structure.book.id.clone(),
+        created_ms,
+        options: options.clone(),
+        scope: scope.clone(),
+        summary: PlanSummary::default(),
+        fragments: Vec::new(),
+        matches: Vec::new(),
+        unreadable: Vec::new(),
+        plan_hash: String::new(),
+    };
+
+    // 严格按阅读序扫一遍：book.chapters → chapter.scenes → scene.fragments。
+    // 章号 / 场景号只对结构表里存在的条目编号（同 review.rs），且不受范围影响
+    // ——范围命中的片段仍要带上它在全书里的真实位置
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut chapter_no = 0usize;
+    for ch_id in &structure.book.chapters {
+        let Some(chapter) = structure.chapter.get(ch_id) else {
+            continue;
+        };
+        chapter_no += 1;
+        let volume_order = chapter_volumes.get(ch_id).copied().unwrap_or(0);
+        if !scope_covers_chapter(scope, ch_id, volume_order) {
+            continue;
+        }
+        let volume_name = volumes
+            .iter()
+            .find(|v| v.order == volume_order)
+            .map(|v| v.name.clone());
+        let mut scene_no = 0usize;
+        for sc_id in &chapter.scenes {
+            let Some(scene) = structure.scene.get(sc_id) else {
+                continue;
+            };
+            scene_no += 1;
+            if !scope_covers_scene(scope, sc_id) {
+                continue;
+            }
+            for fid in &scene.fragments {
+                // 同一片段挂在多个场景时只在首见处处理一次（执行也只写一次）
+                if !seen.insert(fid.as_str()) {
+                    continue;
+                }
+                scan_fragment(
+                    &paths,
+                    &re,
+                    options,
+                    fid,
+                    sc_id,
+                    scene.title.clone(),
+                    scene_no,
+                    ch_id,
+                    &chapter.title,
+                    chapter_no,
+                    volume_order,
+                    volume_name.clone(),
+                    &mut plan,
+                )?;
+            }
+        }
+    }
+
+    plan.summary = summarize(&plan.fragments, &plan.matches, &plan.unreadable);
+    plan.plan_hash = compute_plan_hash(
+        options,
+        scope,
+        &plan.fragments,
+        &plan.matches,
+        &plan.unreadable,
+    );
+    Ok(plan)
+}
+
+/// 读 structure.toml（必须存在且可解析）——两步失败都是 `Config`：
+/// 预览是用户动作，缺结构应作为「配置不对」反馈，而不是 IO 故障
+fn load_structure_for_replace(paths: &ProjectPaths) -> Result<StructureFile, StudioError> {
+    let content = std::fs::read_to_string(paths.structure_toml())
+        .map_err(|e| StudioError::Config(format!("读取 structure.toml 失败：{e}")))?;
+    StructureFile::from_toml_str(&content)
+        .map_err(|e| StudioError::Config(format!("structure.toml 解析失败：{e}")))
+}
+
+/// 范围校验：指向不存在的章 / 场景 / 卷立即报错，让用户改条件而不是拿到
+/// 一份「扫了 0 个片段」的空计划（那更像是全书没有命中，容易误执行）
+fn validate_scope(
+    structure: &StructureFile,
+    chapter_volumes: &BTreeMap<String, u32>,
+    scope: &ReplaceScope,
+) -> Result<(), StudioError> {
+    match scope {
+        ReplaceScope::All => Ok(()),
+        ReplaceScope::Chapter { id } => {
+            // 阅读序里有它且定义存在，才算「存在」（只登记没定义的章扫不出内容）
+            let exists = structure.book.chapters.iter().any(|c| c == id)
+                && structure.chapter.contains_key(id);
+            if exists {
+                Ok(())
+            } else {
+                Err(StudioError::Config(format!("章节不存在：{id}")))
+            }
+        }
+        ReplaceScope::Scene { id } => {
+            // 场景必须挂在阅读序的已定义章节下；孤悬（没挂进任何章）扫不到
+            let exists = structure
+                .book
+                .chapters
+                .iter()
+                .filter_map(|ch_id| structure.chapter.get(ch_id))
+                .any(|ch| {
+                    ch.scenes
+                        .iter()
+                        .any(|sc| sc == id && structure.scene.contains_key(sc))
+                });
+            if exists {
+                Ok(())
+            } else {
+                Err(StudioError::Config(format!("场景不存在：{id}")))
+            }
+        }
+        ReplaceScope::Volume { order } => {
+            let exists = structure.book.chapters.iter().any(|ch_id| {
+                structure.chapter.contains_key(ch_id)
+                    && chapter_volumes.get(ch_id).copied().unwrap_or(0) == *order
+            });
+            if exists {
+                Ok(())
+            } else if *order == 0 {
+                Err(StudioError::Config("卷不存在：未分卷（order 0）".into()))
+            } else {
+                Err(StudioError::Config(format!("卷不存在：第 {order} 卷")))
+            }
+        }
+    }
+}
+
+fn scope_covers_chapter(scope: &ReplaceScope, chapter_id: &str, volume_order: u32) -> bool {
+    match scope {
+        ReplaceScope::All => true,
+        ReplaceScope::Volume { order } => volume_order == *order,
+        ReplaceScope::Chapter { id } => id == chapter_id,
+        ReplaceScope::Scene { .. } => true,
+    }
+}
+
+fn scope_covers_scene(scope: &ReplaceScope, scene_id: &str) -> bool {
+    match scope {
+        ReplaceScope::Scene { id } => id == scene_id,
+        _ => true,
+    }
+}
+
+/// 扫一个片段：读文件 → 校验 → 在正文上找全部命中 → 算 `changes`。
+/// 无法处理的片段进 `unreadable` 并附原因，绝不进 `fragments` / `matches`
+#[allow(clippy::too_many_arguments)]
+fn scan_fragment(
+    paths: &ProjectPaths,
+    re: &Regex,
+    options: &MatchOptions,
+    fragment_id: &str,
+    scene_id: &str,
+    scene_title: Option<String>,
+    scene_no: usize,
+    chapter_id: &str,
+    chapter_title: &str,
+    chapter_no: usize,
+    volume_order: u32,
+    volume_name: Option<String>,
+    plan: &mut ReplacePlan,
+) -> Result<(), StudioError> {
+    let mut unreadable = |reason: String| {
+        plan.unreadable.push(UnreadableFragment {
+            fragment_id: fragment_id.to_string(),
+            scene_id: scene_id.to_string(),
+            chapter_id: chapter_id.to_string(),
+            reason,
+        })
+    };
+
+    // ID 前缀决定路径；推导不出路径的 ID 无法定位文件（结构里的脏数据）
+    let Some(path) = paths.file_for_id(fragment_id) else {
+        unreadable("无效的片段 ID".into());
+        return Ok(());
+    };
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            unreadable("片段文件不存在".into());
+            return Ok(());
+        }
+        Err(e) => {
+            unreadable(format!("读取片段文件失败：{e}"));
+            return Ok(());
+        }
+    };
+    // 解析只做校验（frontmatter 合法、id 与文件名一致）；正文口径用
+    // `fragment_body`——它是文件内容的后缀切片，frontmatter 永不参与匹配，
+    // 命中区间相对正文（即该切片）计算
+    if let Err(e) = FragmentFile::parse_with_filename_check(&content, fragment_id) {
+        unreadable(format!("片段文件解析失败：{e}"));
+        return Ok(());
+    }
+    let body = crate::fragment::fragment_body(&content);
+
+    // 只扫原文一遍；零长度命中立即失败（会让批量替换变成批量插入，必须挡在计划外）
+    let mut plan_matches: Vec<PlanMatch> = Vec::new();
+    for caps in re.captures_iter(body) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        if m.start() == m.end() {
+            return Err(StudioError::Config(
+                "正则表达式能匹配空内容，请修改表达式（例如把 * 换成 +）".into(),
+            ));
+        }
+        let replaced = if options.regex {
+            // 正则模式展开 `$1` / `${name}` / `$$`（regex 库的替换语法）
+            let mut expanded = String::new();
+            caps.expand(&options.replacement, &mut expanded);
+            expanded
+        } else {
+            // 普通文本按字面：替换内容里的 `$` 就是 `$`
+            options.replacement.clone()
+        };
+        plan_matches.push(PlanMatch {
+            id: format!("{fragment_id}#{}", plan_matches.len()),
+            fragment_id: fragment_id.to_string(),
+            ordinal: plan_matches.len(),
+            start: m.start(),
+            end: m.end(),
+            matched: m.as_str().to_string(),
+            replaced,
+            context_before: context_before(body, m.start()),
+            context_after: context_after(body, m.end()),
+        });
+    }
+    if plan_matches.is_empty() {
+        return Ok(());
+    }
+
+    // 应用全部命中后的正文（同一遍区间拼接，结果里再出现查找文本不会重替换）；
+    // 与原正文完全相同 = 替换没有效果，不进入写入范围
+    let refs: Vec<&PlanMatch> = plan_matches.iter().collect();
+    let new_body = apply_matches(body, &refs)?;
+    let changes = new_body != body;
+
+    // 指纹覆盖整个片段文件（含 frontmatter）：执行前按它核对「内容没变过」
+    let fingerprint = content_fingerprint(&content);
+    let match_count = plan_matches.len();
+    plan.fragments.push(PlanFragment {
+        fragment_id: fragment_id.to_string(),
+        scene_id: scene_id.to_string(),
+        scene_title,
+        scene_no,
+        chapter_id: chapter_id.to_string(),
+        chapter_title: chapter_title.to_string(),
+        chapter_no,
+        volume_order,
+        volume_name,
+        fingerprint,
+        match_count,
+        changes,
+    });
+    plan.matches.extend(plan_matches);
+    Ok(())
+}
+
+/// 命中前至多 [`CONTEXT_CHARS`] 个**字符**（按字符数切，避免切坏多字节字符）
+fn context_before(body: &str, start: usize) -> String {
+    let prefix = &body[..start];
+    // 倒数第 CONTEXT_CHARS 个字符的字节起点；不足时从头取
+    let from = prefix
+        .char_indices()
+        .rev()
+        .nth(CONTEXT_CHARS - 1)
+        .map_or(0, |(i, _)| i);
+    prefix[from..].to_string()
+}
+
+/// 命中后至多 [`CONTEXT_CHARS`] 个字符
+fn context_after(body: &str, end: usize) -> String {
+    let suffix = &body[end..];
+    // 第 CONTEXT_CHARS + 1 个字符的字节起点即截断点；不足时取到结尾
+    let len = suffix
+        .char_indices()
+        .nth(CONTEXT_CHARS)
+        .map_or(suffix.len(), |(i, _)| i);
+    suffix[..len].to_string()
+}
+
+/// 总览计数。涉及面（场景 / 章节 / 卷）按**有命中的片段**所属去重——
+/// 没有命中的部分对替换计划没有意义
+fn summarize(
+    fragments: &[PlanFragment],
+    matches: &[PlanMatch],
+    unreadable: &[UnreadableFragment],
+) -> PlanSummary {
+    let scenes: HashSet<&str> = fragments.iter().map(|f| f.scene_id.as_str()).collect();
+    let chapters: HashSet<&str> = fragments.iter().map(|f| f.chapter_id.as_str()).collect();
+    // 卷按 volume_order 去重：order 0（未分卷）也算一个
+    let volumes: HashSet<u32> = fragments.iter().map(|f| f.volume_order).collect();
+    PlanSummary {
+        total_matches: matches.len(),
+        matched_fragments: fragments.len(),
+        changed_fragments: fragments.iter().filter(|f| f.changes).count(),
+        scenes: scenes.len(),
+        chapters: chapters.len(),
+        volumes: volumes.len(),
+        unchanged_fragments: fragments.iter().filter(|f| !f.changes).count(),
+        unreadable_fragments: unreadable.len(),
+    }
+}
+
+/// 计划指纹的规范化输入：条件、范围、各片段指纹与命中区间、无法处理清单。
+///
+/// 覆盖「同一内容重算恒同、任何一处变化必不同」所需的全部字段——匹配原文与
+/// 替换文本由（条件 + 指纹 + 区间）唯一决定，不必重复进摘要；片段正文变化会
+/// 改变指纹，条件变化直接进摘要。行式拼接 + FNV-128（[`content_fingerprint`]）
+/// 足够做「变没变」的判定，不作安全用途
+fn compute_plan_hash(
+    options: &MatchOptions,
+    scope: &ReplaceScope,
+    fragments: &[PlanFragment],
+    matches: &[PlanMatch],
+    unreadable: &[UnreadableFragment],
+) -> String {
+    let mut input = String::from("replace-plan/1\n");
+    input.push_str(&format!("query={}\n", options.query));
+    input.push_str(&format!("replacement={}\n", options.replacement));
+    input.push_str(&format!("case_sensitive={}\n", options.case_sensitive));
+    input.push_str(&format!("regex={}\n", options.regex));
+    match scope {
+        ReplaceScope::All => input.push_str("scope=all\n"),
+        ReplaceScope::Volume { order } => input.push_str(&format!("scope=volume:{order}\n")),
+        ReplaceScope::Chapter { id } => input.push_str(&format!("scope=chapter:{id}\n")),
+        ReplaceScope::Scene { id } => input.push_str(&format!("scope=scene:{id}\n")),
+    }
+    for f in fragments {
+        input.push_str(&format!(
+            "fragment:{}:{}:{}\n",
+            f.fragment_id, f.fingerprint, f.match_count
+        ));
+    }
+    for m in matches {
+        input.push_str(&format!(
+            "match:{}:{}:{}:{}\n",
+            m.fragment_id, m.ordinal, m.start, m.end
+        ));
+    }
+    for u in unreadable {
+        input.push_str(&format!("unreadable:{}\n", u.fragment_id));
+    }
+    content_fingerprint(&input)
 }
 
 /// 内容指纹：两个不同种子的 FNV-1a 64 位拼成 128 位小写十六进制
@@ -242,4 +651,120 @@ pub fn apply_matches(body: &str, matches: &[&PlanMatch]) -> Result<String, Studi
     }
     out.push_str(&body[cursor..]);
     Ok(out)
+}
+
+// ============================================================================
+// Tests — apply_matches 是执行阶段改写正文的最后一道区间防线（单元测试钉住）
+// ============================================================================
+
+#[cfg(test)]
+mod apply_matches_tests {
+    use super::*;
+
+    /// 造一条区间命中（`matched` / 上下文不参与区间替换，置空即可）
+    fn m(start: usize, end: usize, replaced: &str) -> PlanMatch {
+        PlanMatch {
+            id: format!("f_0001#{start}"),
+            fragment_id: "f_0001".into(),
+            ordinal: 0,
+            start,
+            end,
+            matched: String::new(),
+            replaced: replaced.into(),
+            context_before: String::new(),
+            context_after: String::new(),
+        }
+    }
+
+    /// 空切片：原文返回（没有命中就一个字都不动）
+    #[test]
+    fn empty_matches_returns_body_unchanged() {
+        let body = "林风推开门。\n";
+        assert_eq!(apply_matches(body, &[]).unwrap(), body);
+    }
+
+    /// 多处命中按序拼接：区间之间的原文、替换文本、尾部都各就各位
+    /// （汉字 3 字节：三处「林风」各占 6 字节）
+    #[test]
+    fn applies_matches_in_order() {
+        let body = "林风走过来，林风坐下，林风笑了。";
+        let m0 = m(0, 6, "阿远");
+        let m1 = m(18, 24, "阿远");
+        let m2 = m(33, 39, "阿远");
+        let out = apply_matches(body, &[&m0, &m1, &m2]).unwrap();
+        assert_eq!(out, "阿远走过来，阿远坐下，阿远笑了。");
+    }
+
+    /// 替换文本包含原查找文本：单遍区间拼接，结果里再次出现的查找文本
+    /// 不会被重复替换（否则「林风」→「林风少爷」会无限膨胀）
+    #[test]
+    fn replacement_containing_query_is_not_re_replaced() {
+        let body = "林风来了";
+        let m0 = m(0, 6, "林风少爷");
+        let out = apply_matches(body, &[&m0]).unwrap();
+        assert_eq!(out, "林风少爷来了");
+        assert_eq!(out.matches("林风少爷").count(), 1);
+    }
+
+    /// 区间越界（端点超出正文长度）报错而不是 panic
+    #[test]
+    fn rejects_out_of_range() {
+        let body = "林风";
+        let m0 = m(3, 9, "x");
+        assert!(apply_matches(body, &[&m0]).is_err());
+        let m1 = m(0, 7, "x");
+        assert!(apply_matches(body, &[&m1]).is_err());
+    }
+
+    /// 非字符边界（落在多字节字符中间）报错——偏移必须是原文上的字符边界
+    #[test]
+    fn rejects_non_char_boundary() {
+        let body = "林风"; // 「林」占 0..3 字节，1 是它的字节中间
+        let m0 = m(1, 3, "x");
+        assert!(apply_matches(body, &[&m0]).is_err());
+        let m1 = m(0, 2, "x");
+        assert!(apply_matches(body, &[&m1]).is_err());
+    }
+
+    /// 乱序（后一条起点落在已消费区间之前）与重叠都报错：
+    /// 计划由引擎按正文顺序产出，这里只兜底防串改（用 ASCII 正文让字节
+    /// 偏移一眼可核对，错误原因不会混入「非字符边界」）
+    #[test]
+    fn rejects_disorder_and_overlap() {
+        let body = "abcde";
+        let disordered = [m(3, 4, "Y"), m(0, 1, "X")];
+        assert!(apply_matches(body, &disordered.iter().collect::<Vec<_>>()).is_err());
+        let overlapped = [m(0, 2, "X"), m(1, 3, "Y")];
+        assert!(apply_matches(body, &overlapped.iter().collect::<Vec<_>>()).is_err());
+        let inside = [m(0, 2, "X"), m(1, 2, "Y")];
+        assert!(apply_matches(body, &inside.iter().collect::<Vec<_>>()).is_err());
+    }
+
+    /// 相邻（不重叠）命中是合法的：前一条的 end == 后一条的 start
+    #[test]
+    fn accepts_adjacent_matches() {
+        let body = "甲乙丙";
+        let adjacent = [m(0, 3, "X"), m(3, 6, "Y")];
+        let out = apply_matches(body, &adjacent.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(out, "XY丙");
+    }
+
+    /// 上下文窗按字符数截取，不切坏多字节字符
+    #[test]
+    fn context_windows_take_chars_not_bytes() {
+        // 「林」3 字节：命中前的 40 字符窗取自整段前缀
+        let body = format!("{}林风{}", "前".repeat(50), "后".repeat(50));
+        let start = 50 * 3;
+        let end = start + 6;
+        let before = context_before(&body, start);
+        let after = context_after(&body, end);
+        assert_eq!(before.chars().count(), CONTEXT_CHARS);
+        assert_eq!(after.chars().count(), CONTEXT_CHARS);
+        assert_eq!(before, "前".repeat(CONTEXT_CHARS));
+        assert_eq!(after, "后".repeat(CONTEXT_CHARS));
+
+        // 不足 40 字符时取全部
+        assert_eq!(context_before("短的", 6), "短的");
+        assert_eq!(context_after("短的", 0), "短的");
+    }
 }

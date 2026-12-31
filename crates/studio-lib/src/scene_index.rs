@@ -397,7 +397,10 @@ fn read_optional_toml<T: serde::de::DeserializeOwned>(
 /// 卷与章 → 卷映射。读取 outline.toml 的卷与 chapters.toml 的 `chapter_id` /
 /// `volume_order`；遗留卷副本用 `unify_volumes` 在内存里对齐，**不落盘**
 /// （迁移落盘是 `load_chapters_unified` 的事，只读查询不该顺手改项目文件）。
-fn load_volumes(
+///
+/// `pub(crate)`：全书查找替换的预览引擎（`replace_engine`）取同一口径的
+/// 卷归属与卷名，避免两处各读一份 chapters.toml / outline.toml。
+pub(crate) fn load_volumes(
     paths: &ProjectPaths,
     warnings: &mut Vec<String>,
 ) -> (Vec<VolumeBrief>, BTreeMap<String, u32>) {
