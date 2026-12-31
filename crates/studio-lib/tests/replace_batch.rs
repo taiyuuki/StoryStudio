@@ -3374,12 +3374,33 @@ fn raced_external_version_is_preserved_in_raced_dir() {
         "raced 文件名应为 <片段文件名>.<时间戳>.md: {name}"
     );
 
-    // 记录：f2 Conflict，批次 RolledBack
+    // 回执 message 必须写明较新那份外部版本的保全位置
+    assert!(
+        message.contains(&entries[0].path().to_string_lossy().to_string()),
+        "message 应包含 raced 路径: {message}"
+    );
+
+    // 记录：f2 Conflict，批次 RolledBack；重开项目（重读记录 + 扫描 raced）
+    // 副本仍可读、内容 == 外部新稿
     let batch = batch.expect("必须附带批次状态");
+    assert!(replace::list_batches(&root)
+        .unwrap()
+        .iter()
+        .any(|s| s.id == batch.id));
     let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
     assert_eq!(detail.summary.state, BatchState::RolledBack);
     assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Conflict);
     assert_history_keeps_expected_only(&paths, &f2, &befores[1].1, 1);
+    let reopened: Vec<_> = std::fs::read_dir(&raced_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(reopened.len(), 1, "重开后 raced 副本仍在");
+    assert_eq!(
+        std::fs::read(reopened[0].path()).unwrap(),
+        EXTERNAL_DRAFT.as_bytes(),
+        "重开后副本内容 == 外部新稿"
+    );
 }
 
 // ============================================================================
@@ -3838,4 +3859,963 @@ fn undo_conflict_reports_empty_changed_ids_even_when_fragment_already_reverted()
     assert_eq!(read_frag(&paths, &f1), befores[0]);
     assert_eq!(read_frag(&paths, &f2), "作者改写。");
     assert_eq!(read_frag(&paths, &f3), afters[2]);
+}
+
+// ============================================================================
+// 提交窗口 P0：换回失败 / 连续竞写时外部新稿的保全与批次状态
+// ============================================================================
+
+/// 全项目内递归找一份字节完全相同的副本（「项目里仍可找回」判定）
+fn contains_copy(root: &Path, expected: &[u8]) -> bool {
+    fn walk(dir: &Path, expected: &[u8]) -> bool {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if walk(&p, expected) {
+                    return true;
+                }
+            } else if std::fs::read(&p).unwrap() == expected {
+                return true;
+            }
+        }
+        false
+    }
+    walk(root, expected)
+}
+
+/// 外部编辑器的原子保存：写临时文件再 rename（模拟真实编辑器落盘）
+fn external_atomic_save(target: &Path, content: &str) {
+    let tmp = target.with_extension("external-new");
+    std::fs::write(&tmp, content).unwrap();
+    std::fs::rename(&tmp, target).unwrap();
+}
+
+/// 目录下的暂存 / 留底残渣（Manual 用例里 displaced 原地保留是预期行为，
+/// 该断言只用于确认副本已被正常安置的场景）
+fn assert_no_swap_leftovers(dir: &Path) {
+    let leftovers: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let n = name.to_string_lossy();
+            n.ends_with(".tmp") || n.ends_with(".displaced") || n.contains(".replace-preserve")
+        })
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+}
+
+/// 外部新稿甲（P0 换回失败时序里外部编辑器确认写入的那一份）
+const EXTERNAL_DRAFT_A: &str = "外部编辑器在提交窗口里保存的新稿甲。\n";
+
+/// P0 时序（走真实 preview → execute）：外部新稿甲在第 1 次交换前原子保存；
+/// 准备换回时（第 2 次交换前回调）另一进程把目标文件改名移走 → 换回失败，
+/// 新稿甲只在 displaced 里。它必须被放回目标路径（或保全后由 Manual 指明
+/// 位置），批次不得宣称「已全部回滚 / 盘面未变」；重开项目仍可在项目内
+/// 找回这份稿件
+#[test]
+fn external_save_survives_restore_error() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+
+    let plan = replace::preview(
+        &root,
+        &replace_engine::MatchOptions {
+            query: "旧名".to_string(),
+            replacement: "新名".to_string(),
+            case_sensitive: true,
+            regex: false,
+        },
+        &replace_engine::ReplaceScope::All,
+    )
+    .unwrap();
+
+    let target = frag_path(&paths, &f2);
+    let seen = std::rc::Rc::new(Cell::new(0usize));
+    let hook_hits = std::rc::Rc::clone(&seen);
+    let hook_target = target.clone();
+    let hook = Box::new(move |t: &Path, s: journal_hooks::Stage| {
+        if *t != hook_target || s != journal_hooks::Stage::BeforeSwap {
+            return;
+        }
+        let n = hook_hits.get() + 1;
+        hook_hits.set(n);
+        match n {
+            1 => external_atomic_save(&hook_target, EXTERNAL_DRAFT_A),
+            2 => {
+                // 准备换回时目标被改名移走：目标路径不复存在，新稿甲只在
+                // displaced 里
+                let moved = hook_target.with_extension("moved-away");
+                let _ = std::fs::rename(&hook_target, moved);
+            }
+            _ => {}
+        }
+    });
+    let _guard = HookGuard::install(hook);
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    drop(_guard);
+
+    assert!(seen.get() >= 2, "环境没有进入换回路径");
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
+        panic!("换回失败必须如实报告而不是覆盖，实际: {outcome:?}");
+    };
+    let batch = batch.expect("必须附带批次状态");
+
+    // 外部新稿甲必须可找回
+    assert!(contains_copy(&root, EXTERNAL_DRAFT_A.as_bytes()));
+    if message.contains("需人工处理") {
+        // 保全分支：批次 FailedPartial，message 含保全路径
+        assert_eq!(batch.state, BatchState::FailedPartial);
+        let raced_dir = root.join(".novelstudio").join("replace").join("raced");
+        let entries: Vec<_> = std::fs::read_dir(&raced_dir)
+            .expect("Manual 必须有保全副本")
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(!entries.is_empty());
+        for e in &entries {
+            assert!(
+                message.contains(&e.path().to_string_lossy().to_string()),
+                "message 应包含保全路径: {message}"
+            );
+        }
+    } else {
+        // 换回失败且目标缺失 → 外部版本 rename 放回原路径（Conflict）：
+        // 批次照常回滚，message 不宣称「盘面未变」
+        assert_eq!(batch.state, BatchState::RolledBack);
+        assert!(message.contains("未覆盖"), "{message}");
+        assert!(!message.contains("盘面未变"), "{message}");
+        assert_eq!(
+            read_frag(&paths, &f2),
+            EXTERNAL_DRAFT_A,
+            "外部新稿应被放回目标位置"
+        );
+        assert_no_swap_leftovers(&paths.fragments_dir());
+    }
+    // 未被竞写波及的片段保持原样；f2 标 Conflict
+    assert_eq!(read_frag(&paths, &f1), befores[0].1);
+    assert_eq!(read_frag(&paths, &f3), befores[2].1);
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Conflict);
+
+    // 项目重开后仍可找回：重读记录并扫描 raced 目录（副本路径可读、
+    // 内容 == 外部新稿）
+    assert!(replace::list_batches(&root)
+        .unwrap()
+        .iter()
+        .any(|s| s.id == batch.id));
+    replace::batch_detail(&root, &batch.id).unwrap();
+    if let Ok(raced) = std::fs::read_dir(root.join(".novelstudio").join("replace").join("raced")) {
+        for e in raced.filter_map(|e| e.ok()) {
+            assert_eq!(
+                std::fs::read(e.path()).unwrap(),
+                EXTERNAL_DRAFT_A.as_bytes(),
+                "raced 副本内容应 == 外部新稿"
+            );
+        }
+    }
+}
+
+/// 备份失败时序：raced 路径被普通文件占位 + 「每次 BeforeSwap 都换稿」驱动
+/// 3 次换回不收敛 → 走保全分支且保全失败 → displaced 原地保留，Manual，
+/// 批次 FailedPartial，message 含 displaced 路径与「需人工处理」；副本仍在
+/// 且内容 == 外部新稿
+#[test]
+fn restore_failure_with_unavailable_raced_dir_reports_manual() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let befores: Vec<(String, String)> = [&f1, &f2]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+
+    // raced 路径被普通文件占用 → create_dir_all 必失败 → 保全必失败
+    std::fs::create_dir_all(root.join(".novelstudio").join("replace")).unwrap();
+    std::fs::write(
+        root.join(".novelstudio").join("replace").join("raced"),
+        "占位，不是目录",
+    )
+    .unwrap();
+
+    let plan = build_plan(&paths, &root, "p-cw-raced-file", "旧名", "新名");
+    let hook = every_call_swaps(
+        &frag_path(&paths, &f2),
+        journal_hooks::Stage::BeforeSwap,
+        EXTERNAL_DRAFT,
+    );
+    let _guard = HookGuard::install(hook);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Failed { batch, message, .. } = outcome else {
+        panic!("保全失败必须报 Manual 而不是覆盖，实际: {outcome:?}");
+    };
+    let batch = batch.expect("必须附带批次状态");
+    assert_eq!(
+        batch.state,
+        BatchState::FailedPartial,
+        "Manual → FailedPartial"
+    );
+    assert!(message.contains("需人工处理"), "{message}");
+
+    // displaced 原地保留（fragments 目录下恰一个 .tmp 残渣），副本内容 == 外部新稿
+    let displaced: Vec<_> = std::fs::read_dir(paths.fragments_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(displaced.len(), 1, "保全失败时 displaced 必须原地保留");
+    assert_eq!(
+        std::fs::read_to_string(&displaced[0]).unwrap(),
+        EXTERNAL_DRAFT
+    );
+    assert!(
+        message.contains(&displaced[0].to_string_lossy().to_string()),
+        "message 应包含 displaced 路径: {message}"
+    );
+    assert!(contains_copy(&root, EXTERNAL_DRAFT.as_bytes()));
+
+    // f1 已回滚；f2 目标位置 == 外部新稿（最后一次换回把它送回了目标）；
+    // 重开项目记录仍可读
+    assert_eq!(read_frag(&paths, &f1), befores[0].1);
+    assert_eq!(read_frag(&paths, &f2), EXTERNAL_DRAFT);
+    assert!(replace::list_batches(&root)
+        .unwrap()
+        .iter()
+        .any(|s| s.id == batch.id));
+}
+
+// ============================================================================
+// 五条写入路径的 Manual 用例（换回失败时序）：换回前把片段目录切成只读
+// （unix）→ 换回必失败、目标仍在 → 外部版本复制保全到 raced → Manual。
+// 各路径都让 Manual 落在第一个待写片段上，避免回滚阶段被只读目录连带失败
+// ============================================================================
+
+/// 目录只读 / 可写开关（unix；换回失败 = rename 需要目录写权限）
+#[cfg(unix)]
+fn set_dir_readonly(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(dir).unwrap().permissions();
+    perms.set_mode(0o555);
+    let _ = std::fs::set_permissions(dir, perms);
+}
+
+#[cfg(unix)]
+fn set_dir_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(dir).unwrap().permissions();
+    perms.set_mode(0o755);
+    let _ = std::fs::set_permissions(dir, perms);
+}
+
+/// 构造换回失败时序的钩子：对 `path` 第 1 次 BeforeSwap 回调时原子保存
+/// 外部新稿甲，第 2 次回调（换回前）把 `ro_dir` 切成只读
+#[cfg(unix)]
+fn manual_restore_failure_hook(path: &Path, ro_dir: &Path) -> journal_hooks::BeforeCommitHook {
+    let hook_target = path.to_path_buf();
+    let ro_dir = ro_dir.to_path_buf();
+    let seen = Cell::new(0usize);
+    Box::new(move |t: &Path, s: journal_hooks::Stage| {
+        if *t != hook_target || s != journal_hooks::Stage::BeforeSwap {
+            return;
+        }
+        let n = seen.get() + 1;
+        seen.set(n);
+        if n == 1 {
+            external_atomic_save(&hook_target, EXTERNAL_DRAFT_A);
+        } else if n == 2 {
+            set_dir_readonly(&ro_dir);
+        }
+    })
+}
+
+/// Manual 用例共用：扫描 raced 目录，断言恰好一份副本且内容 == 外部新稿甲
+#[cfg(unix)]
+fn assert_single_raced_copy(root: &Path) -> std::path::PathBuf {
+    let raced_dir = root.join(".novelstudio").join("replace").join("raced");
+    let entries: Vec<_> = std::fs::read_dir(&raced_dir)
+        .expect("raced 目录应存在")
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(entries.len(), 1, "应恰好保全一份外部版本");
+    assert_eq!(
+        std::fs::read_to_string(entries[0].path()).unwrap(),
+        EXTERNAL_DRAFT_A
+    );
+    entries[0].path()
+}
+
+/// 五条路径 1 · 正向（第 1 个片段）：换回失败 → 外部版本保全到 raced →
+/// Manual；批次 FailedPartial，message 含 raced 路径与「需人工处理」；
+/// changedFragmentIds 按盘面 == after 计算（提交已落位 → f1 计入）
+#[cfg(unix)]
+#[test]
+fn execute_manual_on_forward_write_reports_failed_partial() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+    let plan = build_plan(&paths, &root, "p-cw-manual-w", "旧名", "新名");
+    let afters: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), expected_after(&paths, id, &plan)))
+        .collect();
+
+    let frags_dir = paths.fragments_dir();
+    let hook = manual_restore_failure_hook(&frag_path(&paths, &f1), &frags_dir);
+    let _guard = HookGuard::install(hook);
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    set_dir_writable(&frags_dir);
+
+    let ExecuteOutcome::Failed {
+        batch,
+        message,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("换回失败必须报 Manual 而不是覆盖，实际: {outcome:?}");
+    };
+    let batch = batch.expect("必须附带批次状态");
+    assert_eq!(batch.state, BatchState::FailedPartial);
+    assert!(message.contains("需人工处理"), "{message}");
+
+    let raced = assert_single_raced_copy(&root);
+    assert!(
+        message.contains(&raced.to_string_lossy().to_string()),
+        "message 应包含 raced 路径: {message}"
+    );
+    // 盘面：f1 == after（提交已落位），f2 / f3 == before
+    assert_eq!(read_frag(&paths, &f1), afters[0].1);
+    assert_eq!(read_frag(&paths, &f2), befores[1].1);
+    assert_eq!(read_frag(&paths, &f3), befores[2].1);
+    // changedFragmentIds 按盘面 == after 计算
+    assert_eq!(changed_fragment_ids, vec![f1.clone()]);
+    // 该片段 manifest 标 Conflict
+    let raw =
+        std::fs::read_to_string(batches_root(&root).join(&batch.id).join("manifest.json")).unwrap();
+    assert!(raw.contains("\"status\":\"conflict\""), "{raw}");
+    // 重开项目仍可找回
+    assert!(replace::list_batches(&root)
+        .unwrap()
+        .iter()
+        .any(|s| s.id == batch.id));
+    assert!(contains_copy(&root, EXTERNAL_DRAFT_A.as_bytes()));
+}
+
+/// 五条路径 2 · 撤销（第 1 个撤销片段）：换回失败 → Manual；撤销批次
+/// FailedPartial，原批次仍 Applied；撤销目标 = 原批次 before，f1 盘面已
+/// 落位为 before → 计入净改动
+#[cfg(unix)]
+#[test]
+fn undo_manual_reports_failed_partial_with_preserved_path() {
+    if !require_exchange_support() {
+        return;
+    }
+    let AppliedFixture {
+        _dir,
+        paths,
+        root,
+        frags,
+        befores,
+        batch_id: x_id,
+    } = applied_replace_project("p-cw-manual-u");
+    let [f1, f2] = &frags;
+    let afters: Vec<(String, String)> = frags
+        .iter()
+        .map(|id| (id.clone(), read_frag(&paths, id)))
+        .collect();
+
+    let frags_dir = paths.fragments_dir();
+    let hook = manual_restore_failure_hook(&frag_path(&paths, f1), &frags_dir);
+    let _guard = HookGuard::install(hook);
+    let undo = replace_batch::undo(&root, &x_id).unwrap();
+    drop(_guard);
+    set_dir_writable(&frags_dir);
+
+    let UndoOutcome::Failed {
+        batch,
+        message,
+        changed_fragment_ids,
+    } = undo
+    else {
+        panic!("撤销换回失败必须报 Manual 而不是覆盖，实际: {undo:?}");
+    };
+    let batch = batch.expect("必须附带批次状态");
+    assert_eq!(batch.state, BatchState::FailedPartial);
+    assert!(message.contains("需人工处理"), "{message}");
+
+    let raced = assert_single_raced_copy(&root);
+    assert!(
+        message.contains(&raced.to_string_lossy().to_string()),
+        "message 应包含 raced 路径: {message}"
+    );
+    // 盘面：f1 == 原批次 before（撤销提交已落位），f2 == after 未动
+    assert_eq!(read_frag(&paths, f1), befores[0].1);
+    assert_eq!(read_frag(&paths, f2), afters[1].1);
+    // 净改动：撤销目标 = 原批次 before；f1 盘面 == 目标 → 计入
+    assert_eq!(changed_fragment_ids, vec![f1.clone()]);
+    // 原批次仍 Applied
+    let detail = replace_batch::batch_detail(&root, &x_id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::Applied);
+    assert!(contains_copy(&root, EXTERNAL_DRAFT_A.as_bytes()));
+}
+
+/// 五条路径 3 · 自动回滚（第 1 个片段的回滚提交）：换回失败 → Manual；
+/// 批次 FailedPartial，message 含 raced 路径与「需人工处理」；回滚提交已
+/// 落位（f1 == before），盘面无 == after 的片段 → 净改动为空
+#[cfg(unix)]
+#[test]
+fn rollback_manual_reports_failed_partial_with_preserved_path() {
+    if !require_exchange_support() {
+        return;
+    }
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+    let plan = build_plan(&paths, &root, "p-cw-manual-rb", "旧名", "新名");
+
+    // 第 2 个片段写入失败 → 自动回滚第 1 个片段。钩子（按 f1 的路径计数）：
+    // call 1 = f1 正向提交前（不动）；call 2 = f1 回滚提交前保存外部新稿；
+    // call 3 = f1 回滚换回前切只读
+    let frags_dir = paths.fragments_dir();
+    let hook_target = frag_path(&paths, &f1);
+    let seen = Cell::new(0usize);
+    let hooked = hook_target.clone();
+    let ro_dir = frags_dir.clone();
+    let hook = Box::new(move |t: &Path, s: journal_hooks::Stage| {
+        if *t != hooked || s != journal_hooks::Stage::BeforeSwap {
+            return;
+        }
+        let n = seen.get() + 1;
+        seen.set(n);
+        match n {
+            2 => external_atomic_save(&hooked, EXTERNAL_DRAFT_A),
+            3 => set_dir_readonly(&ro_dir),
+            _ => {}
+        }
+    });
+    let _hook_guard = HookGuard::install(hook);
+    let _guard = FaultGuard::single(test_hooks::Fault::FragmentWrite { nth: 2 });
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+    drop(_hook_guard);
+    set_dir_writable(&frags_dir);
+
+    let ExecuteOutcome::Failed {
+        batch,
+        message,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("回滚换回失败必须报 Manual 而不是覆盖，实际: {outcome:?}");
+    };
+    let batch = batch.expect("必须附带批次状态");
+    assert_eq!(batch.state, BatchState::FailedPartial);
+    assert!(message.contains("需人工处理"), "{message}");
+
+    let raced = assert_single_raced_copy(&root);
+    assert!(
+        message.contains(&raced.to_string_lossy().to_string()),
+        "message 应包含 raced 路径: {message}"
+    );
+    // 盘面：三片段全部 == before（回滚提交已落位，回滚未中断内容本身）
+    for (id, before) in &befores {
+        assert_eq!(read_frag(&paths, id), *before, "片段 {id} 应 == before");
+    }
+    // 净改动：盘面无 == after 的片段 → 空
+    assert_eq!(changed_fragment_ids, Vec::<String>::new());
+    // f1 manifest 标 Conflict
+    let raw =
+        std::fs::read_to_string(batches_root(&root).join(&batch.id).join("manifest.json")).unwrap();
+    assert!(raw.contains("\"status\":\"conflict\""), "{raw}");
+    assert!(contains_copy(&root, EXTERNAL_DRAFT_A.as_bytes()));
+}
+
+/// 五条路径 4 · 崩溃续做（第 1 个续做片段）：换回失败 → Manual；
+/// RecoverOutcome::Failed，批次仍未完成（Applying）；f2 已落位为 after →
+/// 计入净改动（与磁盘差异一致）
+#[cfg(unix)]
+#[test]
+fn recover_complete_manual_keeps_batch_unfinished_with_preserved_path() {
+    if !require_exchange_support() {
+        return;
+    }
+    let fx = crashed_replace_project(1);
+    // 前提：f1 == after，f2..f6 == before
+    assert_eq!(read_frag(&fx.paths, &fx.frags[0]), fx.afters[0].1);
+
+    let frags_dir = fx.paths.fragments_dir();
+    let hook = manual_restore_failure_hook(&frag_path(&fx.paths, &fx.frags[1]), &frags_dir);
+    let _guard = HookGuard::install(hook);
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
+    drop(_guard);
+    set_dir_writable(&frags_dir);
+
+    let RecoverOutcome::Failed {
+        batch,
+        message,
+        changed_fragment_ids,
+    } = recovered
+    else {
+        panic!("续做换回失败必须报 Failed 而不是覆盖，实际: {recovered:?}");
+    };
+    let batch = batch.expect("失败必须附带批次状态");
+    assert_eq!(
+        batch.state,
+        BatchState::Applying,
+        "批次仍未完成（状态不变）"
+    );
+    assert!(message.contains("需人工处理"), "{message}");
+    assert!(message.contains(&fx.frags[1]), "{message}");
+
+    let raced = assert_single_raced_copy(&fx.root);
+    assert!(
+        message.contains(&raced.to_string_lossy().to_string()),
+        "message 应包含 raced 路径: {message}"
+    );
+    // 盘面：f1、f2 == after（f2 提交已落位），f3..f6 == before
+    assert_eq!(read_frag(&fx.paths, &fx.frags[0]), fx.afters[0].1);
+    assert_eq!(read_frag(&fx.paths, &fx.frags[1]), fx.afters[1].1);
+    for i in 2..6 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.befores[i].1);
+    }
+    // 净改动 == 磁盘差异（f2 落位为 after）
+    assert_eq!(changed_fragment_ids, vec![fx.frags[1].clone()]);
+    assert!(contains_copy(&fx.root, EXTERNAL_DRAFT_A.as_bytes()));
+}
+
+/// 五条路径 5 · 崩溃回退（第 1 个回退片段）：换回失败 → Manual；
+/// RecoverOutcome::Failed，批次仍未完成（Applying）；f1 已落位为 before →
+/// 计入净改动（与磁盘差异一致）
+#[cfg(unix)]
+#[test]
+fn recover_rollback_manual_keeps_batch_unfinished_with_preserved_path() {
+    if !require_exchange_support() {
+        return;
+    }
+    let fx = crashed_replace_project(3);
+    // 前提：f1..f3 == after
+    for i in 0..3 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.afters[i].1);
+    }
+
+    let frags_dir = fx.paths.fragments_dir();
+    let hook = manual_restore_failure_hook(&frag_path(&fx.paths, &fx.frags[0]), &frags_dir);
+    let _guard = HookGuard::install(hook);
+    let recovered =
+        replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Rollback).unwrap();
+    drop(_guard);
+    set_dir_writable(&frags_dir);
+
+    let RecoverOutcome::Failed {
+        batch,
+        message,
+        changed_fragment_ids,
+    } = recovered
+    else {
+        panic!("回退换回失败必须报 Failed 而不是覆盖，实际: {recovered:?}");
+    };
+    let batch = batch.expect("失败必须附带批次状态");
+    assert_eq!(
+        batch.state,
+        BatchState::Applying,
+        "批次仍未完成（状态不变）"
+    );
+    assert!(message.contains("需人工处理"), "{message}");
+    assert!(message.contains(&fx.frags[0]), "{message}");
+
+    let raced = assert_single_raced_copy(&fx.root);
+    assert!(
+        message.contains(&raced.to_string_lossy().to_string()),
+        "message 应包含 raced 路径: {message}"
+    );
+    // 盘面：f1 == before（回退提交已落位），f2 / f3 == after，f4..f6 == before
+    assert_eq!(read_frag(&fx.paths, &fx.frags[0]), fx.befores[0].1);
+    assert_eq!(read_frag(&fx.paths, &fx.frags[1]), fx.afters[1].1);
+    assert_eq!(read_frag(&fx.paths, &fx.frags[2]), fx.afters[2].1);
+    for i in 3..6 {
+        assert_eq!(read_frag(&fx.paths, &fx.frags[i]), fx.befores[i].1);
+    }
+    // 净改动 == 磁盘差异（f1 落位为 before）
+    assert_eq!(changed_fragment_ids, vec![fx.frags[0].clone()]);
+    assert!(contains_copy(&fx.root, EXTERNAL_DRAFT_A.as_bytes()));
+}
+
+// ============================================================================
+// P1：进度日志不可写时失败回执的变更列表不漏报
+// ============================================================================
+
+/// 续做：progress.log 被目录占位 → 第 1 个续做片段写入成功后追加日志失败
+/// → Failed；changedFragmentIds == 操作前后有差异的片段；重读 batch_detail
+/// 的片段状态与盘面一致
+#[test]
+fn recover_complete_log_error_reports_real_changes() {
+    let fx = crashed_replace_project(1);
+    // progress.log → 目录占位（与验收脚本同做法）
+    let log = batches_root(&fx.root)
+        .join(&fx.batch_id)
+        .join("progress.log");
+    std::fs::rename(&log, log.with_extension("orig")).unwrap();
+    std::fs::create_dir(&log).unwrap();
+
+    let before: Vec<String> = fx.frags.iter().map(|id| read_frag(&fx.paths, id)).collect();
+    let outcome = replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Complete).unwrap();
+    let after: Vec<String> = fx.frags.iter().map(|id| read_frag(&fx.paths, id)).collect();
+
+    let RecoverOutcome::Failed {
+        batch,
+        message,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("进度日志不可写时应明确报告失败。{outcome:?}")
+    };
+    let batch = batch.expect("失败必须附带批次状态");
+    let actual: Vec<String> = fx
+        .frags
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| before[*i] != after[*i])
+        .map(|(_, id)| id.clone())
+        .collect();
+    assert!(!actual.is_empty(), "本用例前提：至少一个片段被写成");
+    assert_eq!(
+        changed_fragment_ids, actual,
+        "失败回执的变更列表须与操作前后文件差异一致"
+    );
+    assert!(message.contains("进度记录失败"), "{message}");
+    assert_eq!(batch.state, BatchState::Applying, "批次仍未完成");
+
+    // 重读详情：片段状态与盘面一致（== after → Written；== before → Pending）
+    let detail = replace_batch::batch_detail(&fx.root, &batch.id).unwrap();
+    for (i, f) in detail.fragments.iter().enumerate() {
+        let expected = if after[i] == fx.afters[i].1 {
+            FragmentBatchStatus::Written
+        } else if after[i] == fx.befores[i].1 {
+            FragmentBatchStatus::Pending
+        } else {
+            FragmentBatchStatus::Conflict
+        };
+        assert_eq!(
+            f.status, expected,
+            "片段 {} 状态应与盘面一致",
+            f.fragment_id
+        );
+    }
+}
+
+/// 回退：progress.log 被目录占位 → 第 1 个回退片段写入成功后追加日志失败
+/// → Failed；changedFragmentIds == 磁盘差异；片段状态与盘面一致
+#[test]
+fn recover_rollback_log_error_reports_real_changes() {
+    let fx = crashed_replace_project(3);
+    let log = batches_root(&fx.root)
+        .join(&fx.batch_id)
+        .join("progress.log");
+    std::fs::rename(&log, log.with_extension("orig")).unwrap();
+    std::fs::create_dir(&log).unwrap();
+
+    let before: Vec<String> = fx.frags.iter().map(|id| read_frag(&fx.paths, id)).collect();
+    let outcome = replace_batch::recover(&fx.root, &fx.batch_id, RecoverAction::Rollback).unwrap();
+    let after: Vec<String> = fx.frags.iter().map(|id| read_frag(&fx.paths, id)).collect();
+
+    let RecoverOutcome::Failed {
+        batch,
+        message,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("进度日志不可写时应明确报告失败。{outcome:?}")
+    };
+    let batch = batch.expect("失败必须附带批次状态");
+    let actual: Vec<String> = fx
+        .frags
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| before[*i] != after[*i])
+        .map(|(_, id)| id.clone())
+        .collect();
+    assert!(!actual.is_empty(), "本用例前提：至少一个片段被写成");
+    assert_eq!(
+        changed_fragment_ids, actual,
+        "失败回执的变更列表须与操作前后文件差异一致"
+    );
+    assert!(message.contains("进度记录失败"), "{message}");
+    assert_eq!(batch.state, BatchState::Applying, "批次仍未完成");
+
+    let detail = replace_batch::batch_detail(&fx.root, &batch.id).unwrap();
+    for (i, f) in detail.fragments.iter().enumerate() {
+        let expected = if after[i] == fx.afters[i].1 {
+            FragmentBatchStatus::Written
+        } else if after[i] == fx.befores[i].1 {
+            FragmentBatchStatus::Pending
+        } else {
+            FragmentBatchStatus::Conflict
+        };
+        assert_eq!(
+            f.status, expected,
+            "片段 {} 状态应与盘面一致",
+            f.fragment_id
+        );
+    }
+}
+
+/// 正向执行：首次提交前钩子把 progress.log 占成目录 → 第 1 个片段写入后
+/// 追加日志失败 → 自动回滚 → 批次 RolledBack，盘面 == before，净改动为空；
+/// 片段状态与盘面一致
+#[test]
+fn execute_append_progress_failure_rolls_back_and_reports_empty_changes() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (_ch, sc) = make_scene(&paths, "第一章");
+    let f1 = make_fragment(&paths, &sc, "旧名一。");
+    let f2 = make_fragment(&paths, &sc, "旧名二。");
+    let f3 = make_fragment(&paths, &sc, "旧名三。");
+    let befores: Vec<(String, String)> = [&f1, &f2, &f3]
+        .iter()
+        .map(|id| ((*id).clone(), read_frag(&paths, id)))
+        .collect();
+    let plan = build_plan(&paths, &root, "p-log-fail", "旧名", "新名");
+
+    // 钩子：第 1 次提交前回调时批次记录目录已建好（manifest 已写），
+    // progress.log 尚未创建——把它占成目录，让首次追加失败
+    let batches = batches_root(&root);
+    let seen = Cell::new(0usize);
+    let _guard = HookGuard::install(Box::new(move |_t, s| {
+        if s != journal_hooks::Stage::BeforeSwap {
+            return;
+        }
+        let n = seen.get() + 1;
+        seen.set(n);
+        if n == 1 {
+            for entry in std::fs::read_dir(&batches).unwrap().flatten() {
+                let d = entry.path();
+                if d.join("manifest.json").exists() && !d.join("progress.log").exists() {
+                    std::fs::create_dir(d.join("progress.log")).unwrap();
+                    break;
+                }
+            }
+        }
+    }));
+    let outcome = replace_batch::execute(&root, &plan, &Selection::All).unwrap();
+    drop(_guard);
+
+    let ExecuteOutcome::Failed {
+        batch,
+        message,
+        changed_fragment_ids,
+    } = outcome
+    else {
+        panic!("期望 Failed，实际: {outcome:?}");
+    };
+    let batch = batch.expect("失败必须附带批次状态");
+    assert_eq!(batch.state, BatchState::RolledBack, "已写入片段应回滚干净");
+    assert!(message.contains("进度"), "{message}");
+    // 盘面 == before（回滚干净）→ 净改动为空
+    for (id, before) in &befores {
+        assert_eq!(read_frag(&paths, id), *before, "片段 {id} 应保持原样");
+    }
+    assert_eq!(changed_fragment_ids, Vec::<String>::new());
+    // 重读详情：片段状态与盘面一致
+    let detail = replace_batch::batch_detail(&root, &batch.id).unwrap();
+    assert_eq!(detail.summary.state, BatchState::RolledBack);
+    assert_eq!(detail.fragments[0].status, FragmentBatchStatus::RolledBack);
+    assert_eq!(detail.fragments[1].status, FragmentBatchStatus::Pending);
+}
+
+// ============================================================================
+// 测试缝后端（ReplaceWithBackup）：在 macOS/Linux 上验证 Windows 语义——
+// displaced 路径每次都变、旧 displaced 被消耗，换回循环必须按每次返回的
+// displaced 继续。三个时序的结局与 unix 交换路径完全一致（任意平台可跑）
+// ============================================================================
+
+struct SwapBackendGuard;
+
+impl SwapBackendGuard {
+    fn install() -> Self {
+        story_project_format::atomic::test_hooks::set_swap_backend(Some(
+            story_project_format::atomic::test_hooks::SwapBackend::ReplaceWithBackup,
+        ));
+        SwapBackendGuard
+    }
+}
+
+impl Drop for SwapBackendGuard {
+    fn drop(&mut self) {
+        story_project_format::atomic::test_hooks::set_swap_backend(None);
+    }
+}
+
+/// 测试缝后端 · 单次换稿：外部新稿回到目标位置，
+/// Conflict { found = 外部内容, preserved: None }，残渣清理干净
+#[test]
+fn seam_backend_single_external_save_matches_unix_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let target = root.join("frag.md");
+    std::fs::write(&target, "旧稿").unwrap();
+
+    let _backend = SwapBackendGuard::install();
+    let seen = Cell::new(0usize);
+    let hooked = target.clone();
+    let _guard = HookGuard::install(Box::new(move |_t, s| {
+        if s != journal_hooks::Stage::BeforeSwap {
+            return;
+        }
+        let n = seen.get() + 1;
+        seen.set(n);
+        if n == 1 {
+            let _ = std::fs::write(&hooked, "外部新稿甲");
+        }
+    }));
+    let outcome = journal::commit_verified(&root, "cw_seam", &target, "新稿", "旧稿").unwrap();
+    drop(_guard);
+    drop(_backend);
+
+    assert_eq!(
+        outcome,
+        journal::CommitOutcome::Conflict {
+            found: Some("外部新稿甲".to_string()),
+            preserved: None,
+        }
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "外部新稿甲");
+    assert_no_swap_leftovers(&root);
+}
+
+/// 测试缝后端 · 连续两份不同换稿：甲回到目标、乙保全到 raced，
+/// Conflict { found = 乙, preserved = raced 路径 }；旧 displaced 全部被
+/// 消耗、残渣清理干净（换回循环按每次返回的新 displaced 继续）
+#[test]
+fn seam_backend_two_distinct_saves_both_recoverable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let target = root.join("frag.md");
+    std::fs::write(&target, "旧稿").unwrap();
+
+    let _backend = SwapBackendGuard::install();
+    let seen = Cell::new(0usize);
+    let hooked = target.clone();
+    let _guard = HookGuard::install(Box::new(move |_t, s| {
+        if s != journal_hooks::Stage::BeforeSwap {
+            return;
+        }
+        let n = seen.get() + 1;
+        seen.set(n);
+        match n {
+            1 => {
+                let _ = std::fs::write(&hooked, "外部新稿甲");
+            }
+            2 => {
+                let _ = std::fs::write(&hooked, "外部新稿乙");
+            }
+            _ => {}
+        }
+    }));
+    let outcome = journal::commit_verified(&root, "cw_seam2", &target, "新稿", "旧稿").unwrap();
+    drop(_guard);
+    drop(_backend);
+
+    let journal::CommitOutcome::Conflict { found, preserved } = outcome else {
+        panic!("连续竞写应保全第二份并报 Conflict，实际: {outcome:?}");
+    };
+    let raced = preserved.expect("第二份竞写版本必须被保全");
+    assert!(
+        raced.starts_with(root.join(".novelstudio").join("replace").join("raced")),
+        "preserved 应是 raced 路径: {raced:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&raced).unwrap(), "外部新稿乙");
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "外部新稿甲",
+        "第一次换入的外部新稿应留在目标位置"
+    );
+    assert_eq!(found.as_deref(), Some("外部新稿乙"));
+    assert_no_swap_leftovers(&root);
+    let raced_entries: Vec<_> =
+        std::fs::read_dir(root.join(".novelstudio").join("replace").join("raced"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+    assert_eq!(raced_entries.len(), 1, "raced 目录应恰有一份副本");
+}
+
+/// 测试缝后端 · 换回失败（目标被移走）：外部新稿放回原位置，
+/// Conflict { found = 外部内容, preserved: None }，残渣清理干净
+#[test]
+fn seam_backend_restore_failure_with_missing_target_matches_unix_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let target = root.join("frag.md");
+    std::fs::write(&target, "旧稿").unwrap();
+
+    let _backend = SwapBackendGuard::install();
+    let seen = Cell::new(0usize);
+    let hooked = target.clone();
+    let _guard = HookGuard::install(Box::new(move |_t, s| {
+        if s != journal_hooks::Stage::BeforeSwap {
+            return;
+        }
+        let n = seen.get() + 1;
+        seen.set(n);
+        match n {
+            1 => {
+                let _ = std::fs::write(&hooked, "外部新稿甲");
+            }
+            2 => {
+                let moved = hooked.with_extension("moved-away");
+                let _ = std::fs::rename(&hooked, moved);
+            }
+            _ => {}
+        }
+    }));
+    let outcome = journal::commit_verified(&root, "cw_seam3", &target, "新稿", "旧稿").unwrap();
+    drop(_guard);
+    drop(_backend);
+
+    assert_eq!(
+        outcome,
+        journal::CommitOutcome::Conflict {
+            found: Some("外部新稿甲".to_string()),
+            preserved: None,
+        }
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "外部新稿甲");
+    assert_no_swap_leftovers(&root);
 }

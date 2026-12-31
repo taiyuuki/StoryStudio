@@ -85,6 +85,75 @@ fn sync_parent_dir(_target: &Path) {}
 // 被替换版本 → displaced」，调用方随后核对 displaced：是预期旧版本则删除，
 // 是外部写者的新稿则换回目标——任何人的字都不会丢。
 
+/// 测试缝（不出现在文档里）：交换后端。生产环境从不设置，默认走平台原语。
+#[doc(hidden)]
+pub mod test_hooks {
+    /// 交换后端
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SwapBackend {
+        /// 用两次 rename 模拟 Windows `ReplaceFileW` 的结果语义：
+        /// 先 rename(target→backup)，再 rename(replacement→target)，backup
+        /// 用 `.displaced` 命名——`commit_swapped` / `restore_swapped` 在该
+        /// 后端下返回与 Windows 相同的结局：displaced 路径每次都变、旧
+        /// displaced 被消耗。供 macOS/Linux 上验证「按返回的 displaced
+        /// 继续」的调用方逻辑。
+        ReplaceWithBackup,
+    }
+
+    thread_local! {
+        static SWAP_BACKEND: std::cell::RefCell<Option<SwapBackend>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// 安装 / 卸载交换后端（线程局部；测试结束须置回 None）
+    pub fn set_swap_backend(backend: Option<SwapBackend>) {
+        SWAP_BACKEND.with(|b| *b.borrow_mut() = backend);
+    }
+
+    /// 当前后端（仅本模块内部使用）
+    pub(super) fn current_backend() -> Option<SwapBackend> {
+        SWAP_BACKEND.with(|b| *b.borrow())
+    }
+}
+
+/// 测试缝后端：两次 rename 模拟 `ReplaceFileW(target, replacement, backup)`。
+/// 第一步失败（target 不存在 / 权限等）原样报错；第二步失败时尽力把 backup
+/// 放回 target（真实 `ReplaceFileW` 是原子的，模拟做不到，尽力不留半截盘面）
+fn commit_swapped_replace_with_backup(staged: &Path, target: &Path) -> std::io::Result<Swapped> {
+    let backup = displaced_path(target);
+    std::fs::rename(target, &backup)?;
+    match std::fs::rename(staged, target) {
+        Ok(()) => {
+            sync_parent_dir(target);
+            Ok(Swapped::Exchanged { displaced: backup })
+        }
+        Err(e) => {
+            let _ = std::fs::rename(&backup, target);
+            Err(e)
+        }
+    }
+}
+
+/// 测试缝后端：两次 rename 模拟 `ReplaceFileW(target, displaced, backup)`，
+/// 返回新写出的 backup 路径（旧 displaced 被消耗），与 Windows 语义一致
+fn restore_swapped_replace_with_backup(
+    displaced: &Path,
+    target: &Path,
+) -> std::io::Result<RestoreOutcome> {
+    let backup = displaced_path(target);
+    std::fs::rename(target, &backup)?;
+    match std::fs::rename(displaced, target) {
+        Ok(()) => {
+            sync_parent_dir(target);
+            Ok(RestoreOutcome::Swapped { displaced: backup })
+        }
+        Err(e) => {
+            let _ = std::fs::rename(&backup, target);
+            Err(e)
+        }
+    }
+}
+
 /// [`Swapped`]：[`commit_swapped`] 的结局
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Swapped {
@@ -118,34 +187,45 @@ pub fn exchange(a: impl AsRef<Path>, b: impl AsRef<Path>) -> std::io::Result<boo
 /// 是什么；交换式提交把被换下的版本交还给调用方核对，外部写者换进来的
 /// 新稿因此可以被完整换回，而不是被静默覆盖。
 pub fn commit_swapped(staged: &Path, target: &Path) -> std::io::Result<Swapped> {
+    if test_hooks::current_backend() == Some(test_hooks::SwapBackend::ReplaceWithBackup) {
+        return commit_swapped_replace_with_backup(staged, target);
+    }
     commit_swapped_raw(staged, target)
 }
 
-/// [`RestoreOutcome`]：[`restore_swapped`] 的结局
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// [`restore_swapped`] 的结局：只有一种——已换回，且换回前 `target` 位置
+/// 上的内容保留在 `displaced`。换回前目标位置上无论是什么（包括换回期间
+/// 又一次外部写入的新稿）都落在这份 displaced 上，由调用方核对内容后清理
+/// 或继续换回。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreOutcome {
-    /// 已换回，且 displaced 已被消耗（Windows `ReplaceFileW` 不留备份）：
-    /// 外部内容已在 target 上，调用方无需再清理 displaced
-    Restored,
-    /// 已换回，且 displaced 上换成了 target 换回前的内容（unix 交换路径）：
-    /// 可能是我们暂存的内容（换回干净），也可能又是一次外部写入（期间
-    /// target 被再次覆盖）——调用方须核对 displaced 后自行清理
-    Swapped,
+    /// 已换回。返回的 `displaced` 路径按平台不同：
+    /// - unix = 交换后的原 displaced 路径（**路径不变**，内容换成换回前
+    ///   target 的内容）；
+    /// - Windows `ReplaceFileW` / 测试缝 `ReplaceWithBackup` 后端 = 本次
+    ///   写出的 backup 文件（**新路径** `foo.md.<pid>.<seq>.displaced`；
+    ///   传入的旧 displaced 作为 replacement 被消耗、不再存在）。
+    ///
+    /// 调用方必须按返回值继续换回循环，不能沿用第一次交换得到的路径。
+    Swapped { displaced: PathBuf },
 }
 
 /// 把 `displaced` 上的内容换回 `target`（撤销一次 [`commit_swapped`]）。
 ///
-/// 平台语义差异由 [`RestoreOutcome`] 表达，调用方无需关心平台：
-/// - unix = 再交换一次 → [`RestoreOutcome::Swapped`]（displaced 上是原
-///   target 内容，需调用方核对并清理）；
-/// - Windows = `ReplaceFileW(target, displaced, null)` →
-///   [`RestoreOutcome::Restored`]（换回后 backup 文件被消耗，不存在了）。
+/// 换回前 `target` 位置上的内容保留在返回的 `displaced` 上：
+/// - unix = 再交换一次，返回的 `displaced` 与传入路径相同（内容互换）；
+/// - Windows = `ReplaceFileW(target, displaced, backup)`，backup 参数
+///   **不得为空**——换回前 target 上的内容（可能是换回期间又一次外部
+///   写入的新稿）必须保留下来，否则会在连续竞写中丢稿；返回的
+///   `displaced` 是新写出的 backup 文件，传入的 displaced 被消耗。
 pub fn restore_swapped(displaced: &Path, target: &Path) -> std::io::Result<RestoreOutcome> {
+    if test_hooks::current_backend() == Some(test_hooks::SwapBackend::ReplaceWithBackup) {
+        return restore_swapped_replace_with_backup(displaced, target);
+    }
     restore_swapped_raw(displaced, target)
 }
 
 /// 同目录下的 displaced（备份）文件名：`foo.md.<pid>.<seq>.displaced`
-#[cfg(windows)]
 fn displaced_path(target: &Path) -> PathBuf {
     let mut name = target
         .file_name()
@@ -249,8 +329,11 @@ fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<Resto
     match exchange_raw(displaced, target)? {
         true => {
             sync_parent_dir(target);
-            // displaced 上现在是 target 换回前的内容，由调用方核对并清理
-            Ok(RestoreOutcome::Swapped)
+            // displaced 上现在是 target 换回前的内容（unix 路径不变），
+            // 由调用方核对并清理
+            Ok(RestoreOutcome::Swapped {
+                displaced: displaced.to_path_buf(),
+            })
         }
         // 首次交换成功过、恢复却报不支持：同一文件系统上不应发生，如实报错
         false => Err(std::io::Error::new(
@@ -322,11 +405,16 @@ fn commit_swapped_raw(staged: &Path, target: &Path) -> std::io::Result<Swapped> 
 
 #[cfg(windows)]
 fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<RestoreOutcome> {
+    // backup 参数不得为空：换回前 target 上的内容（可能是换回期间又一次
+    // 外部写入的新稿）必须保留下来，否则会在连续竞写中丢稿。文件名沿用
+    // `<目标名>.<pid>.<seq>.displaced` 风格保证唯一（ReplaceFileW 要求
+    // backup 文件不存在，由它创建）
+    let backup = displaced_path(target);
     let ok = unsafe {
         ReplaceFileW(
             wide(target).as_ptr(),
             wide(displaced).as_ptr(),
-            core::ptr::null(),
+            wide(&backup).as_ptr(),
             REPLACEFILE_WRITE_THROUGH,
             core::ptr::null_mut(),
             core::ptr::null_mut(),
@@ -334,8 +422,9 @@ fn restore_swapped_raw(displaced: &Path, target: &Path) -> std::io::Result<Resto
     };
     if ok != 0 {
         sync_parent_dir(target);
-        // backup 文件已被 ReplaceFileW 消耗，不再存在
-        Ok(RestoreOutcome::Restored)
+        // 返回新写出的 backup 路径；旧 displaced 作为 replacement 已被
+        // 消耗、不再存在
+        Ok(RestoreOutcome::Swapped { displaced: backup })
     } else {
         Err(std::io::Error::last_os_error())
     }
@@ -437,24 +526,26 @@ mod tests {
                     "磁盘上的旧版本",
                     "被替换版本必须完整落在 displaced 上"
                 );
-                // 撤销：displaced 内容换回 target
-                let outcome = restore_swapped(&displaced, &target).unwrap();
+                // 撤销：displaced 内容换回 target。平台语义自洽：
+                // unix 交换 → 返回的 displaced 与传入同路径（内容换成我们
+                // 的新内容）；Windows ReplaceFileW → 新 backup 路径，旧
+                // displaced 被消耗
+                let RestoreOutcome::Swapped { displaced: after } =
+                    restore_swapped(&displaced, &target).unwrap();
                 assert_eq!(std::fs::read_to_string(&target).unwrap(), "磁盘上的旧版本");
-                // 平台语义自洽：unix 交换 → displaced 持有我们的新内容（调用
-                // 方清理）；Windows ReplaceFileW → 备份文件被消耗、不存在
-                match outcome {
-                    RestoreOutcome::Swapped => {
-                        assert!(displaced.exists(), "unix 交换后 displaced 应仍在");
-                        assert_eq!(
-                            std::fs::read_to_string(&displaced).unwrap(),
-                            "要提交的新内容"
-                        );
-                        std::fs::remove_file(&displaced).unwrap();
-                    }
-                    RestoreOutcome::Restored => {
-                        assert!(!displaced.exists(), "Windows 换回后备份应已被消耗");
-                    }
+                if cfg!(windows) {
+                    assert!(after != displaced, "Windows 换回应返回新 backup 路径");
+                    assert!(!displaced.exists(), "Windows 换回后旧 displaced 应已被消耗");
+                } else {
+                    assert_eq!(after, displaced, "unix 交换路径的 displaced 路径不变");
+                    assert!(displaced.exists(), "unix 交换后 displaced 应仍在");
                 }
+                assert_eq!(
+                    std::fs::read_to_string(&after).unwrap(),
+                    "要提交的新内容",
+                    "换回前 target 上的内容必须保留在返回的 displaced 上"
+                );
+                std::fs::remove_file(&after).unwrap();
             }
             Swapped::Unsupported => {
                 // 退路：盘面未动，暂存文件仍持有新内容
@@ -463,6 +554,78 @@ mod tests {
                 std::fs::remove_file(&staged).unwrap();
             }
         }
+    }
+
+    /// Windows 专用：`ReplaceFileW` 的 backup 参数必须保留换回前目标内容。
+    /// commit 后目标上又出现一份竞写内容 → 换回后 target ← 第一次被换下的
+    /// 内容、新返回的 displaced ← 第二份内容，两份都在、都能读
+    #[cfg(windows)]
+    #[test]
+    fn windows_restore_preserves_target_content_in_new_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("scene.md");
+        std::fs::write(&target, "磁盘上的旧版本").unwrap();
+        let staged = write_staged(&target, "要提交的新内容").unwrap();
+
+        let displaced = match commit_swapped(&staged, &target).unwrap() {
+            Swapped::Exchanged { displaced } => displaced,
+            Swapped::Unsupported => panic!("Windows 必须支持 ReplaceFileW 替换"),
+        };
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "要提交的新内容");
+        assert_eq!(
+            std::fs::read_to_string(&displaced).unwrap(),
+            "磁盘上的旧版本"
+        );
+
+        // 换回前目标上又出现一份外部内容（连续竞写）
+        std::fs::write(&target, "换回前又落盘的竞写内容").unwrap();
+        let RestoreOutcome::Swapped { displaced: backup2 } =
+            restore_swapped(&displaced, &target).unwrap();
+        // 目标 ← 第一次被换下的内容；新 displaced ← 第二份内容；旧 displaced 被消耗
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "磁盘上的旧版本");
+        assert_eq!(
+            std::fs::read_to_string(&backup2).unwrap(),
+            "换回前又落盘的竞写内容"
+        );
+        assert!(backup2 != displaced, "每次换回应返回新的 backup 路径");
+        assert!(!displaced.exists(), "旧 displaced 应已被 ReplaceFileW 消耗");
+        std::fs::remove_file(&backup2).unwrap();
+    }
+
+    /// 测试缝后端（ReplaceWithBackup，任意平台可跑）：两次 rename 模拟
+    /// ReplaceFileW——displaced 路径每次都变、旧 displaced 被消耗
+    #[test]
+    fn replace_with_backup_backend_mimics_replacefile_semantics() {
+        use test_hooks::SwapBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("scene.md");
+        std::fs::write(&target, "磁盘上的旧版本").unwrap();
+        let staged = write_staged(&target, "要提交的新内容").unwrap();
+
+        test_hooks::set_swap_backend(Some(SwapBackend::ReplaceWithBackup));
+        let displaced = match commit_swapped(&staged, &target).unwrap() {
+            Swapped::Exchanged { displaced } => displaced,
+            Swapped::Unsupported => panic!("测试缝后端不应报 Unsupported"),
+        };
+        assert!(staged != displaced, "模拟后端的 displaced 是新 backup 路径");
+        assert!(!staged.exists(), "暂存文件应已落位到 target");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "要提交的新内容");
+        assert_eq!(
+            std::fs::read_to_string(&displaced).unwrap(),
+            "磁盘上的旧版本"
+        );
+
+        std::fs::write(&target, "换回前又落盘的竞写内容").unwrap();
+        let RestoreOutcome::Swapped { displaced: backup2 } =
+            restore_swapped(&displaced, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "磁盘上的旧版本");
+        assert_eq!(
+            std::fs::read_to_string(&backup2).unwrap(),
+            "换回前又落盘的竞写内容"
+        );
+        assert!(backup2 != displaced && !displaced.exists());
+        std::fs::remove_file(&backup2).unwrap();
+        test_hooks::set_swap_backend(None);
     }
 
     /// 交换式提交不留临时文件残渣（unix：成功后 displaced 由调用方删；
