@@ -8,11 +8,9 @@
 // 可退回；executing 时按钮转圈禁用；「取消」收起 ui.replaceOpen。
 import { expect, it, onTestFinished, vi } from 'vitest'
 
-vi.mock('@tauri-apps/api/core', () => ({
-    invoke: vi.fn(async(cmd: string) => {
-        throw new Error(`unexpected: ${cmd}`)
-    }),
-}))
+const bridge = vi.hoisted(() => ({ invoke: vi.fn() }))
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }))
 vi.mock('element-plus', () => ({
     ElMessage:    { error: vi.fn(), warning: vi.fn(), success: vi.fn(), info: vi.fn() },
     ElMessageBox: {},
@@ -37,6 +35,10 @@ import { useWorkspaceStore } from '@/stores/workspace'
 
 async function mountBar(opts: { blockDraft?: boolean } = {}) {
     vi.stubGlobal('document', { documentElement: { classList: { remove: vi.fn(), add: vi.fn() } } })
+    bridge.invoke.mockReset()
+    bridge.invoke.mockImplementation(async(cmd: string) => {
+        throw new Error(`unexpected: ${cmd}`)
+    })
     const pinia = createPinia()
     setActivePinia(pinia)
     const replace = useReplaceStore()
@@ -285,4 +287,42 @@ it('正常路径不回退：第二步中什么都不动，再点恰执行一次'
 
     handler(confirmBtn(), 'onClick')()
     expect(execute).toHaveBeenCalledTimes(1)
+})
+
+it('预览在途：确认态退回第一步、canExecute false；点击不执行；预览落地后恢复可用', async() => {
+    let resolvePreview!: (plan: typeof REPLACE_PLAN) => void
+    const { bar, replace, confirmBtn } = await mountBar()
+
+    // mountBar 里的默认 invoke 一律抛错；这里把预览换成挂起的回执
+    bridge.invoke.mockImplementation(async(cmd: string) => {
+        if (cmd === 'replace_preview') return new Promise<typeof REPLACE_PLAN>(resolve => { resolvePreview = resolve })
+
+        throw new Error(`unexpected: ${cmd}`)
+    })
+    const execute = vi.spyOn(replace, 'execute').mockResolvedValue(null)
+
+    // 进入第二步
+    handler(confirmBtn(), 'onClick')()
+    await settle()
+    expect(descendants(bar).find(n => n.props['data-state'] === 'confirming')).toBeDefined()
+
+    // 预览在途（旧计划尚未被顶掉）：[previewing, canExecute, 确认态] = [true, false, 无]
+    replace.query = '旧城'
+    void replace.runPreview()
+    await settle()
+    expect(replace.previewing).toBe(true)
+    expect(replace.canExecute).toBe(false)
+    expect(descendants(bar).some(n => n.props['data-state'] === 'confirming')).toBe(false)
+
+    // 预览在途点击「确认替换」：不执行、也不进入确认态
+    handler(confirmBtn(), 'onClick')()
+    expect(execute).not.toHaveBeenCalled()
+    await settle()
+    expect(descendants(bar).some(n => n.props['data-state'] === 'confirming')).toBe(false)
+
+    // 预览落地：等待态复位、按钮恢复可用（selectionKey 已换，确认从头来）
+    resolvePreview({ ...REPLACE_PLAN, planId: 'plan_2' })
+    await settle()
+    expect(replace.previewing).toBe(false)
+    expect(replace.canExecute).toBe(true)
 })

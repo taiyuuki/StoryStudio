@@ -196,7 +196,8 @@ export const REPLACE_BATCHES: BatchSummaryDto[] = [
     },
 ]
 
-/** b_1 的批次详情：3 个片段，逐片段状态（冲突 / 已写入 / 已回滚） */
+/** b_1 的批次详情：3 个片段，逐片段状态（冲突 / 已写入 / 已回滚）。已完成批次
+ *  的操作目标只有撤销（全部写回 before） */
 export const REPLACE_BATCH_DETAIL: BatchDetailDto = {
     summary:   REPLACE_BATCHES[0]!,
     fragments: [
@@ -204,4 +205,35 @@ export const REPLACE_BATCH_DETAIL: BatchDetailDto = {
         { fragmentId: 'fr_2', sceneId: 'sc_2_1', chapterId: 'ch_2', chapterTitle: '渡口', matchCount: 1, status: 'written' },
         { fragmentId: 'fr_3', sceneId: 'sc_3_1', chapterId: 'ch_3', chapterTitle: '灯下旧约', matchCount: 2, status: 'rolledBack' },
     ],
+    actionTargets: { undo: ['fr_1', 'fr_2', 'fr_3'], complete: [], rollback: [] },
+}
+
+/** 部分回滚批次（需人工处理）：f_0001 已回滚 / f_0002 已写入 / f_0003 待写入 */
+export const PARTIAL_ROLLBACK_BATCH: BatchSummaryDto = {
+    id:               'b_7',
+    kind:             'replace',
+    createdMs:        BATCH_MS + 6000,
+    finishedMs:       BATCH_MS + 6100,
+    state:            'failedPartial',
+    options:          batchOptions,
+    scope:            { kind: 'all' },
+    totalMatches:     5,
+    totalFragments:   3,
+    writtenFragments: 1,
+    chapters:         2,
+    message:          '保存第 2 个片段时磁盘写入失败，已回滚 1 个片段',
+    undoneBy:         null,
+    undoes:           null,
+}
+
+/** 部分回滚批次详情 + 权威操作目标：续做会改写所有「仍等于替换前内容」的片段
+ *  （含已回滚的 f_0001，不只 pending），回退只碰已写入的 f_0002 */
+export const PARTIAL_ROLLBACK_DETAIL: BatchDetailDto = {
+    summary:   PARTIAL_ROLLBACK_BATCH,
+    fragments: [
+        { fragmentId: 'f_0001', sceneId: 'sc_1_1', chapterId: 'ch_1', chapterTitle: '雾起', matchCount: 2, status: 'rolledBack' },
+        { fragmentId: 'f_0002', sceneId: 'sc_2_1', chapterId: 'ch_2', chapterTitle: '渡口', matchCount: 1, status: 'written' },
+        { fragmentId: 'f_0003', sceneId: 'sc_3_1', chapterId: 'ch_3', chapterTitle: '灯下旧约', matchCount: 2, status: 'pending' },
+    ],
+    actionTargets: { undo: [], complete: ['f_0001', 'f_0003'], rollback: ['f_0002'] },
 }

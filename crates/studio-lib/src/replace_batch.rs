@@ -25,7 +25,8 @@
 //!    写 `manifest.json`（state = Applying）。任一步失败：零写入，不产生批次记录
 //! 2. 每个片段写之前，把 before 留进该片段的版本历史（`history::snapshot_content`）；
 //!    留底失败 → 中止（进入第 4 步回滚）
-//! 3. 逐片段：再读盘核对 == before → `journal::write_verified` 写 after →
+//! 3. 逐片段：再读盘核对 == before → `journal::commit_verified` 保留式写入
+//!    after（提交窗口里被外部换稿的原样换回目标，绝不覆盖）→
 //!    `progress.log` 追加一行并 fsync → `stats::record_change`（Manual 来源）
 //! 4. 第 N 个片段写入失败：对其前面已写入的片段逐个（核对 == after 后）写回
 //!    before。全部恢复 → `RolledBack`；有恢复不了的 → `FailedPartial`（盘面停在
@@ -37,8 +38,9 @@
 //! 界面据此显示「未完成」；[`recover`] 在写闸内按同一判定续做（Complete）或
 //! 回退（Rollback），遇冲突即停、一处不写。每个待写片段动手前还会重读核对
 //! （必须仍是分类时看到的内容）：恢复期间被外部改动的片段记为冲突、绝不
-//! 覆盖，也不给它留版本历史快照；已写片段如实记录，批次保持未完成、可在
-//! 历史里再次恢复。
+//! 覆盖，也不给它留版本历史快照；写前核对之后才被换稿的片段由提交路径
+//! 拦下（外部新稿原样换回，不动它的快照）；已写片段如实记录，批次保持
+//! 未完成、可在历史里再次恢复。
 //!
 //! 撤销（[`undo`]）：只对 Applied 批次；对每个片段核对当前磁盘 == after，
 //! 全部一致才动手（当前内容留进版本历史，再写回 before），并记成一笔
@@ -490,6 +492,8 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
     let mut written: Vec<usize> = Vec::new(); // 已落盘的片段下标（回滚范围）
     let mut abort_reason: Option<String> = None;
     let mut crash_nth: Option<usize> = None;
+    // 提交窗口被外部换稿的片段（中止时在 manifest 里标 Conflict）
+    let mut commit_conflict: Option<usize> = None;
     for (i, p) in pendings.iter().enumerate() {
         let nth = i + 1;
         let before_body = crate::fragment::fragment_body(&p.before).to_string();
@@ -530,10 +534,40 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
             abort_reason = Some(format!("第 {nth} 个片段写入失败（测试注入）"));
             break;
         }
-        if let Err(e) = crate::journal::write_verified(root, "replace_write", &frag_path, &p.after)
-        {
-            abort_reason = Some(format!("第 {nth} 个片段写入失败: {e}"));
-            break;
+        // 故障点：外部编辑器恰在提交窗口里保存（留底之后、暂存之前；写前
+        // 核对已通过，只有提交路径的核对与保留式提交能拦住它）
+        for fault in test_hooks::current_faults() {
+            if let test_hooks::Fault::ExternalSaveAfterSnapshot {
+                nth: fault_nth,
+                content,
+            } = fault
+            {
+                if fault_nth == nth {
+                    let _ = std::fs::write(&frag_path, &content);
+                }
+            }
+        }
+        // 保留式提交：expected = before。提交窗口里换进来的外部新稿会被
+        // 原样换回目标，我们的内容不落盘
+        match crate::journal::commit_verified(
+            root,
+            "replace_write",
+            &frag_path,
+            &p.after,
+            &p.before,
+        ) {
+            Ok(crate::journal::CommitOutcome::Committed) => {}
+            Ok(crate::journal::CommitOutcome::Conflict { .. }) => {
+                abort_reason = Some(format!(
+                    "第 {nth} 个片段在提交前被外部修改，未覆盖；外部内容已保留"
+                ));
+                commit_conflict = Some(i);
+                break;
+            }
+            Err(e) => {
+                abort_reason = Some(format!("第 {nth} 个片段写入失败: {e}"));
+                break;
+            }
         }
         // 片段已落盘：从这一刻起它必须进回滚范围（后续任何一步失败都覆盖它）
         written.push(i);
@@ -606,8 +640,14 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
     };
 
     // —— 第 4 步：自动回滚已写入的片段（核对 == after 才写回 before）——
+    // 提交窗口被换稿的片段如实标记：盘面既不是 before 也不是 after
+    if let Some(idx) = commit_conflict {
+        manifest.fragments[idx].status = FragmentBatchStatus::Conflict;
+    }
     let mut unrestored = 0usize;
     let mut rollback_error: Option<String> = None;
+    // 回滚提交窗口里被外部换稿、未能恢复的片段数
+    let mut rollback_conflicts = 0usize;
     for (k, &i) in written.iter().enumerate() {
         let nth = k + 1;
         let p = &pendings[i];
@@ -627,12 +667,39 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
                 continue;
             }
         }
-        if let Err(e) =
-            crate::journal::write_verified(root, "replace_rollback", &frag_path, &p.before)
-        {
-            unrestored += 1;
-            rollback_error.get_or_insert(e.to_string());
-            continue;
+        // 故障点：外部编辑器恰在回滚的提交窗口里保存
+        for fault in test_hooks::current_faults() {
+            if let test_hooks::Fault::ExternalSaveAfterSnapshot {
+                nth: fault_nth,
+                content,
+            } = fault
+            {
+                if fault_nth == nth {
+                    let _ = std::fs::write(&frag_path, &content);
+                }
+            }
+        }
+        // 保留式回滚：expected = after。外部换进来的新稿原样换回，before 不落盘
+        match crate::journal::commit_verified(
+            root,
+            "replace_rollback",
+            &frag_path,
+            &p.before,
+            &p.after,
+        ) {
+            Ok(crate::journal::CommitOutcome::Committed) => {}
+            Ok(crate::journal::CommitOutcome::Conflict { .. }) => {
+                // 回滚提交前被外部换稿：未覆盖、外部内容已保留，留给人工处置
+                manifest.fragments[i].status = FragmentBatchStatus::Conflict;
+                unrestored += 1;
+                rollback_conflicts += 1;
+                continue;
+            }
+            Err(e) => {
+                unrestored += 1;
+                rollback_error.get_or_insert(e.to_string());
+                continue;
+            }
         }
         let _ = append_progress(&progress, "rolledback", &p.fragment_id);
         manifest.fragments[i].status = FragmentBatchStatus::RolledBack;
@@ -644,16 +711,31 @@ fn run_transaction(root: &Path, spec: TxSpec<'_>, pendings: &[PendingWrite]) -> 
         Some(e) => format!("；最后一次回滚写入失败: {e}"),
         None => String::new(),
     };
-    let (state, outcome_note) = if restored_all {
-        (
-            BatchState::RolledBack,
-            format!("批量替换失败，已自动回滚（盘面未变）：{reason}"),
+    let rollback_conflict_note = if rollback_conflicts > 0 {
+        format!(
+            "；{rollback_conflicts} 个片段在回滚提交前被外部修改，未覆盖；外部内容已保留，需人工处理"
         )
+    } else {
+        String::new()
+    };
+    let (state, outcome_note) = if restored_all {
+        if commit_conflict.is_some() {
+            // 冲突片段盘面是外部新稿：不能宣称「盘面未变」
+            (
+                BatchState::RolledBack,
+                format!("批量替换中止，已回滚全部已写入片段：{reason}"),
+            )
+        } else {
+            (
+                BatchState::RolledBack,
+                format!("批量替换失败，已自动回滚（盘面未变）：{reason}"),
+            )
+        }
     } else {
         (
             BatchState::FailedPartial,
             format!(
-                "批量替换失败，且自动回滚未能全部完成：{reason}；{unrestored} 个片段仍是替换后的内容，需人工恢复（可用「恢复」回退）{rollback_note}"
+                "批量替换失败，且自动回滚未能全部完成：{reason}；{unrestored} 个片段仍是替换后的内容，需人工恢复（可用「恢复」回退）{rollback_note}{rollback_conflict_note}"
             ),
         )
     };
@@ -1065,6 +1147,7 @@ pub fn batch_detail(root: &Path, batch_id: &str) -> Result<BatchDetail, StudioEr
 ///
 /// 每个待写片段动手前都会重读核对（必须仍是分类时看到的内容）：恢复期间
 /// 被外部改动的片段记入 `Conflict`、绝不覆盖，也不给它留版本历史快照；
+/// 核对之后、提交之前才被换稿的片段由提交路径拦下（外部新稿原样换回）；
 /// 已写片段如实记录，批次保持未完成、可在历史里再次恢复。
 pub fn recover(
     root: &Path,
@@ -1196,16 +1279,47 @@ pub fn recover(
                     ));
                     break;
                 }
+                // 故障点：外部编辑器恰在恢复的提交窗口里保存（留底之后、
+                // 暂存之前；写前重读核对已通过，只有提交路径能拦住它）
+                for fault in test_hooks::current_faults() {
+                    if let test_hooks::Fault::ExternalSaveAfterSnapshot {
+                        nth: fault_nth,
+                        content,
+                    } = fault
+                    {
+                        if fault_nth == write_nth {
+                            let _ = std::fs::write(&path, &content);
+                        }
+                    }
+                }
                 let snapshot = &snapshots[&fragment_id]; // 分类阶段已确认存在
                 let target = match action {
                     RecoverAction::Complete => &snapshot.after,
                     RecoverAction::Rollback => &snapshot.before,
                 };
-                if let Err(e) =
-                    crate::journal::write_verified(root, "replace_recover", &path, target)
-                {
-                    fail_message = Some(format!("恢复中止：片段 {fragment_id} 写入失败: {e}"));
-                    break;
+                // 保留式提交：expected = 分类时看到的内容。提交窗口里换进来
+                // 的外部新稿会被原样换回目标，恢复内容不落盘
+                match crate::journal::commit_verified(
+                    root,
+                    "replace_recover",
+                    &path,
+                    target,
+                    &current,
+                ) {
+                    Ok(crate::journal::CommitOutcome::Committed) => {}
+                    Ok(crate::journal::CommitOutcome::Conflict { .. }) => {
+                        write_conflict = Some(FragmentConflict {
+                            fragment_id: fragment_id.clone(),
+                            scene_id: manifest.fragments[i].scene_id.clone(),
+                            chapter_title: manifest.fragments[i].chapter_title.clone(),
+                            reason: "提交前被外部修改（未覆盖；外部内容已保留）".to_string(),
+                        });
+                        break;
+                    }
+                    Err(e) => {
+                        fail_message = Some(format!("恢复中止：片段 {fragment_id} 写入失败: {e}"));
+                        break;
+                    }
                 }
                 let op = match action {
                     RecoverAction::Complete => "written",
@@ -1557,6 +1671,11 @@ pub mod test_hooks {
         /// 顺序计）片段文件被不守锁的外部写者**整体换成 content**
         /// （模拟恢复期间换稿；验证恢复写入前的重读核对）
         SwapBeforeRecoverWrite { nth: usize, content: String },
+        /// 给第 n 个（1 起，按当前循环顺序计）片段留完版本历史之后、暂存
+        /// 之前，把目标文件**整体换成 content**（模拟外部编辑器恰在提交
+        /// 窗口里保存；验证提交前核对与保留式提交）。放在写前重读核对
+        /// **之后**触发：核对拦不住它，只有提交路径的核对能拦住
+        ExternalSaveAfterSnapshot { nth: usize, content: String },
     }
 
     thread_local! {
