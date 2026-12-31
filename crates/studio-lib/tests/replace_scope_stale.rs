@@ -1,15 +1,16 @@
 //! 全书查找替换 — 入口范围校验与命中原文核对的验收测试。
 //!
 //! 针对独立验收抓到的三类问题（真实临时项目，绝不碰用户稿件）：
-//! - P1-1：预览后用户把章节移卷 / 移出阅读序（chapters.toml / structure.toml
-//!   被改），旧计划不得按旧范围继续改写——`replace::execute` 必须判 `Stale`
-//!   且一处不写；未被选中的片段怎么变都不影响会写入的片段
+//! - P1-1：预览后用户把章节移卷 / 移出阅读序、场景挪到别的章节（含跨卷的
+//!   章）、片段挪场（chapters.toml / structure.toml 被改），旧计划不得按旧
+//!   范围继续改写——`replace::execute` 必须判 `Stale` 且一处不写；未被选中
+//!   的片段怎么变都不影响会写入的片段
 //! - 命中原文核对：计划的命中原文 / 区间与盘面正文对不上（指纹核对被绕过时
 //!   的最后一道防线），执行必须报 `Err` 且一处不写
 //!
 //! chapters.toml / structure.toml 直接改写以模拟用户的移动操作。计划表
-//! （`replace::MAX_PLANS` = 8）是进程级共享：本文件全部用例合计登记 6 份计划，
-//! 不会触发淘汰。
+//! （`replace::MAX_PLANS` = 8）是进程级共享：本文件全部用例合计登记 8 份计划
+//! （命中原文用例的基线计划走引擎级 preview，不登记），不会触发淘汰。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -382,6 +383,121 @@ fn fragment_moved_to_another_scene_is_stale() {
 }
 
 // ============================================================================
+// P1-1：预览后场景挪到别的章节 → Stale（跨卷的章同样拦下）
+// ============================================================================
+
+/// 两章的书，全书预览后把命中片段所在场景挪到另一章（场景定义不动）：
+/// 此时计划里的片段仍挂在原场景下、原章仍在阅读序里，只有「场景仍挂在
+/// 计划章节下」这一条能拦——挪走后必须 Stale，零写入
+#[test]
+fn scene_moved_to_another_chapter_is_stale() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    let (ch1, sc1) = make_scene(&paths, "第一章");
+    let f1 = mutations::create_fragment(&paths, &sc1, "目标在第一章的场景里。").unwrap();
+    let (ch2, sc2) = make_scene(&paths, "第二章");
+    let _f2 = mutations::create_fragment(&paths, &sc2, "第二章有目标。").unwrap();
+
+    let plan = replace::preview(&root, &opts("目标", "改写"), &ReplaceScope::All).unwrap();
+    assert_eq!(plan.summary.total_matches, 2);
+    assert_eq!(plan.fragments.len(), 2);
+    assert_eq!(plan.fragments[0].fragment_id, f1);
+    assert_eq!(plan.fragments[0].scene_id, sc1);
+    assert_eq!(plan.fragments[0].chapter_id, ch1);
+
+    // 用户把 sc1 从第一章挪到第二章（从原章 scenes 移除、加到新章 scenes，
+    // 场景定义不动，片段仍挂在场景里）
+    let mut structure = read_structure(&paths);
+    structure
+        .chapter
+        .get_mut(&ch1)
+        .unwrap()
+        .scenes
+        .retain(|s| s != &sc1);
+    structure
+        .chapter
+        .get_mut(&ch2)
+        .unwrap()
+        .scenes
+        .push(sc1.clone());
+    save_structure(&paths, &structure);
+    // 挪动后的盘面就是执行必须保持的原样
+    let moved = read_structure(&paths);
+    assert!(!moved.chapter[&ch1].scenes.contains(&sc1));
+    assert!(moved.chapter[&ch2].scenes.contains(&sc1));
+    assert!(moved.scene[&sc1].fragments.contains(&f1));
+
+    let expected_tree = snapshot_tree(&root);
+    let f1_versions = version_count(&paths, &f1);
+    assert!(batch_dir_names(&root).is_empty());
+
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    let stale = expect_stale(outcome);
+    assert_eq!(stale, vec![f1.clone()], "过期的必须是挪走场景里的片段");
+
+    assert_tree_unchanged(&root, &expected_tree);
+    assert_eq!(version_count(&paths, &f1), f1_versions);
+    assert!(batch_dir_names(&root).is_empty());
+}
+
+/// 两卷的书，`Volume{order:1}` 预览命中第一卷的场景 → 把该场景挪进第二卷
+/// 的章 → Stale。范围归属按计划里的旧章节查卷号不会被放过：旧章已不再
+/// 挂着这个场景，阅读序核对必须拦下，否则会按第一卷的旧归属继续改写
+#[test]
+fn scene_moved_into_other_volume_volume_plan_is_stale() {
+    let (dir, paths) = setup_project();
+    let root = dir.path().to_path_buf();
+    write_volume_outline(&paths);
+    let (ch1, sc1) = make_scene(&paths, "第一章");
+    let f1 = mutations::create_fragment(&paths, &sc1, "目标在第一卷。目标再来。").unwrap();
+    let (ch2, sc2) = make_scene(&paths, "第二章");
+    let _f2 = mutations::create_fragment(&paths, &sc2, "第二卷也有目标。").unwrap();
+    write_chapters_toml(&paths, &ch1, 1, &ch2, 2);
+
+    let plan = replace::preview(
+        &root,
+        &opts("目标", "改写"),
+        &ReplaceScope::Volume { order: 1 },
+    )
+    .unwrap();
+    assert_eq!(plan.summary.total_matches, 2);
+    assert_eq!(plan.fragments.len(), 1);
+    assert_eq!(plan.fragments[0].fragment_id, f1);
+    assert_eq!(plan.fragments[0].scene_id, sc1);
+    assert_eq!(plan.fragments[0].chapter_id, ch1);
+    assert_eq!(plan.fragments[0].volume_order, 1);
+
+    // 用户把命中场景挪进第二卷的章（ch2）：场景现在真实属于第二卷，
+    // 与计划的 Volume{1} 范围不符
+    let mut structure = read_structure(&paths);
+    structure
+        .chapter
+        .get_mut(&ch1)
+        .unwrap()
+        .scenes
+        .retain(|s| s != &sc1);
+    structure
+        .chapter
+        .get_mut(&ch2)
+        .unwrap()
+        .scenes
+        .push(sc1.clone());
+    save_structure(&paths, &structure);
+
+    let expected_tree = snapshot_tree(&root);
+    let f1_versions = version_count(&paths, &f1);
+    assert!(batch_dir_names(&root).is_empty());
+
+    let outcome = replace::execute(&root, &plan.plan_id, &Selection::All).unwrap();
+    let stale = expect_stale(outcome);
+    assert_eq!(stale, vec![f1.clone()], "过期的必须是挪进第二卷的场景");
+
+    assert_tree_unchanged(&root, &expected_tree);
+    assert_eq!(version_count(&paths, &f1), f1_versions);
+    assert!(batch_dir_names(&root).is_empty());
+}
+
+// ============================================================================
 // 命中原文核对：计划 matched / 区间与正文对不上 → Err，零写入
 // ============================================================================
 
@@ -395,8 +511,10 @@ fn plan_with_stale_matched_text_is_rejected_without_writes() {
     let (ch, sc) = make_scene(&paths, "第一章");
     let f = mutations::create_fragment(&paths, &sc, "目标在开头。").unwrap();
 
-    // 真实引擎算一份计划（指纹与盘面一致），再登记两份「改坏」的变体
-    let plan = replace::preview(&root, &opts("目标", "改写"), &ReplaceScope::All).unwrap();
+    // 真实引擎算一份计划（指纹与盘面一致；引擎级 preview 不登记计划表，
+    // 只登记下面两份改坏的变体，控制本文件的计划表占用），再登记两份
+    // 「改坏」的变体
+    let plan = replace_engine::preview(&root, &opts("目标", "改写"), &ReplaceScope::All).unwrap();
     assert_eq!(plan.summary.total_matches, 1);
 
     // 变体 1：matched 与正文区间不一致（正文对应区间仍是「目标」）
