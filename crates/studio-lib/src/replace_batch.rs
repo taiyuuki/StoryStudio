@@ -755,6 +755,12 @@ pub fn execute(
                 }
             }
         }
+        // 故障点：模拟「入口预检通过之后、事务构造读取之前」外部写者删稿
+        if fault_at(
+            |f| matches!(f, test_hooks::Fault::RemoveBeforePrepare { nth: n } if *n == read_nth),
+        ) {
+            let _ = std::fs::remove_file(&frag_path);
+        }
         // 预检之后盘面可能已被换掉：按计划指纹复核，读不到同样按过期处理
         // （预检刚通过，这里读不到说明内容变了）
         let Ok(before) = std::fs::read_to_string(&frag_path) else {
@@ -1543,6 +1549,10 @@ pub mod test_hooks {
         /// 走到读盘这一步的片段计）片段文件被不守锁的外部写者**整体换成
         /// content**（模拟预检与构造之间换入新稿；验证事务按计划指纹复核）
         SwapBeforePrepare { nth: usize, content: String },
+        /// 「入口预检通过之后、事务构造读取之前」，第 n 个（1 起，口径同
+        /// [`Fault::SwapBeforePrepare`]）片段文件被删掉（模拟外部写者删稿；
+        /// 验证读不到的片段整批 Stale 而非静默跳过）
+        RemoveBeforePrepare { nth: usize },
         /// 「恢复分类核对之后、写入之前」，第 n 个（1 起，按 Step::Write 的
         /// 顺序计）片段文件被不守锁的外部写者**整体换成 content**
         /// （模拟恢复期间换稿；验证恢复写入前的重读核对）
